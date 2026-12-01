@@ -43,13 +43,13 @@
       "kind": "rendered",
       "sha256": "a865d25538d60c1cbbd7374153ff7d78bae6364c9a6f89c9d7ebd235bc6986f3",
       "template": "workflows/dispatch.yml",
-      "version": "1.46.0"
+      "version": "1.59.1"
     },
     ".github/workflows/judge.yml": {
       "kind": "rendered",
       "sha256": "8467b7553717f1dc59c6b3e8ff48ba16b16647bce2134f674d33a86b7c4a4647",
       "template": "workflows/judge.yml",
-      "version": "1.46.0"
+      "version": "1.59.1"
     },
     ".github/workflows/pr-checks.yml": {
       "kind": "rendered",
@@ -102,9 +102,9 @@
     },
     "mise.toml": {
       "kind": "seeded",
-      "sha256": "bdbc0dd46c337a8d946d2bae2c04f3c26d62120d7a2915b917252927ed0d756a",
+      "sha256": "c244fe0979ed899163c8bc34532130909ad0531b9b2f4cb7098e40311008b4b2",
       "template": "mise.toml",
-      "version": "1.46.0"
+      "version": "1.59.1"
     },
     "typos.toml": {
       "kind": "seeded",
@@ -124,5 +124,5 @@
   },
   "schema": 1,
   "stack": "rust",
-  "version": "1.46.0"
+  "version": "1.59.1"
 }

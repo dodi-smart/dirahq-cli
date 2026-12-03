@@ -54,6 +54,12 @@ jobs:
       statuses: write
     with:
       stack: rust
+      # Temporary: mise runs cargo through mbx, making target/ a link into mbx's
+      # store, and the lanes share one rust-cache key, so a saved dangling link
+      # breaks the next restore. Drop this once dodi-smart/.github#267 (per-lane
+      # keys, the mbx store cached) is on @v1, or it opts this repo out of it.
+      env: |
+        MBX_DISABLE=1
       # The workspace, not just the root crate, and fmt alongside clippy. clippy
       # already compiles every target, so there is no separate typecheck.
       lint: cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings

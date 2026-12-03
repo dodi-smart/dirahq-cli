@@ -1,7 +1,7 @@
 # Thin caller, copy to <repo>/.github/workflows/judge.yml
 #
 # Opt-in: install it only in a repo the independent judge covers, and install
-# the `dodi-judge` App on the same repo (DODI-00065). `agent:judge` on a PR
+# the `dodi-judge` App on the same repo. `agent:judge` on a PR
 # asks Grok Bot, acting as `dodi-judge[bot]`, for a verdict on the head commit;
 # the shared workflow turns its review into the `judge / verdict` status. No
 # gate reads that status yet. Without this caller the label does nothing.

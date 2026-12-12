@@ -43,7 +43,10 @@ jobs:
       (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch)
       && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     uses: dodi-smart/.github/.github/workflows/pr-checks.yml@v1
-    secrets: inherit
+    # No secrets. This job installs and tests the pull request's own code, and
+    # the shared checks read no secret. `inherit` would let any later change in
+    # the shared workflow hand every repo and org secret to that code. Pass a
+    # secret here only when a job enabled below needs it, and name it.
     # A called job can only ask for what the calling job grants. The opt-in
     # `zavet` and `react-doctor` jobs comment on the pull request, and
     # react-doctor also writes a commit status; without these grants they fail

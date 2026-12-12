@@ -34,7 +34,14 @@ jobs:
         && github.event.workflow_run.event == 'pull_request'
         && !contains(fromJson('["cancelled","skipped"]'), github.event.workflow_run.conclusion))
     uses: dodi-smart/.github/.github/workflows/deps-verify.yml@v1
-    secrets: inherit
+    # Exactly the secrets the shared verifier declares, by name. This job builds
+    # a dependency update's code, so `inherit` would also hand it every other
+    # repo and org secret, which the verifier never reads.
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+      AGENT_ENV_SECRET: ${{ secrets.AGENT_ENV_SECRET }}
     # The union of what the called workflow's jobs request. A caller has to grant
     # every one of them or the run fails at startup; add to this block when the
     # shared workflow adds a permission.

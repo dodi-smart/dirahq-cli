@@ -11,9 +11,9 @@
     },
     ".github/jactionlint.yaml": {
       "kind": "rendered",
-      "sha256": "59c270f9707aaedb06f50e7c9d8bad3839e90c23639808267ef30909a724e63c",
+      "sha256": "f88affc292c0f2d44e058922f8e6a28e037578c0982dc11630b73a517d501dad",
       "template": "jactionlint.yaml",
-      "version": "1.46.0"
+      "version": "1.60.4"
     },
     ".github/renovate.json5": {
       "kind": "seeded",
@@ -35,9 +35,9 @@
     },
     ".github/workflows/deps-verify.yml": {
       "kind": "rendered",
-      "sha256": "9697bced8ecf64ac210f092632ba56f773eb359d247557dafdb2c03e2ea1ef0e",
+      "sha256": "18fb7f0bcff7c1c3b72fd29c07f2294837a219556ca7399c3aac29c1a2b0ff72",
       "template": "workflows/deps-verify.yml",
-      "version": "1.36.0"
+      "version": "1.60.4"
     },
     ".github/workflows/dispatch.yml": {
       "kind": "rendered",
@@ -53,9 +53,9 @@
     },
     ".github/workflows/pr-checks.yml": {
       "kind": "rendered",
-      "sha256": "866f910f8f1c6a7ab9b1b95b7de84bec78c5f75523d220af742ca0d257969820",
+      "sha256": "5b13affe5329667cb5a7286f723143dacfe31e27b228421deb5474e36f3974b5",
       "template": "workflows/pr-checks.yml",
-      "version": "1.36.0"
+      "version": "1.60.4"
     },
     ".github/workflows/pr-iterate.yml": {
       "kind": "rendered",
@@ -124,5 +124,5 @@
   },
   "schema": 1,
   "stack": "rust",
-  "version": "1.59.1"
+  "version": "1.60.4"
 }

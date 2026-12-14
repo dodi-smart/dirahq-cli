@@ -156,7 +156,7 @@ dira-ipc = { path = "cli/ipc" }
 # it directly. Pinned to "0.61" to match the version already dominant in the tree
 # (tokio/mio's own windows backend, `keyring`'s windows-native-keyring-store, etc.) so
 # cargo resolves one copy instead of two.
-windows-sys = "0.61"
+windows-sys = "0.101"
 
 # Dev-only
 criterion = "0.8"

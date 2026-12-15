@@ -47,14 +47,12 @@ jobs:
     # the shared checks read no secret. `inherit` would let any later change in
     # the shared workflow hand every repo and org secret to that code. Pass a
     # secret here only when a job enabled below needs it, and name it.
-    # A called job can only ask for what the calling job grants. The opt-in
-    # `zavet` and `react-doctor` jobs comment on the pull request, and
-    # react-doctor also writes a commit status; without these grants they fail
-    # at startup. Keep the block even while both stay commented out below.
+    # Exactly what the called jobs request. A called job can only ask for what
+    # this job grants, so a missing grant fails the run at startup. The
+    # summary job comments on the pull request, opt-in checks included.
     permissions:
       contents: read
       pull-requests: write
-      statuses: write
     with:
       stack: rust
       # Temporary: mise runs cargo through mbx, making target/ a link into mbx's

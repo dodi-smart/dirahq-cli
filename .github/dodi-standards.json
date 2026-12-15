@@ -23,9 +23,9 @@
     },
     ".github/workflows/agents.yml": {
       "kind": "rendered",
-      "sha256": "80f166854d85daf5922c53088c4590ad68539f17269800830b9743ae7fb17ec1",
+      "sha256": "66763f504ab98810234b31f542650066a7244444b28d34177ff5c6be4a767890",
       "template": "workflows/agents.yml",
-      "version": "1.46.0"
+      "version": "1.60.6"
     },
     ".github/workflows/deps-automerge.yml": {
       "kind": "rendered",
@@ -47,15 +47,15 @@
     },
     ".github/workflows/judge.yml": {
       "kind": "rendered",
-      "sha256": "8467b7553717f1dc59c6b3e8ff48ba16b16647bce2134f674d33a86b7c4a4647",
+      "sha256": "d07679004f3d62415af86572ea785307a6c4068887980cc6447c068ab8008ef5",
       "template": "workflows/judge.yml",
-      "version": "1.59.1"
+      "version": "1.60.6"
     },
     ".github/workflows/pr-checks.yml": {
       "kind": "rendered",
-      "sha256": "5b13affe5329667cb5a7286f723143dacfe31e27b228421deb5474e36f3974b5",
+      "sha256": "0044c530731197360c7252ff79f5f05091c7dc220af5599fc8057905d989503e",
       "template": "workflows/pr-checks.yml",
-      "version": "1.60.4"
+      "version": "1.60.6"
     },
     ".github/workflows/pr-iterate.yml": {
       "kind": "rendered",
@@ -124,5 +124,5 @@
   },
   "schema": 1,
   "stack": "rust",
-  "version": "1.60.4"
+  "version": "1.60.6"
 }

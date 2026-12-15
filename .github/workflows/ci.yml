@@ -11,8 +11,8 @@ on:
     branches: [develop, main]
   # Compiles on develop so the Swatinem/rust-cache entry PRs restore from is
   # ever warm — a PR run can only read a base-branch cache, never write one
-  # another PR can use. Rust (windows) below is the only job that runs here;
-  # the rest stay PR-only.
+  # another PR can use. Rust (windows) below, and the `changes` job that gates
+  # it, are the only jobs that run here; the rest stay PR-only.
   push:
     branches: [develop]
   workflow_dispatch:
@@ -93,6 +93,51 @@ jobs:
       - name: cargo deny check licenses
         run: cargo deny check licenses
 
+  # Does this pull request change anything the Windows lane builds or tests? That
+  # lane is the slowest check (~12 min median), and about half of all PRs touch
+  # no Rust: docs, .zavet/, tool pins, bot syncs. Anything under cli/ or contract/
+  # counts, not just *.rs: templates and test fixtures there are compiled in or
+  # read by the tests. A push to develop and a dispatch always say yes, so the
+  # cache stays warm and a docs-only branch can still get a Windows run on demand
+  # (Actions > CI > Run workflow). It fails open: if the file list can't be read,
+  # Windows runs.
+  changes:
+    name: Changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    permissions:
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - name: Filter
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          if [ "$EVENT" != pull_request ]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename'); then
+            echo "::warning::could not list this PR's files; running the Windows lane anyway"
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pattern='^(cli|contract)/|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain|^\.github/workflows/ci\.yml$'
+          if printf '%s\n' "$files" | grep -Eq "$pattern"; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "Windows lane runs: this PR changes Rust or its build inputs."
+          else
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            echo "Windows lane skipped: nothing under cli/, contract/, Cargo.*, .cargo/ or ci.yml changed."
+          fi
+
   # Windows build/test lane (native, not WSL): validates the named-pipe IPC transport
   # (`cli/ipc`) and everything else in the workspace on the actual target platform.
   # Independent of PR Checks' Linux lane — fmt/contract-schema stay Linux-only intentionally
@@ -101,10 +146,17 @@ jobs:
     name: Rust (windows)
     runs-on: windows-latest
     # Also runs on push to develop to keep its rust-cache warm — see the `on:` comment.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    # On a PR, only when `changes` saw Rust or its build inputs. A job skipped by
+    # `if:` reports success, and the required check is PR Checks, not this one.
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     timeout-minutes: 30
     env:
       RUST_BACKTRACE: "1"
+      # Line tables keep file:line in panics and backtraces but drop variable
+      # debug info, which nobody reads from a CI log. Less to link and a smaller
+      # rust-cache entry to save and restore.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     permissions:
       contents: read
     steps:
@@ -124,26 +176,33 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The e2e tests in cli/dira/tests and cli/dirad/tests need the binaries, so
+      # this builds target/debug/dira.exe and dirad.exe, which the CRT step below
+      # inspects. Any copy the cache restored is deleted first, so a stale binary
+      # can never pass that check.
       - name: test
-        run: cargo test --workspace
+        shell: pwsh
+        run: |
+          Remove-Item target/debug/dira.exe, target/debug/dirad.exe -ErrorAction Ignore
+          cargo test --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Proves `.cargo/config.toml`'s `+crt-static` actually takes effect, from
       # THIS branch's source (#60). build-release.yml carries the same assertion,
       # but that job checks out `refs/tags/<tag>` — so it can only ever validate a
       # tag that already contains the fix, never a change under review. That
       # distinction cost a confused debugging round; keep both.
-      # Debug build: linkage is set per-target in .cargo/config.toml and applies
-      # to every profile, and the dependency graph is already warm from the two
-      # steps above, so this costs seconds.
+      # It reads the binaries the test step just built. Linkage is set per target
+      # in .cargo/config.toml and applies to every profile and feature set. A
+      # separate `cargo build` here recompiled the whole graph (~2 min), because
+      # without dev-dependencies the features resolve differently (#153).
       - name: CRT is linked statically
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --bin dira --bin dirad
-          if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
           $bad = @()
           foreach ($name in 'dira', 'dirad') {
             $exe = "target/debug/$name.exe"
-            if (-not (Test-Path $exe)) { throw "expected $exe to exist" }
+            if (-not (Test-Path $exe)) { throw "expected the test step to have built $exe (does an e2e test still use CARGO_BIN_EXE_$name?)" }
             $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
             foreach ($dll in 'VCRUNTIME140', 'api-ms-win-crt-runtime') {
               if ($text -match [regex]::Escape($dll)) { $bad += "$name.exe imports $dll" }

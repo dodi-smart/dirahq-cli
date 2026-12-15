@@ -82,10 +82,11 @@ jobs:
       || (github.event_name == 'issue_comment' && contains(github.event.comment.body, '@claude implement'))
     uses: dodi-smart/.github/.github/workflows/issue-implement.yml@v1
     secrets: inherit
+    # Exactly what the called jobs request. The branch push and the pull request
+    # go through the org App token, so this token never writes code.
     permissions:
-      contents: write
+      contents: read
       issues: write
-      pull-requests: write
       id-token: write
     # with:
     #   runner-weight: heavy      # the default; implementing means building

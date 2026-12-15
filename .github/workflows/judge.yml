@@ -35,11 +35,9 @@ jobs:
     secrets:
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
-    # The union of what the called workflow's jobs request. The status and the
-    # label removal use the org App token.
+    # Exactly what the called job requests. The status and the label removal use
+    # the org App token.
     permissions:
       contents: read
-      pull-requests: read
-      statuses: read
     # with:
     #   timeout-minutes: 240   # a request with no verdict this long ends in error

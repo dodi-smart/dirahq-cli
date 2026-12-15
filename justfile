@@ -199,5 +199,9 @@ licenses:
 
 # ---------- CI aggregate ----------
 
+# `contract` regenerates the artifacts; the diff makes a stale one fail here, as
+# it does in PR Checks, instead of passing locally and failing on the PR. With
+# deliberate contract edits not yet committed it fails too: commit them first.
 ci: check test contract
+    @git diff --quiet -- contract/ || { git diff --stat -- contract/; echo "contract/ differs from what is committed. Commit the regenerated artifacts."; exit 1; }
     @echo "CI checks passed"

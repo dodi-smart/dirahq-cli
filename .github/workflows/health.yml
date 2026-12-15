@@ -1,0 +1,128 @@
+# Weekly health checks that must never gate a pull request (#153, #154).
+#
+# - Security advisories: deny.toml keeps advisories off the PR path on purpose,
+#   because a newly published advisory would fail an unrelated PR. They are
+#   checked here instead, and a finding opens (or comments on) one tracking issue.
+# - Coverage: a report only, with no floor yet. It prints the totals to the job
+#   summary and keeps the lcov as an artifact.
+#
+# GitHub-hosted, like every other job in this repo (D-0012).
+name: Health
+
+on:
+  schedule:
+    # Mondays 05:23 UTC: off the top of the hour, where GitHub queues crons late,
+    # and before the 06:17 pricing sync.
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  advisories:
+    name: Security advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: cargo deny check advisories
+        id: deny
+        run: |
+          set -o pipefail
+          cargo deny --color never check advisories 2>&1 | tee deny.txt
+      # One open issue at a time: a new finding comments on it rather than
+      # opening another. Close the issue once `cargo deny check advisories` is
+      # clean, and the next finding opens a fresh one.
+      - name: Open or update the advisory issue
+        if: failure() && steps.deny.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="cargo-deny: dependencies have open security advisories"
+          ids=$(grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' deny.txt | sort -u | tr '\n' ' ')
+          {
+            echo "The weekly advisory scan failed: ${ids:-see the log}."
+            echo
+            echo "Most findings name the fix (\`cargo update -p <crate>\`). Run \`cargo deny check advisories\` locally to reproduce."
+            echo "Run: $RUN_URL"
+            echo
+            echo '<details><summary>cargo deny output</summary>'
+            echo
+            echo '```'
+            grep -E '^(error|warning)\[|ID:|Solution:|Advisory:' deny.txt | head -200
+            echo '```'
+            echo '</details>'
+          } > body.md
+          n=$(gh issue list --repo "$REPO" --state open --label sec:advisory --search "in:title \"$title\"" \
+                --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --repo "$REPO" --body-file body.md
+          else
+            gh issue create --repo "$REPO" --title "$title" --label sec:advisory --body-file body.md
+          fi
+
+  coverage:
+    name: Coverage (report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component llvm-tools-preview
+          rustup default stable
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: coverage
+      - name: Run the tests with coverage
+        run: cargo llvm-cov --workspace --lcov --output-path lcov.info
+      # Totals first, then the per-file table, so the summary answers before it lists.
+      - name: Summary
+        run: |
+          set -euo pipefail
+          cargo llvm-cov report --summary-only > report.txt
+          # TOTAL row: regions(2-4) functions(5-7) lines(8-10) branches(11-13).
+          total=$(awk '/^TOTAL/ {print $10}' report.txt)
+          {
+            echo "### Line coverage: ${total:-unknown}"
+            echo
+            echo "Report only, with no floor yet. The per-crate table is below, and the lcov is attached as an artifact."
+            echo
+            echo '<details><summary>Per-file coverage</summary>'
+            echo
+            echo '```'
+            cat report.txt
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lcov
+          path: lcov.info
+          retention-days: 30

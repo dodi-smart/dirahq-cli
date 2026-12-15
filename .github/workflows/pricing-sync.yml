@@ -24,7 +24,9 @@ name: Pricing Sync
 
 on:
   schedule:
-    - cron: "0 6 * * 1" # weekly, Mondays at 06:00 UTC
+    # Off the top of the hour: GitHub queues :00 crons behind everyone else's and
+    # has started this one up to ~6 h late.
+    - cron: "17 6 * * 1" # weekly, Mondays at 06:17 UTC
   workflow_dispatch:
 
 permissions: {}

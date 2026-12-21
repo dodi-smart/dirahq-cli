@@ -145,6 +145,11 @@
       "input": 0.12,
       "output": 0.48
     },
+    "deepseek-v4.1-flash-fast": {
+      "cacheRead": 0.012,
+      "input": 0.6,
+      "output": 2.4
+    },
     "deepseek-v4.1-flash-ultra-fast": {
       "cacheRead": 0.024,
       "input": 1.2,
@@ -174,9 +179,9 @@
       "output": 0.4
     },
     "gemini-2.5-pro": {
-      "cacheRead": 0.075,
-      "input": 0.75,
-      "output": 3.75
+      "cacheRead": 0.15,
+      "input": 1.5,
+      "output": 7.5
     },
     "gemini-3-flash": {
       "cacheRead": 0.05,
@@ -242,19 +247,19 @@
       "output": 2.5
     },
     "gemini-3.6-flash": {
-      "cacheRead": 0.075,
-      "input": 0.75,
-      "output": 3.75
+      "cacheRead": 0.15,
+      "input": 1.5,
+      "output": 7.5
     },
     "gemini-3.7-flash": {
-      "cacheRead": 0.075,
-      "input": 0.75,
-      "output": 3.75
+      "cacheRead": 0.15,
+      "input": 1.5,
+      "output": 7.5
     },
     "gemini-3.8-flash": {
-      "cacheRead": 0.075,
-      "input": 0.75,
-      "output": 3.75
+      "cacheRead": 0.15,
+      "input": 1.5,
+      "output": 7.5
     },
     "gemini-4-argon": {
       "cacheRead": 0.2,
@@ -277,14 +282,19 @@
       "output": 15.0
     },
     "gemini-flash-latest": {
-      "cacheRead": 0.075,
-      "input": 0.75,
-      "output": 3.75
+      "cacheRead": 0.15,
+      "input": 1.5,
+      "output": 7.5
     },
     "gemini-flash-lite-latest": {
       "cacheRead": 0.03,
       "input": 0.3,
       "output": 2.5
+    },
+    "gemini-helium": {
+      "cacheRead": 0.075,
+      "input": 1.5,
+      "output": 7.5
     },
     "gemini-pro-latest": {
       "cacheRead": 0.2,
@@ -324,6 +334,11 @@
       "cacheRead": 0.104,
       "input": 0.56,
       "output": 1.76
+    },
+    "glm-5.3-fast": {
+      "cacheRead": 0.52,
+      "input": 2.8,
+      "output": 8.8
     },
     "glm-5.3-flash": {
       "cacheRead": 0.03,
@@ -647,6 +662,11 @@
       "input": 1.0,
       "output": 2.0
     },
+    "hy4": {
+      "cacheRead": 0.042,
+      "input": 0.834,
+      "output": 2.501
+    },
     "kimi-k2": {
       "cacheRead": 0.4,
       "input": 0.4,
@@ -684,6 +704,12 @@
       "input": 2.0,
       "output": 10.0
     },
+    "kimi-k3.1-pro-fast": {
+      "cacheRead": 0.4,
+      "cacheWrite": 4.0,
+      "input": 4.0,
+      "output": 20.0
+    },
     "minimax-m2.1": {
       "cacheRead": 0.1,
       "input": 0.3,
@@ -704,6 +730,12 @@
       "input": 0.3,
       "output": 1.2
     },
+    "minimax-m3.1-flash": {
+      "cacheRead": 0.015,
+      "cacheWrite": 0.15,
+      "input": 0.15,
+      "output": 0.6
+    },
     "mistral-large-4": {
       "cacheRead": 0.07,
       "input": 0.68,
@@ -714,6 +746,11 @@
       "cacheWrite": 0.0,
       "input": 0.1,
       "output": 0.5
+    },
+    "muse-ember-1.1": {
+      "cacheRead": 0.002,
+      "input": 0.07,
+      "output": 0.35
     },
     "muse-spark-1.2": {
       "cacheRead": 0.15,
@@ -729,6 +766,11 @@
       "cacheRead": 0.2,
       "input": 4.0,
       "output": 20.0
+    },
+    "nemotron-3.5-super-vl": {
+      "cacheRead": 0.02,
+      "input": 0.15,
+      "output": 0.5
     },
     "o1": {
       "cacheRead": 7.5,

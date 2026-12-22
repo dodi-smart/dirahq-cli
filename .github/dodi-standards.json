@@ -11,15 +11,15 @@
     },
     ".github/jactionlint.yaml": {
       "kind": "rendered",
-      "sha256": "f88affc292c0f2d44e058922f8e6a28e037578c0982dc11630b73a517d501dad",
+      "sha256": "e898f7a2bd4d7621b418cc0e9ed23a8475ac1c6fd3b12adbfa1332ca18a40e95",
       "template": "jactionlint.yaml",
-      "version": "1.60.4"
+      "version": "1.71.0"
     },
     ".github/renovate.json5": {
       "kind": "seeded",
-      "sha256": "7ba40823fc7e0c7e2d8fcfc304dbc2bd420ba704fb0c341b7ffe4b19a8edb9e6",
+      "sha256": "ea7e0e9c6d93f02ae45f6b73704b62384787b5e6b748374f5f1ae88437a10b07",
       "template": "renovate.json5",
-      "version": "1.25.3"
+      "version": "1.71.0"
     },
     ".github/workflows/agents.yml": {
       "kind": "rendered",
@@ -102,9 +102,9 @@
     },
     "mise.toml": {
       "kind": "seeded",
-      "sha256": "c244fe0979ed899163c8bc34532130909ad0531b9b2f4cb7098e40311008b4b2",
+      "sha256": "80f042ad871bb13bc2c623b08531cb968ced456a2453fd689d8904e3a383491c",
       "template": "mise.toml",
-      "version": "1.59.1"
+      "version": "1.71.0"
     },
     "typos.toml": {
       "kind": "seeded",
@@ -124,5 +124,5 @@
   },
   "schema": 1,
   "stack": "rust",
-  "version": "1.60.6"
+  "version": "1.71.0"
 }

@@ -2,6 +2,7 @@
 id: DIRASH-0033
 title: Extra CA roots are an explicit, additive opt-in — the bundled store is never swapped
 status: active
+amends: D-0011
 guards:
   - cli/core/src/httpclient.rs
   - cli/dirad/src/lib.rs

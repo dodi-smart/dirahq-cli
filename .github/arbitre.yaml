@@ -1,8 +1,8 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/jdx/jactionlint/main/schema/jactionlint-config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jdx/arbitre/main/schema/arbitre-config.json
 #
-# Config for jactionlint, the workflow linter that hk runs for correctness and
-# security in one pass. Copy to <repo>/.github/jactionlint.yaml, where
-# jactionlint finds it on its own.
+# Config for arbitre, the workflow linter that hk runs for correctness and
+# security in one pass. Copy to <repo>/.github/arbitre.yaml, where
+# arbitre finds it on its own.
 profile: default
 
 rules:
@@ -100,7 +100,7 @@ ignores:
     reason: the called workflows queue their own runs or read state; a caller group would delay or cancel them
 
   # --- this repo's own workflows -------------------------------------------
-  # Findings in workflows that predate jactionlint, carried over from the
+  # Findings in workflows that predate arbitre, carried over from the
   # zizmor.yml and actionlint.yaml it replaced. Each is a decision about the
   # release pipeline or token scopes, not a lint fix, so it is ignored per rule
   # and per file: a new occurrence in another file still fails.

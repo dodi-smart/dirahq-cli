@@ -14,4 +14,5 @@ D-0016	active	Check items follow the list dialect
 D-0017	active	An empty checks list is not a check
 D-0019	active	Every form a lineage pointer takes
 D-0020	superseded	Pointers with nothing in them
+D-0021	proposed	A list without brackets
 ZAVET-0018	active	A record minted under a non-default prefix

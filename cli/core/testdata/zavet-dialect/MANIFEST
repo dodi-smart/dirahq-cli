@@ -19,12 +19,13 @@ af750408f007b695395222b26d9f45673254a8ff  decisions/D-0013-trailing-ws.md
 80d0acd4d45eb8e8fcbc9ade74d42bf745e6f40f  decisions/D-0017-empty-checks.md
 b45b34e295977bd7f964687e0c0242b877dd9413  decisions/D-0019-link-forms.md
 98fb1f54ed4b1509cb3c29184e7b68b5a95a13bf  decisions/D-0020-empty-links.md
+17affc12a867af629ab972c9aff540f635c5d355  decisions/D-0021-comma-links.md
 cae4431f1222ec0e574e12dbe08d276da363a4b3  decisions/ZAVET-0018-prefixed-id.md
 bd5751b4e1d1ff6afe47344daff60d6d4ed6e837  expected/decision-checks.tsv
 63269c34e8ce15ec980d2b11f30fb42de1c9cfdc  expected/decision-lineage.tsv
-9a6038e832112568259ee3a5271aa2b719abf85c  expected/decision-links.tsv
+858c0ef3d07038ad22e8344e710219c9daf385a4  expected/decision-links.tsv
 54a155477677149779a5c5923aeeb3f453d5b40a  expected/decisions-guards.tsv
-50727b4a1021594a9c135e906756515ad05c603a  expected/decisions-meta.tsv
+52e10c290a34cb63496309df57a942ad2d5f5233  expected/decisions-meta.tsv
 4777e1b7e559034f6e7f4d7bfb3720b80743cfc7  expected/spec-checks.tsv
 b5f62609b5b9e1be4cf0dca02aa27ed0db4066eb  expected/spec-paths.tsv
 1b4ae8ff09ab3e0c1f2057f445054a781213aa9f  expected/spec-sources.tsv

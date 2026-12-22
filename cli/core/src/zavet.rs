@@ -547,7 +547,11 @@ pub const LINK_KINDS: &[&str] = &["supersedes", "superseded-by", "corrected-by",
 /// typo'd pointer must not cost the record itself.
 fn add_links(cap: &mut ZavetDecisionCapture, kind: &str, value: &FmValue, cfg: &ZavetConfig) {
     let raw: Vec<String> = match value {
-        FmValue::Scalar(v) => vec![unquote(decomment(v)).to_string()],
+        // An id holds no comma, so a list without brackets is still a list.
+        FmValue::Scalar(v) => unquote(decomment(v))
+            .split(',')
+            .map(|r| r.trim().to_string())
+            .collect(),
         FmValue::List(items) => clean_list(items).collect(),
     };
     for r in raw {

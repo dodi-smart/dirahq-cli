@@ -11,6 +11,7 @@ use crate::project::CapturedCommit;
 use crate::stored_at::{display_at, RawAt, StoredAt};
 use crate::sync::{ArtifactRow, TokenRow};
 use crate::tokens::TokenTurn;
+use crate::zavet::LineageNode;
 use crate::Error;
 use dira_contract::{Harness, SpecSource};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -1477,9 +1478,9 @@ impl Store {
             "INSERT INTO zavet_decisions
                 (repo, id, slug, title, status, path, supersedes, body_md,
                  first_commit, last_commit, created_at, updated_at,
-                 source_session, content_hash, origin, verified, corrected_by,
+                 source_session, content_hash, origin, verified, corrected_by, links,
                  touched_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15,
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                      (SELECT COALESCE(MAX(touched_seq), 0) + 1 FROM zavet_decisions))
              ON CONFLICT(repo, id) DO UPDATE SET
                 slug = excluded.slug,
@@ -1494,6 +1495,7 @@ impl Store {
                 origin = excluded.origin,
                 verified = excluded.verified,
                 corrected_by = excluded.corrected_by,
+                links = excluded.links,
                 touched_seq = (SELECT COALESCE(MAX(touched_seq), 0) + 1 FROM zavet_decisions)",
         )
         .bind(repo)
@@ -1511,6 +1513,7 @@ impl Store {
         .bind(&cap.origin)
         .bind(cap.verified)
         .bind(&cap.corrected_by)
+        .bind(links_json(&cap.links))
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM zavet_guards WHERE repo = ?1 AND decision_id = ?2")
@@ -1612,7 +1615,7 @@ impl Store {
         let row = sqlx::query(
             "SELECT repo, id, slug, title, status, path, supersedes, body_md,
                     first_commit, last_commit, created_at, updated_at,
-                    source_session, content_hash, origin, verified, corrected_by
+                    source_session, content_hash, origin, verified, corrected_by, links
              FROM zavet_decisions WHERE repo = ?1 AND id = ?2",
         )
         .bind(repo)
@@ -1763,7 +1766,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT repo, id, slug, title, status, path, supersedes, body_md,
                     first_commit, last_commit, created_at, updated_at,
-                    source_session, content_hash, origin, verified, corrected_by
+                    source_session, content_hash, origin, verified, corrected_by, links
              FROM zavet_decisions WHERE repo = ?1 ORDER BY id ASC",
         )
         .bind(repo)
@@ -1828,7 +1831,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT repo, id, slug, title, status, path, supersedes, body_md,
                     first_commit, last_commit, created_at, updated_at,
-                    source_session, content_hash, origin, verified, corrected_by,
+                    source_session, content_hash, origin, verified, corrected_by, links,
                     touched_seq
              FROM zavet_decisions WHERE touched_seq > ?1
              ORDER BY touched_seq ASC LIMIT ?2",
@@ -2083,31 +2086,24 @@ impl Store {
             .collect())
     }
 
-    /// The decisions `id` corrects — the reverse of `corrected_by`, so a
-    /// record can say what it fixes without either side editing the other.
-    /// Ordered by id; a record may correct more than one.
-    pub async fn zavet_corrects(&self, repo: &str, id: &str) -> Result<Vec<String>, Error> {
+    /// Every decision in `repo` as [`crate::zavet::lineage`] wants it, ordered
+    /// by id. No bodies, guards or checks: the walk needs none of them.
+    pub async fn zavet_lineage_nodes(&self, repo: &str) -> Result<Vec<LineageNode>, Error> {
         let rows = sqlx::query(
-            "SELECT id FROM zavet_decisions WHERE repo = ?1 AND corrected_by = ?2 ORDER BY id",
+            "SELECT id, title, status, links FROM zavet_decisions WHERE repo = ?1 ORDER BY id",
         )
         .bind(repo)
-        .bind(id)
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows.iter().map(|r| r.get::<String, _>("id")).collect())
-    }
-
-    /// The decision that superseded `id` (the reverse of a record's own
-    /// `supersedes` link), if captured.
-    pub async fn zavet_superseded_by(&self, repo: &str, id: &str) -> Result<Option<String>, Error> {
-        let row = sqlx::query(
-            "SELECT id FROM zavet_decisions WHERE repo = ?1 AND supersedes = ?2 LIMIT 1",
-        )
-        .bind(repo)
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|r| r.get("id")))
+        Ok(rows
+            .iter()
+            .map(|r| LineageNode {
+                id: r.get("id"),
+                title: r.get("title"),
+                status: r.get("status"),
+                links: links_from_json(r.get("links")),
+            })
+            .collect())
     }
 
     /// Checks bound to one decision or spec, in declaration order.
@@ -3085,6 +3081,18 @@ pub struct ZavetDecisionCapture {
     /// record stays `active` and keeps its body — recall paths just lead with
     /// the correction. Canonical `D-NNNN`, possibly dangling.
     pub corrected_by: Option<String>,
+    /// Every lineage pointer, in declaration order. `supersedes` and
+    /// `corrected_by` above hold one each and stay for older clouds.
+    pub links: Vec<ZavetLink>,
+}
+
+/// A pointer from one decision to another.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ZavetLink {
+    /// `supersedes` | `superseded-by` | `corrected-by` | `amends`.
+    pub kind: String,
+    /// Canonical decision id, possibly dangling.
+    pub to: String,
 }
 
 /// One verification binding: a human label and the command that proves it.
@@ -3160,6 +3168,7 @@ pub struct ZavetDecisionRow {
     pub origin: Option<String>,
     pub verified: Option<bool>,
     pub corrected_by: Option<String>,
+    pub links: Vec<ZavetLink>,
     pub guards: Vec<String>,
     pub checks: Vec<ZavetCheck>,
 }
@@ -3488,6 +3497,14 @@ fn row_to_zavet_commit_ref(row: &sqlx::sqlite::SqliteRow) -> ZavetCommitRef {
     }
 }
 
+fn links_json(links: &[ZavetLink]) -> String {
+    serde_json::to_string(links).unwrap_or_else(|_| "[]".into())
+}
+
+fn links_from_json(json: String) -> Vec<ZavetLink> {
+    serde_json::from_str(&json).unwrap_or_default()
+}
+
 fn row_to_zavet_decision(row: &sqlx::sqlite::SqliteRow) -> ZavetDecisionRow {
     ZavetDecisionRow {
         repo: row.get("repo"),
@@ -3507,6 +3524,7 @@ fn row_to_zavet_decision(row: &sqlx::sqlite::SqliteRow) -> ZavetDecisionRow {
         origin: row.get("origin"),
         verified: row.get("verified"),
         corrected_by: row.get("corrected_by"),
+        links: links_from_json(row.get("links")),
         guards: Vec::new(),
         checks: Vec::new(),
     }
@@ -5445,6 +5463,7 @@ mod tests {
                 command: "run-the-capture-suite".into(),
             }],
             corrected_by: None,
+            links: Vec::new(),
         }
     }
 

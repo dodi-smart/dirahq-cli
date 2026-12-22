@@ -14,8 +14,8 @@ use crate::store::{
     ZavetCheck, ZavetDecisionRow, ZavetGuardEventSyncRow, ZavetSpecRow, ZavetTrailerSyncRow,
 };
 use dira_contract::{
-    KnowledgeBatch, KnowledgeCheck, KnowledgeDecision, KnowledgeGuardEvent, KnowledgeLoopLint,
-    KnowledgeRepoStats, KnowledgeSpec, KnowledgeTrailerRef,
+    KnowledgeBatch, KnowledgeCheck, KnowledgeDecision, KnowledgeGuardEvent, KnowledgeLink,
+    KnowledgeLoopLint, KnowledgeRepoStats, KnowledgeSpec, KnowledgeTrailerRef,
 };
 use serde::Deserialize;
 
@@ -112,6 +112,14 @@ fn decision_to_wire(row: &ZavetDecisionRow, tier: KnowledgeTier) -> KnowledgeDec
         verified: row.verified,
         guards: row.guards.clone(),
         corrected_by: row.corrected_by.clone(),
+        links: row
+            .links
+            .iter()
+            .map(|l| KnowledgeLink {
+                kind: l.kind.clone(),
+                to: l.to.clone(),
+            })
+            .collect(),
         checks: checks_to_wire(&row.checks, tier),
         // Content flows only at the full tier — the metadata arm never even
         // reads the column's value into the wire struct.

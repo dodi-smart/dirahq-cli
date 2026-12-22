@@ -187,6 +187,13 @@
             "null"
           ]
         },
+        "links": {
+          "description": "Every lineage pointer the record declares. `supersedes` and\n`correctedBy` carry one each; a record can be corrected twice.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/KnowledgeLink"
+          }
+        },
         "origin": {
           "description": "How the record came to be: `recorded` | `reverse-engineered` | …",
           "type": [
@@ -312,6 +319,24 @@
         "at",
         "decisionId",
         "kind"
+      ]
+    },
+    "KnowledgeLink": {
+      "description": "A pointer from one decision to another. Ids and an enum word: metadata.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "`supersedes` | `superseded-by` | `corrected-by` | `amends` (open set —\nignore a kind you do not know).",
+          "type": "string"
+        },
+        "to": {
+          "description": "Canonical decision id. May name a record that was never captured.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "to"
       ]
     },
     "KnowledgeLoopLint": {

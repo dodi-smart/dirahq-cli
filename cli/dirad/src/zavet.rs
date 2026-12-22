@@ -10,11 +10,12 @@ use crate::control::lock_recover;
 use crate::state::AppState;
 use dira_core::config::ZavetMode;
 use dira_core::protocol::{
-    Response, ZavetCheckView, ZavetDecisionView, ZavetDecisionsView, ZavetGuardStatView,
-    ZavetPresence, ZavetSpecView, ZavetSpecWhyView, ZavetStatusView, ZavetSyncView,
-    ZavetUncapturedView, ZavetWhyView,
+    Response, ZavetCheckView, ZavetDecisionRef, ZavetDecisionView, ZavetDecisionsView,
+    ZavetGuardStatView, ZavetPresence, ZavetSpecView, ZavetSpecWhyView, ZavetStatusView,
+    ZavetSyncView, ZavetUncapturedView, ZavetWhyView,
 };
 use dira_core::store::{ZavetDecisionRow, ZavetKind, ZavetSpecRow};
+use dira_core::zavet::Rank;
 pub use dira_core::zavet::{
     canonical_decision_id, parse_config, parse_guard_event, GuardEventV1, ZavetConfig, CONFIG_PATH,
     ZAVET_DIR,
@@ -518,6 +519,7 @@ fn decision_view(d: &ZavetDecisionRow) -> ZavetDecisionView {
         origin: d.origin.clone(),
         verified: d.verified,
         corrected_by: d.corrected_by.clone(),
+        links: d.links.clone(),
         checks: d.checks.iter().map(check_view).collect(),
         // Both are batch-computed by the callers that have a repo to ask —
         // `why` reports them its own way and leaves these empty.
@@ -532,8 +534,8 @@ fn decision_view(d: &ZavetDecisionRow) -> ZavetDecisionView {
 /// micro-decisions with no record, which can be the entire answer for a
 /// question like "why is the timeout 10s".
 struct ZavetSearchResults {
-    decisions: Vec<(ZavetDecisionRow, u32)>,
-    specs: Vec<(ZavetSpecRow, u32)>,
+    decisions: Vec<(ZavetDecisionRow, Rank)>,
+    specs: Vec<(ZavetSpecRow, Rank)>,
     trailers: Vec<dira_core::protocol::ZavetTrailerHit>,
 }
 
@@ -563,63 +565,85 @@ async fn search(state: &AppState, repo: &str, query: &str) -> ZavetSearchResults
         .zavet_all_trailers(repo)
         .await
         .unwrap_or_default();
-    let mut hits: Vec<(ZavetDecisionRow, u32)> = decisions
-        .into_iter()
-        .filter_map(|d| {
-            let doc = dira_core::zavet::SearchDoc {
-                id: &d.id,
-                title: d.title.as_deref(),
-                slug: d.slug.as_deref(),
-                body: d.body_md.as_deref(),
-                guards: &d.guards,
-                trailers: all_trailers
-                    .iter()
-                    .filter(|(_, _, _, id)| id.as_deref() == Some(d.id.as_str()))
-                    .map(|(_, _, v, _)| v.as_str())
-                    .collect(),
-            };
-            let score = dira_core::zavet::score(&doc, &terms);
-            (score > 0).then_some((d, score))
+    // One corpus, one ranking: decisions, then specs, then orphan trailers (no
+    // decision ref; a match on an attached trailer surfaces via its decision).
+    // Ranked apart, their scores would not be comparable, and `why` compares
+    // them to decide whether one answer stands out.
+    let linked: Vec<String> = specs.iter().map(|s| s.decisions.join(" ")).collect();
+    let (attached, orphans): (Vec<_>, Vec<_>) =
+        all_trailers.iter().partition(|(_, _, _, id)| id.is_some());
+    let docs: Vec<dira_core::zavet::SearchDoc> = decisions
+        .iter()
+        .map(|d| dira_core::zavet::SearchDoc {
+            title: d.title.as_deref(),
+            slug: d.slug.as_deref(),
+            body: d.body_md.as_deref(),
+            globs: &d.guards,
+            refs: attached
+                .iter()
+                .filter(|(_, _, _, id)| id.as_deref() == Some(d.id.as_str()))
+                .map(|(_, _, v, _)| v.as_str())
+                .collect(),
+            retired: d.status.as_deref() == Some("superseded"),
         })
+        .chain(
+            specs
+                .iter()
+                .zip(&linked)
+                .map(|(s, linked)| dira_core::zavet::SearchDoc {
+                    title: s.title.as_deref(),
+                    slug: Some(&s.slug),
+                    body: s.body_md.as_deref(),
+                    globs: &s.paths,
+                    refs: vec![linked.as_str()],
+                    retired: false,
+                }),
+        )
+        .chain(
+            orphans
+                .iter()
+                .map(|(_, key, value, _)| dira_core::zavet::SearchDoc {
+                    slug: Some(key),
+                    body: Some(value),
+                    ..Default::default()
+                }),
+        )
         .collect();
-    hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    let scores = dira_core::zavet::rank(&docs, &terms);
+    drop(docs);
+    let (decision_scores, rest) = scores.split_at(decisions.len());
+    let (spec_scores, trailer_scores) = rest.split_at(specs.len());
 
-    // Specs rank with the same weights: the slug fills the slug slot, path
-    // globs fill the guards slot, and the linked decision ids join the
-    // searchable trailer text (so "D-0001" finds the specs covering it).
-    let mut spec_hits: Vec<(ZavetSpecRow, u32)> = specs
-        .into_iter()
-        .filter_map(|s| {
-            let linked = s.decisions.join(" ");
-            let doc = dira_core::zavet::SearchDoc {
-                id: &s.slug,
-                title: s.title.as_deref(),
-                slug: Some(&s.slug),
-                body: s.body_md.as_deref(),
-                guards: &s.paths,
-                trailers: vec![linked.as_str()],
-            };
-            let score = dira_core::zavet::score(&doc, &terms);
-            (score > 0).then_some((s, score))
-        })
+    let mut trailers: Vec<dira_core::protocol::ZavetTrailerHit> = orphans
+        .iter()
+        .zip(trailer_scores)
+        .filter(|(_, rank)| rank.score > 0)
+        .map(
+            |((sha, key, value, _), rank)| dira_core::protocol::ZavetTrailerHit {
+                sha: sha.clone(),
+                key: key.clone(),
+                value: value.clone(),
+                score: rank.score,
+            },
+        )
         .collect();
-    spec_hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.slug.cmp(&b.0.slug)));
-
-    // Orphan trailers (no decision ref) rank as hits of their own — a match
-    // on an attached trailer already surfaces via its decision above.
-    let mut trailers: Vec<dira_core::protocol::ZavetTrailerHit> = all_trailers
+    // On a tie the newer record leads: ids are minted in order.
+    let mut hits: Vec<(ZavetDecisionRow, Rank)> = decisions
         .into_iter()
-        .filter(|(_, _, _, id)| id.is_none())
-        .filter_map(|(sha, key, value, _)| {
-            let score = dira_core::zavet::score_trailer(&key, &value, &terms);
-            (score > 0).then_some(dira_core::protocol::ZavetTrailerHit {
-                sha,
-                key,
-                value,
-                score,
-            })
-        })
+        .zip(decision_scores.iter().copied())
+        .filter(|(_, rank)| rank.score > 0)
         .collect();
+    hits.sort_by(|a, b| b.1.score.cmp(&a.1.score).then_with(|| b.0.id.cmp(&a.0.id)));
+    let mut spec_hits: Vec<(ZavetSpecRow, Rank)> = specs
+        .into_iter()
+        .zip(spec_scores.iter().copied())
+        .filter(|(_, rank)| rank.score > 0)
+        .collect();
+    spec_hits.sort_by(|a, b| {
+        b.1.score
+            .cmp(&a.1.score)
+            .then_with(|| a.0.slug.cmp(&b.0.slug))
+    });
     trailers.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.sha.cmp(&b.sha)));
     trailers.truncate(5);
 
@@ -916,13 +940,13 @@ pub async fn wiki(
                 .decisions
                 .iter()
                 .take(10)
-                .map(|(d, s)| search_hit(d, *s))
+                .map(|(d, s)| search_hit(d, s.score))
                 .collect(),
             specs: results
                 .specs
                 .iter()
                 .take(5)
-                .map(|(sp, s)| spec_search_hit(sp, *s))
+                .map(|(sp, s)| spec_search_hit(sp, s.score))
                 .collect(),
             trailers: results.trailers,
         };
@@ -1563,7 +1587,8 @@ pub async fn why(
     // Free text ranks decisions AND specs with ONE confidence rule: the top
     // entity answers in full iff its score at least doubles the runner-up —
     // its own kind's second, the other kind's best, or the best orphan
-    // trailer, whichever is stronger (a sole hit trivially qualifies). Ties
+    // trailer, whichever is stronger, and it holds most of the question's
+    // words. Ties
     // prefer decisions (records outrank documents). Anything less confident
     // returns the ranked matches rather than guessing; when only trailers
     // matched, the trailers ARE the answer. Zero is a clean pointer to the wiki.
@@ -1575,18 +1600,18 @@ pub async fn why(
             ),
         };
     }
-    let d1 = results.decisions.first().map(|(_, s)| *s).unwrap_or(0);
-    let s1 = results.specs.first().map(|(_, s)| *s).unwrap_or(0);
-    let d2 = results.decisions.get(1).map(|(_, s)| *s).unwrap_or(0);
-    let s2 = results.specs.get(1).map(|(_, s)| *s).unwrap_or(0);
+    let decision_at = |i: usize| results.decisions.get(i).map(|h| h.1).unwrap_or_default();
+    let spec_at = |i: usize| results.specs.get(i).map(|h| h.1).unwrap_or_default();
     let best_trailer = results.trailers.first().map(|t| t.score).unwrap_or(0);
-    let (top, own_second, other_top, spec_wins) = if d1 >= s1 {
-        (d1, d2, s1, false)
+    let spec_wins = spec_at(0).score > decision_at(0).score;
+    let (top, own_second, other_top) = if spec_wins {
+        (spec_at(0), spec_at(1), decision_at(0))
     } else {
-        (s1, s2, d1, true)
+        (decision_at(0), decision_at(1), spec_at(0))
     };
-    // `top > 0` guarantees the winning list is non-empty.
-    if top > 0 && top >= own_second.max(other_top).max(best_trailer) * 2 {
+    let runner_up = own_second.score.max(other_top.score).max(best_trailer);
+    // `top.score > 0` guarantees the winning list is non-empty.
+    if top.score > 0 && top.covers && top.score >= runner_up * 2 {
         return if spec_wins {
             let (spec, _) = results.specs.remove(0);
             spec_why(state, &repo, spec, Some(query), root).await
@@ -1601,13 +1626,13 @@ pub async fn why(
             .decisions
             .iter()
             .take(5)
-            .map(|(d, s)| search_hit(d, *s))
+            .map(|(d, s)| search_hit(d, s.score))
             .collect(),
         specs: results
             .specs
             .iter()
             .take(5)
-            .map(|(sp, s)| spec_search_hit(sp, *s))
+            .map(|(sp, s)| spec_search_hit(sp, s.score))
             .collect(),
         trailers: results.trailers,
     }
@@ -1634,19 +1659,39 @@ async fn decision_why(
     matched_query: Option<String>,
 ) -> Response {
     let decision_id = decision.id.clone();
-    // Reverse supersedes link: the decision that replaced this one, if captured.
-    let superseded_by = state
+    let nodes = state
         .store
-        .zavet_superseded_by(repo, &decision_id)
-        .await
-        .unwrap_or(None);
-    // Reverse errata link: the records THIS one corrects. The forward
-    // direction rides on the record itself (`corrected_by`).
-    let corrects = state
-        .store
-        .zavet_corrects(repo, &decision_id)
+        .zavet_lineage_nodes(repo)
         .await
         .unwrap_or_default();
+    let lineage = dira_core::zavet::lineage(&nodes, &decision_id);
+    let named = |ids: Vec<String>| -> Vec<ZavetDecisionRef> {
+        ids.into_iter()
+            .map(|id| ZavetDecisionRef {
+                title: nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .and_then(|n| n.title.clone()),
+                id,
+            })
+            .collect()
+    };
+    let current = if lineage.current == [decision_id.as_str()] {
+        Vec::new()
+    } else {
+        named(lineage.current)
+    };
+    let read_with = named(lineage.read_with);
+    // A pointer at a record this daemon never captured still names one. A known
+    // one is settled above: an active record is read with it, not replaced.
+    let superseded_by = lineage.superseded_by.or_else(|| {
+        decision
+            .links
+            .iter()
+            .find(|l| l.kind == "superseded-by" && nodes.iter().all(|n| n.id != l.to))
+            .map(|l| l.to.clone())
+    });
+    let corrects = lineage.corrects;
     let commits = state
         .store
         .zavet_commits_for_decision(repo, &decision_id)
@@ -1687,6 +1732,8 @@ async fn decision_why(
         decision: decision_view(&decision),
         superseded_by,
         corrects,
+        current,
+        read_with,
         commits: commit_views(commits),
         guard_stats: guard_stat_views(stats),
         total_human_seconds,

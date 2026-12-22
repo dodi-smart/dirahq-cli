@@ -9,7 +9,11 @@
 //! corpus README for the projection rules and the documented out-of-scope
 //! divergences.
 
-use dira_core::zavet::{parse_config, parse_decision, parse_spec, ZavetConfig};
+use dira_core::store::ZavetDecisionCapture;
+use dira_core::zavet::{
+    canonical_decision_id, lineage, parse_config, parse_decision, parse_spec, LineageNode,
+    ZavetConfig,
+};
 use std::path::{Path, PathBuf};
 
 fn corpus() -> PathBuf {
@@ -40,12 +44,29 @@ fn corpus_config() -> ZavetConfig {
         .unwrap_or_default()
 }
 
+/// Every record of a corpus subdirectory the parser accepts, in file order.
+/// Rejected documents yield nothing, matching the awk.
+fn decisions(sub: &str) -> Vec<ZavetDecisionCapture> {
+    let cfg = corpus_config();
+    md_files(sub)
+        .iter()
+        .filter_map(|f| {
+            let text = std::fs::read_to_string(f).unwrap();
+            let name = f.file_name().unwrap().to_str().unwrap();
+            parse_decision(&text, &format!(".zavet/decisions/{name}"), &cfg)
+        })
+        .collect()
+}
+
 fn golden(name: &str) -> String {
     std::fs::read_to_string(corpus().join("expected").join(name)).expect("golden exists")
 }
 
 fn assert_matches_golden(name: &str, actual: &str) {
-    let expected = golden(name);
+    assert_same(name, &golden(name), actual);
+}
+
+fn assert_same(name: &str, expected: &str, actual: &str) {
     assert_eq!(
         expected, actual,
         "\n--- {name}: Rust projection diverges from the shared golden ---\n\
@@ -56,15 +77,7 @@ fn assert_matches_golden(name: &str, actual: &str) {
 #[test]
 fn decisions_meta_matches_golden() {
     let mut out = String::new();
-    for f in md_files("decisions") {
-        let text = std::fs::read_to_string(&f).unwrap();
-        let rel = format!(
-            ".zavet/decisions/{}",
-            f.file_name().unwrap().to_str().unwrap()
-        );
-        let Some(cap) = parse_decision(&text, &rel, &corpus_config()) else {
-            continue; // rejected documents yield no rows, matching the awk
-        };
+    for cap in decisions("decisions") {
         out.push_str(&format!(
             "{}\t{}\t{}\n",
             cap.id,
@@ -78,15 +91,7 @@ fn decisions_meta_matches_golden() {
 #[test]
 fn decisions_guards_matches_golden() {
     let mut out = String::new();
-    for f in md_files("decisions") {
-        let text = std::fs::read_to_string(&f).unwrap();
-        let rel = format!(
-            ".zavet/decisions/{}",
-            f.file_name().unwrap().to_str().unwrap()
-        );
-        let Some(cap) = parse_decision(&text, &rel, &corpus_config()) else {
-            continue;
-        };
+    for cap in decisions("decisions") {
         // Guard rows emit for ACTIVE decisions only (the enforcement surface).
         if cap.status.as_deref().unwrap_or("active") != "active" {
             continue;
@@ -96,6 +101,51 @@ fn decisions_guards_matches_golden() {
         }
     }
     assert_matches_golden("decisions-guards.tsv", &out);
+}
+
+/// The sh side reports a target verbatim and this side canonicalizes it, so the
+/// golden's third column goes through the same canonicalization.
+#[test]
+fn decision_links_matches_golden() {
+    let cfg = corpus_config();
+    let mut out = String::new();
+    for cap in decisions("decisions") {
+        for l in &cap.links {
+            out.push_str(&format!("{}\t{}\t{}\n", cap.id, l.kind, l.to));
+        }
+    }
+    let expected: String = golden("decision-links.tsv")
+        .lines()
+        .map(|line| {
+            let (head, to) = line.rsplit_once('\t').expect("three columns");
+            let to = canonical_decision_id(to, cfg.id_width).expect("a decision id");
+            format!("{head}\t{to}\n")
+        })
+        .collect();
+    assert_same("decision-links.tsv", &expected, &out);
+}
+
+#[test]
+fn lineage_matches_golden() {
+    let nodes: Vec<LineageNode> = decisions("lineage")
+        .into_iter()
+        .map(|d| LineageNode {
+            id: d.id,
+            title: d.title,
+            status: d.status,
+            links: d.links,
+        })
+        .collect();
+    let mut out = String::new();
+    for n in &nodes {
+        let l = lineage(&nodes, &n.id);
+        let read_with = match l.read_with.join(" ") {
+            s if s.is_empty() => "-".to_string(),
+            s => s,
+        };
+        out.push_str(&format!("{}\t{}\t{read_with}\n", n.id, l.current.join(" ")));
+    }
+    assert_matches_golden("decision-lineage.tsv", &out);
 }
 
 #[test]
@@ -123,15 +173,7 @@ fn specs_meta_matches_golden() {
 #[test]
 fn decision_checks_matches_golden() {
     let mut out = String::new();
-    for f in md_files("decisions") {
-        let text = std::fs::read_to_string(&f).unwrap();
-        let rel = format!(
-            ".zavet/decisions/{}",
-            f.file_name().unwrap().to_str().unwrap()
-        );
-        let Some(cap) = parse_decision(&text, &rel, &corpus_config()) else {
-            continue;
-        };
+    for cap in decisions("decisions") {
         // Unlike guards, checks emit for superseded records too: a check is a
         // claim about how the record was verified, not an enforcement surface.
         for c in &cap.checks {

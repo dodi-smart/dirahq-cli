@@ -3,7 +3,8 @@
 //! capture path feeds this from `git show`/`git log` output, and a future CI
 //! mode reuses it verbatim.
 
-use crate::store::{ZavetCheck, ZavetDecisionCapture, ZavetSpecCapture, ZavetTrailer};
+use crate::store::{ZavetCheck, ZavetDecisionCapture, ZavetLink, ZavetSpecCapture, ZavetTrailer};
+use std::collections::{HashMap, HashSet};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -517,19 +518,11 @@ pub fn parse_decision(text: &str, path: &str, cfg: &ZavetConfig) -> Option<Zavet
             ("id", FmValue::Scalar(v)) => cap.id = unquote(decomment(v)).to_string(),
             ("title", FmValue::Scalar(v)) => cap.title = non_empty(unquote(v)),
             ("status", FmValue::Scalar(v)) => cap.status = non_empty(unquote(decomment(v))),
-            ("supersedes", FmValue::Scalar(v)) => cap.supersedes = non_empty(unquote(decomment(v))),
             ("origin", FmValue::Scalar(v)) => cap.origin = non_empty(unquote(decomment(v))),
             ("verified", FmValue::Scalar(v)) => cap.verified = parse_bool(v),
             ("guards", FmValue::List(items)) => cap.guards.extend(clean_list(items)),
             ("checks", FmValue::List(items)) => cap.checks.extend(clean_checks(items)),
-            // The errata pointer. A record stays `active` and keeps its body
-            // (append-only); this is how ONE claim inside it is marked wrong
-            // without superseding the whole record. Uncanonicalizable values
-            // drop rather than reject the document — a typo'd pointer must not
-            // cost the record itself.
-            ("corrected-by", FmValue::Scalar(v)) => {
-                cap.corrected_by = canonical_decision_id(unquote(decomment(v)), cfg.id_width)
-            }
+            (kind, value) if LINK_KINDS.contains(&kind) => add_links(&mut cap, kind, value, cfg),
             _ => {} // unknown keys (tags, …) are fine
         }
     }
@@ -542,6 +535,150 @@ pub fn parse_decision(text: &str, path: &str, cfg: &ZavetConfig) -> Option<Zavet
     }
     cap.slug = slug_of(path, &cap.id);
     Some(cap)
+}
+
+/// Frontmatter keys that point from one decision to another.
+pub const LINK_KINDS: &[&str] = &["supersedes", "superseded-by", "corrected-by", "amends"];
+
+/// Record every target of one lineage key. A scalar, an inline list, a block
+/// list and the key repeated all mean the same thing; none drops a value.
+///
+/// Targets that don't canonicalize drop rather than reject the document: a
+/// typo'd pointer must not cost the record itself.
+fn add_links(cap: &mut ZavetDecisionCapture, kind: &str, value: &FmValue, cfg: &ZavetConfig) {
+    let raw: Vec<String> = match value {
+        FmValue::Scalar(v) => vec![unquote(decomment(v)).to_string()],
+        FmValue::List(items) => clean_list(items).collect(),
+    };
+    for r in raw {
+        let id = canonical_decision_id(&r, cfg.id_width);
+        // The single-value fields older clouds read: the last one wins, and
+        // `supersedes` stays verbatim, as both always have.
+        match kind {
+            "supersedes" => cap.supersedes = non_empty(&r).or(cap.supersedes.take()),
+            "corrected-by" => cap.corrected_by = id.clone().or(cap.corrected_by.take()),
+            _ => {}
+        }
+        if let Some(to) = id {
+            let link = ZavetLink {
+                kind: kind.to_string(),
+                to,
+            };
+            if !cap.links.contains(&link) {
+                cap.links.push(link);
+            }
+        }
+    }
+}
+
+/// One decision as the lineage walk sees it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LineageNode {
+    pub id: String,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub links: Vec<ZavetLink>,
+}
+
+/// Where one decision stands today.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lineage {
+    /// The record itself, or the end of its supersession chain.
+    pub current: Vec<String>,
+    /// Records that correct or amend the current one, followed all the way,
+    /// nearest first.
+    pub read_with: Vec<String>,
+    /// The next hop: the record that replaced this one directly.
+    pub superseded_by: Option<String>,
+    /// Records this one corrects.
+    pub corrects: Vec<String>,
+}
+
+/// Resolve [`Lineage`] for `id`. The same rules as the plugin's
+/// `zavet lineage`: a link counts from either end, a `proposed` record changes
+/// nothing yet, a supersession whose old record is still marked active (from
+/// either end) means both are read, and a loop ends the walk.
+pub fn lineage(nodes: &[LineageNode], id: &str) -> Lineage {
+    let status: HashMap<&str, &str> = nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.status.as_deref().unwrap_or("active")))
+        .collect();
+    let mut replaced: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut noted: HashMap<&str, Vec<&str>> = HashMap::new();
+    for n in nodes {
+        let from = n.id.as_str();
+        for l in &n.links {
+            let to = l.to.as_str();
+            if from == to || !status.contains_key(to) {
+                continue;
+            }
+            let proposed = status[from] == "proposed";
+            let (map, key, value) = match l.kind.as_str() {
+                "superseded-by" if status[from] == "superseded" => (&mut replaced, from, to),
+                "superseded-by" | "corrected-by" => (&mut noted, from, to),
+                "supersedes" if !proposed && status[to] == "superseded" => {
+                    (&mut replaced, to, from)
+                }
+                "supersedes" | "amends" if !proposed => (&mut noted, to, from),
+                _ => continue,
+            };
+            let targets = map.entry(key).or_default();
+            if !targets.contains(&value) {
+                targets.push(value);
+            }
+        }
+    }
+
+    // The ends of the supersession chain from `start`, in order.
+    let heads = |start: &str| -> Vec<String> {
+        let (mut seen, mut out, mut stack) = (HashSet::new(), Vec::new(), vec![start]);
+        while let Some(at) = stack.pop() {
+            if !seen.insert(at.to_string()) {
+                continue;
+            }
+            match replaced.get(at) {
+                Some(next) if status.get(at) == Some(&"superseded") => {
+                    stack.extend(next.iter().rev())
+                }
+                _ => out.push(at.to_string()),
+            }
+        }
+        out
+    };
+
+    let mut current = heads(id);
+    if current.is_empty() {
+        current.push(id.to_string());
+    }
+    let mut queue = current.clone();
+    let mut at = 0;
+    while at < queue.len() {
+        for next in noted.get(queue[at].as_str()).into_iter().flatten() {
+            for head in heads(next) {
+                if !queue.contains(&head) {
+                    queue.push(head);
+                }
+            }
+        }
+        at += 1;
+    }
+    Lineage {
+        read_with: queue.split_off(current.len()),
+        current,
+        superseded_by: replaced
+            .get(id)
+            .and_then(|r| r.first())
+            .map(|r| r.to_string()),
+        corrects: nodes
+            .iter()
+            .filter(|n| {
+                n.links
+                    .iter()
+                    .any(|l| l.kind == "corrected-by" && l.to == id)
+            })
+            .map(|n| n.id.clone())
+            .collect(),
+    }
 }
 
 /// Parse a living spec file into a [`ZavetSpecCapture`].
@@ -738,55 +875,118 @@ pub fn tokenize_query(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// One decision's searchable text, assembled by the caller from the store.
+/// One searchable thing: a decision, a spec, or an orphan commit trailer.
+#[derive(Debug, Clone, Default)]
 pub struct SearchDoc<'a> {
-    pub id: &'a str,
     pub title: Option<&'a str>,
     pub slug: Option<&'a str>,
     pub body: Option<&'a str>,
-    pub guards: &'a [String],
-    /// Values of trailers referencing this decision.
-    pub trailers: Vec<&'a str>,
+    /// Guards, or a spec's paths.
+    pub globs: &'a [String],
+    /// Trailers citing it, or the ids it links.
+    pub refs: Vec<&'a str>,
+    /// Superseded. Still found, but ranked under what replaced it.
+    pub retired: bool,
 }
 
-/// Relevance of `doc` for the tokenized `terms` — a weighted contains-count
-/// (title 5, slug 4, trailers 2, guards 2, body 1). Zero means "no term
-/// matched anywhere". Grep-grade on purpose: single-repo scale, no index.
-pub fn score(doc: &SearchDoc<'_>, terms: &[String]) -> u32 {
-    let title = doc.title.map(str::to_ascii_lowercase).unwrap_or_default();
-    let slug = doc.slug.map(str::to_ascii_lowercase).unwrap_or_default();
-    let body = doc.body.map(str::to_ascii_lowercase).unwrap_or_default();
-    let guards = doc.guards.join(" ").to_ascii_lowercase();
-    let trailers = doc.trailers.join(" ").to_ascii_lowercase();
-    let mut total = 0;
-    for term in terms {
-        let t = term.as_str();
-        if title.contains(t) {
-            total += 5;
+/// How well one [`SearchDoc`] answers a query.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rank {
+    /// Zero means no term matched.
+    pub score: u32,
+    /// It holds more than half of the question's words. A high score on one
+    /// rare word alone is a lead, not an answer.
+    pub covers: bool,
+}
+
+/// Rank `docs` for the tokenized `terms` with BM25, in input order.
+///
+/// A plain count of matching terms (what this replaced) returned most of a
+/// repo's records for an ordinary question and could not tell a rare word from
+/// a common one. The title counts four times, slug, globs and refs twice.
+pub fn rank(docs: &[SearchDoc<'_>], terms: &[String]) -> Vec<Rank> {
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+    let want: HashSet<String> = terms.iter().map(|t| stem(t)).collect();
+    let mut length = Vec::with_capacity(docs.len());
+    let mut counts: Vec<HashMap<String, f64>> = Vec::with_capacity(docs.len());
+    for d in docs {
+        let (mut len, mut tf) = (0.0, HashMap::new());
+        let globs = d.globs.join(" ");
+        let refs = d.refs.join(" ");
+        for (text, weight) in [
+            (d.title.unwrap_or_default(), 4.0),
+            (d.slug.unwrap_or_default(), 2.0),
+            (globs.as_str(), 2.0),
+            (refs.as_str(), 2.0),
+            (d.body.unwrap_or_default(), 1.0),
+        ] {
+            for word in tokenize_query(text) {
+                len += weight;
+                let word = stem(&word);
+                if want.contains(&word) {
+                    *tf.entry(word).or_insert(0.0) += weight;
+                }
+            }
         }
-        if slug.contains(t) {
-            total += 4;
-        }
-        if trailers.contains(t) {
-            total += 2;
-        }
-        if guards.contains(t) {
-            total += 2;
-        }
-        if body.contains(t) {
-            total += 1;
-        }
+        length.push(len);
+        counts.push(tf);
     }
-    total
+    let n = docs.len() as f64;
+    let average = (length.iter().sum::<f64>() / n.max(1.0)).max(1.0);
+    let mut idf: HashMap<&str, f64> = HashMap::new();
+    for term in &want {
+        let df = counts.iter().filter(|c| c.contains_key(term)).count() as f64;
+        idf.insert(term, (1.0 + (n - df + 0.5) / (df + 0.5)).ln());
+    }
+    docs.iter()
+        .zip(counts.iter().zip(&length))
+        .map(|(doc, (tf, len))| {
+            // Summed in a fixed order: float addition is not associative, and
+            // equal documents must tie.
+            let mut found: Vec<_> = tf.iter().collect();
+            found.sort_by(|a, b| a.0.cmp(b.0));
+            let mut score: f64 = found
+                .iter()
+                .map(|(term, f)| {
+                    idf[term.as_str()] * *f * (K1 + 1.0) / (*f + K1 * (1.0 - B + B * len / average))
+                })
+                .sum();
+            if doc.retired {
+                score /= 2.0;
+            }
+            Rank {
+                score: if score > 0.0 {
+                    ((score * 10.0).round() as u32).max(1)
+                } else {
+                    0
+                },
+                covers: tf.len() * 2 > want.len(),
+            }
+        })
+        .collect()
 }
 
-/// Relevance of an orphan commit trailer (a micro-decision with no record)
-/// for the tokenized `terms`: matched terms × 2 — the same weight [`score`]
-/// gives trailers attached to a decision, kept here so the ranking weights
-/// live in one file.
-pub fn score_trailer(key: &str, value: &str, terms: &[String]) -> u32 {
-    let text = format!("{key} {value}").to_ascii_lowercase();
-    terms.iter().filter(|t| text.contains(t.as_str())).count() as u32 * 2
+/// Cut plural and verb endings, so "guards" finds "guard". Crude on purpose:
+/// both sides go through it, so it only has to be consistent.
+fn stem(word: &str) -> String {
+    let n = word.chars().count();
+    let cut = |suffix: &str, min: usize| (n > min).then(|| word.strip_suffix(suffix)).flatten();
+    let base = if let Some(w) = cut("ing", 5) {
+        w.to_string()
+    } else if let Some(w) = cut("ies", 4) {
+        format!("{w}y")
+    } else if let Some(w) = cut("ed", 4) {
+        w.to_string()
+    } else if let Some(w) = cut("s", 3).filter(|w| !w.ends_with('s')) {
+        w.to_string()
+    } else {
+        word.to_string()
+    };
+    match base.strip_suffix('e') {
+        Some(w) if base.chars().count() > 4 => w.to_string(),
+        _ => base,
+    }
 }
 
 /// A short plain-prose excerpt of a record body: the first non-heading,
@@ -939,6 +1139,97 @@ mod tests {
             parse_decision(bad, ".zavet/decisions/D-0014.md", &ZavetConfig::default()).unwrap();
         assert_eq!(cap.corrected_by, None);
         assert_eq!(cap.id, "D-0014");
+    }
+
+    #[test]
+    fn every_form_of_a_link_is_kept_in_order() {
+        let doc = "---\nid: D-0014\ncorrected-by: D-7\ncorrected-by: D-0008  # second\n\
+                   supersedes: [D-0001, D-0002]\namends:\n  - D-0003\n  - D-0003\n  - nonsense\n---\nbody";
+        let cap =
+            parse_decision(doc, ".zavet/decisions/D-0014.md", &ZavetConfig::default()).unwrap();
+        let got: Vec<String> = cap
+            .links
+            .iter()
+            .map(|l| format!("{} {}", l.kind, l.to))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "corrected-by D-0007",
+                "corrected-by D-0008",
+                "supersedes D-0001",
+                "supersedes D-0002",
+                "amends D-0003"
+            ]
+        );
+        assert_eq!(cap.corrected_by.as_deref(), Some("D-0008"));
+    }
+
+    fn node(id: &str, status: &str, links: &[(&str, &str)]) -> LineageNode {
+        LineageNode {
+            id: id.into(),
+            title: None,
+            status: Some(status.into()),
+            links: links
+                .iter()
+                .map(|(k, t)| ZavetLink {
+                    kind: k.to_string(),
+                    to: t.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn lineage_names_the_next_hop_and_the_records_it_corrects() {
+        let nodes = [
+            node("D-0001", "superseded", &[]),
+            node(
+                "D-0002",
+                "superseded",
+                &[("supersedes", "D-0001"), ("superseded-by", "D-0003")],
+            ),
+            node("D-0003", "active", &[]),
+            node("D-0004", "active", &[("corrected-by", "D-0003")]),
+            node("D-0005", "proposed", &[("supersedes", "D-0003")]),
+        ];
+        let l = lineage(&nodes, "D-0001");
+        assert_eq!(l.superseded_by.as_deref(), Some("D-0002"));
+        assert_eq!(l.current, ["D-0003"]);
+        let l = lineage(&nodes, "D-0003");
+        assert_eq!(l.superseded_by, None, "a proposed record replaces nothing");
+        assert_eq!(l.corrects, ["D-0004"]);
+        assert_eq!(lineage(&nodes, "D-0099").current, ["D-0099"]);
+    }
+
+    #[test]
+    fn rank_prefers_rare_words_and_records_that_still_hold() {
+        let terms = tokenize_query("caching the prices");
+        let doc = |title, retired| SearchDoc {
+            title: Some(title),
+            retired,
+            ..Default::default()
+        };
+        let ranks = rank(
+            &[
+                doc("Cache prices for a day", true),
+                doc("Cache prices until written", false),
+                doc("Cache images", false),
+                doc("Cache fonts", false),
+                doc("Render on the server", false),
+            ],
+            &terms,
+        );
+        assert!(ranks[1].covers && !ranks[2].covers, "{ranks:?}");
+        let scores: Vec<u32> = ranks.iter().map(|r| r.score).collect();
+        assert!(
+            scores[1] > scores[0],
+            "the current record leads: {scores:?}"
+        );
+        assert!(scores[1] > scores[2] * 2, "a rare word counts: {scores:?}");
+        assert_eq!(scores[2], scores[3]);
+        assert_eq!(scores[4], 0);
+        assert!(rank(&[], &terms).is_empty());
     }
 
     #[test]

@@ -1,10 +1,10 @@
 ---
 title: Zavet capture pipeline
-version: 10
+version: 11
 origin: session
 verified: false
 confidence: high
-date: 2026-10-15
+date: 2026-12-22
 paths:
   - cli/dirad/src/capture.rs
   - cli/dirad/src/zavet.rs
@@ -223,7 +223,8 @@ commit poll. No filesystem watcher, no extra daemon.
   unknown. `dira zavet status` lists the rows still listed.
 - Storage: `zavet_decisions`/`zavet_guards` (0002), `zavet_specs`/
   `zavet_spec_paths`/`zavet_spec_decisions` (0003), `zavet_checks` +
-  `zavet_decisions.corrected_by` (0005), `zavet_trailers` keyed `(sha, seq)`.
+  `zavet_decisions.corrected_by` (0005), `zavet_decisions.links` (0012, every
+  lineage pointer as JSON, DIRASH-0071), `zavet_trailers` keyed `(sha, seq)`.
   `zavet_checks` keys a check to either subject (`subject_kind` +
   `subject_key`) rather than splitting into two tables. The columns and
   every consumer are identical. It is replaced wholesale on upsert like

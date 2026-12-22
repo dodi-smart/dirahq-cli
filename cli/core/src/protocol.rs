@@ -1053,6 +1053,9 @@ pub struct ZavetDecisionView {
     /// append-only record safe to leave standing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corrected_by: Option<String>,
+    /// Every lineage pointer the record declares, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<crate::store::ZavetLink>,
     /// How this record's invariants are verified. Empty means nobody has said
     /// — which is a finding, not a pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1228,6 +1231,14 @@ pub struct ZavetSessionCostView {
     pub output_tokens: u64,
 }
 
+/// A decision named by another one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZavetDecisionRef {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 /// `dira zavet why <id>` — the recorded knowledge plus what it cost.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ZavetWhyView {
@@ -1242,6 +1253,13 @@ pub struct ZavetWhyView {
     /// The decision that replaced this one, if any (reverse `supersedes` link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
+    /// What holds today when this record does not: the end of its
+    /// supersession chain. Empty when the record itself still holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub current: Vec<ZavetDecisionRef>,
+    /// Records that correct or amend what holds today, nearest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_with: Vec<ZavetDecisionRef>,
     /// Records THIS decision corrects (reverse `corrected-by` link) — the
     /// forward direction lives on `decision.corrected_by`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

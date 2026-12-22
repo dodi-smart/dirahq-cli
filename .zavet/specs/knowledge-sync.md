@@ -1,15 +1,15 @@
 ---
 title: Knowledge sync — the consent-gated second channel
-version: 4
+version: 5
 origin: session
 verified: false
 confidence: medium
-date: 2026-11-14
+date: 2026-12-22
 paths:
   - cli/core/src/sync/knowledge.rs
   - cli/dirad/src/knowledge_sync.rs
   - cli/dirad/src/zavet_sources.rs
-decisions: [D-0001, D-0020, DIRASH-0028, DIRASH-0030, DIRASH-0039, DIRASH-0040, DIRASH-0070]
+decisions: [D-0001, D-0020, DIRASH-0028, DIRASH-0030, DIRASH-0039, DIRASH-0040, DIRASH-0070, DIRASH-0071]
 ---
 
 ## Overview
@@ -89,6 +89,12 @@ code rather than recorded as it was built.
     `Spec:` names a captured slug; `None` when the repo has no spec). Both
     stay in the metadata retry.
   - `SessionRollup.spec` is the slug only (D-0001).
+
+- **Lineage links** (contract 2.3.0, DIRASH-0071). `KnowledgeDecision.links`
+  lists every `{kind, to}` pointer a record declares. Ids and an enum word, so
+  metadata at every tier. `supersedes` and `correctedBy` still carry one each
+  for clouds that predate it. Migration 0012 clears every stored record
+  hash, so the next reindex re-reads and re-sends all decisions once.
 
 - **Loop lints** (contract 2.2.0, DIRASH-0070). For each known repo with a
   `.dira/loop.yml`, the daemon runs `dira loop lint`'s code and sends a

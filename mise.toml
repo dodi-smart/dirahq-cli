@@ -14,12 +14,12 @@ bun = "latest"
 # Lint tools for the git hooks (hk.pkl) and the `hk` input of pr-checks.yml.
 # Pinned here so Renovate bumps them; keep hk in step with the version named in
 # the `amends` and `import` lines of hk.pkl.
-"aqua:jdx/hk" = "2.7.0"
+"aqua:jdx/hk" = "2.18.0"
 "aqua:koalaman/shellcheck" = "0.11.0"
 "aqua:crate-ci/typos" = "1.53.0"
 "aqua:gitleaks/gitleaks" = "8.30.1"
 # Not in the aqua registry yet, so the github: backend, which Renovate also reads.
-"github:jdx/jactionlint" = "2.6.0"
+"github:jdx/arbitre" = "3.1.0"
 
 # Turn the hk git hooks on for this clone after every `mise install`
 # (it runs even when nothing needed installing). CI skips it.

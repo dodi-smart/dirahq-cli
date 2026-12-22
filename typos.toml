@@ -30,6 +30,8 @@ extend-exclude = [
 extend-ignore-re = ["[A-Za-z0-9+/]{40,}={0,2}"]
 
 [default.extend-words]
+# The workflow linter hk runs. typos suggests "arbiter".
+arbitre = "arbitre"
 # typos suggests "unparsable". Both spellings are valid. Here `unparseable` is in
 # function names and in append-only .zavet records that cannot be reworded.
 unparseable = "unparseable"

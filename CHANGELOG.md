@@ -1,3 +1,22 @@
+## [0.15.0](https://github.com/dodi-smart/dirahq-cli/compare/v0.14.0...v0.15.0) (2026-12-22)
+
+### ✨ Features
+
+* **cli:** keep and follow every lineage link a decision declares ([dd1041a](https://github.com/dodi-smart/dirahq-cli/commit/dd1041af05bc81ec22b0d2a17b3d61618b912b8e))
+
+### 🐛 Bug Fixes
+
+* **cli:** read a lineage list written without brackets ([7b05523](https://github.com/dodi-smart/dirahq-cli/commit/7b05523a0f5a071ba5abf93c92b3e24578ef8752))
+* **cli:** refresh model pricing from models.dev ([e58a223](https://github.com/dodi-smart/dirahq-cli/commit/e58a223821687a36e8cd5a4e0a3802212804f549))
+* **cli:** refresh model pricing from models.dev ([9618b5f](https://github.com/dodi-smart/dirahq-cli/commit/9618b5fec3ca3e49da5b0560bfad85e4c3b82d00))
+* **cli:** refresh model pricing from models.dev ([b758231](https://github.com/dodi-smart/dirahq-cli/commit/b758231625b5d90fb3532e8d087e02d174598227))
+* **deps:** keep windows-sys at 0.61 and hold it there in Renovate ([fb46b45](https://github.com/dodi-smart/dirahq-cli/commit/fb46b452845316d3ee0800d960ffb7724795cd6e))
+* **deps:** update crates with open RustSec advisories and drop yanked versions ([d9c3a36](https://github.com/dodi-smart/dirahq-cli/commit/d9c3a36a1f0b461260eed9d2a46e27cefcea9da0))
+
+### 📚 Documentation
+
+* **repo:** link the decisions that amend an older record ([48a8a2e](https://github.com/dodi-smart/dirahq-cli/commit/48a8a2ee67442e90aac85c265c8ff92f89e10fb2))
+
 ## [0.14.0](https://github.com/dodi-smart/dirahq-cli/compare/v0.13.0...v0.14.0) (2026-11-14)
 
 ### ✨ Features

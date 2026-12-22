@@ -161,7 +161,7 @@ dira, or a malformed payload can never affect the hooks.
 ```json
 {
   "v": 1,
-  "kind": "guard_shown | guard_blocked | guard_complied | guard_overridden | decision_superseded",
+  "kind": "guard_shown | guard_blocked | guard_complied | guard_uncited | guard_overridden | decision_superseded",
   "decision_id": "D-0042",
   "file_path": "src/auth/session.ts",
   "cwd": "/abs/path/inside/repo",
@@ -190,8 +190,9 @@ budget:
   `Why: Rejected: Constraint: Refs: Supersedes: Spec:` (case-insensitive),
   first `D-NNNN` reference extracted; idempotent by `(sha, seq)`.
 - **Decision records** — `.zavet/decisions/*.md` files added/modified by each
-  walked commit: frontmatter (`id`, `title`, `status`, `guards`, `supersedes`,
-  `checks`, `corrected-by`) plus body, upserted by `(repo, id)` with
+  walked commit: frontmatter (`id`, `title`, `status`, `guards`, `checks`,
+  and the lineage pointers `supersedes`, `superseded-by`, `corrected-by`,
+  `amends`) plus body, upserted by `(repo, id)` with
   first-sight provenance (the
   introducing commit, its author date, and its attributed session are
   preserved forever); `content_hash` is the git blob oid.
@@ -220,6 +221,14 @@ one claim inside it turns out wrong; a corrected record stays `active` and
 keeps its body, and every recall path leads with the correction instead. The
 pointer may dangle — that is a finding for the plugin's `zavet check`, never a
 parse error.
+
+**Lineage.** `amends:` on a new record says it changes part of an older one that
+otherwise stands. Each of the four pointers takes one id, a list, or the key
+repeated, and dira keeps them all (DIRASH-0071). `dira zavet why` follows them
+from either end: a superseded record names the one that holds today, not the
+next hop, and a record that was corrected or amended names what to read with it.
+Records captured before this kept one correction each; `dira zavet reindex`
+reads those files again.
 
 **Staleness** is never materialized: no table stores per-commit paths, so it
 is computed at query time — `git log <last_commit>..HEAD -- :(glob)<path>…`
@@ -262,8 +271,9 @@ evidence still counts and is reported, so costs read as honest lower bounds.
   recorded knowledge. A decision id or an exact spec slug answers directly;
   free text ("why are we polling instead of a filesystem watcher") ranks
   decisions AND specs across titles, slugs, guards/paths, bodies, linked
-  decision ids, and trailer values — one confident hit (score ≥ 2× the
-  runner-up across both pools) answers in full, several return ranked
+  decision ids, and trailer values with BM25, a superseded record at half
+  weight — one confident hit (score ≥ 2× the runner-up across both pools, and
+  more than half of the question's words) answers in full, several return ranked
   matches with excerpts. A decision answer carries the record, linked
   commits, guard-event history, and its covering specs; a spec answer
   carries the document, its origin/confidence/staleness badges, linked
@@ -326,7 +336,7 @@ own **double consent gate**:
   fully on the machine, nothing leaves it. `metadata` ships decision ids,
   slugs, titles, status, guard globs, spec paths, trailer keys + decision
   refs, guard events, shas (`recordSha` = the git blob oid), check LABELS,
-  `correctedBy`, and per-repo coverage/capture counts — enough for dashboards
+  `correctedBy`, `links`, and per-repo coverage/capture counts — enough for dashboards
   to show structure, cost, and guard telemetry without any prose. The coverage
   surface is active decisions' guard globs ∪ **every** spec's paths:
   `verified` records a human review of whether a spec matches the code, which

@@ -2,6 +2,7 @@
 id: DIRASH-0051
 title: The installers register the per-user service by default and hand off to dira onboard
 status: active
+amends: DIRASH-0029
 guards:
   - install.sh
   - install.ps1

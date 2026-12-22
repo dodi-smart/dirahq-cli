@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.14.0"
+version = "0.15.0-develop.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/dodi-smart/dirahq-cli"
@@ -113,7 +113,7 @@ getrandom = { version = "0.4", features = ["sys_rng"] }
 # real OS keychain — it must track the version keyring depends on.
 keyring = { version = "4", features = ["v1"] }
 keyring-core = "1"
-serde_jcs = "0.2"
+serde_jcs = "0.4"
 # Contract 2.0 ingest bodies are zstd when the cloud advertises it (DIRASH-0052).
 # Pure Rust, so no extra C toolchain on the musl and windows-arm64 legs.
 ruzstd = "0.9"

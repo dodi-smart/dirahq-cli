@@ -252,6 +252,7 @@ async fn zavet_why_leads_with_a_correction_and_lists_checks() {
         path: ".zavet/decisions/D-0007-routing.md".into(),
         body_md: Some("## Decision\nA claim, one part of which is wrong.".into()),
         corrected_by: Some("D-0014".into()),
+        links: vec![link("corrected-by", "D-0014")],
         checks: vec![ZavetCheck {
             label: "routing never migrates a filed repo".into(),
             command: "run-the-routing-suite".into(),
@@ -306,12 +307,67 @@ async fn zavet_why_leads_with_a_correction_and_lists_checks() {
     assert_eq!(v.decision.checks.len(), 1);
     assert_eq!(v.decision.checks[0].command, "run-the-routing-suite");
 
+    assert_eq!(v.read_with.len(), 1);
+    assert_eq!(v.read_with[0].id, "D-0014");
+    assert!(v.current.is_empty(), "it is the record that holds");
+
     // Reverse: the corrector says what it fixes, without either side editing
     // the other.
     let v = why("D-0014").await;
     assert_eq!(v.corrects, vec!["D-0007".to_string()]);
     assert!(v.decision.corrected_by.is_none());
     assert!(v.decision.checks.is_empty());
+}
+
+fn link(kind: &str, to: &str) -> dira_core::store::ZavetLink {
+    dira_core::store::ZavetLink {
+        kind: kind.into(),
+        to: to.into(),
+    }
+}
+
+#[tokio::test]
+async fn zavet_why_names_the_end_of_a_supersession_chain() {
+    let state = test_state().await;
+    let rec =
+        |n: u32, status: &str, links: Vec<dira_core::store::ZavetLink>| ZavetDecisionCapture {
+            id: format!("D-{n:04}"),
+            title: Some(format!("Title {n}")),
+            status: Some(status.into()),
+            path: format!(".zavet/decisions/D-{n:04}-x.md"),
+            links,
+            ..Default::default()
+        };
+    for cap in [
+        rec(1, "superseded", vec![]),
+        rec(2, "superseded", vec![link("supersedes", "D-0001")]),
+        rec(3, "active", vec![link("supersedes", "D-0002")]),
+        rec(4, "active", vec![link("amends", "D-0003")]),
+    ] {
+        state
+            .store
+            .zavet_upsert_decision(REPO, &cap, "sha1", None, None)
+            .await
+            .unwrap();
+    }
+    let v = match dirad::control::dispatch(
+        &state,
+        Request::ZavetWhy {
+            query: "D-1".into(),
+            cwd: None,
+            repo: Some(REPO.into()),
+        },
+    )
+    .await
+    {
+        Response::ZavetWhy(v) => v,
+        other => panic!("expected ZavetWhy, got {other:?}"),
+    };
+    assert_eq!(v.superseded_by.as_deref(), Some("D-0002"), "the next hop");
+    assert_eq!(v.current.len(), 1);
+    assert_eq!(v.current[0].id, "D-0003", "and where the chain ends");
+    assert_eq!(v.current[0].title.as_deref(), Some("Title 3"));
+    assert_eq!(v.read_with[0].id, "D-0004");
 }
 
 #[tokio::test]

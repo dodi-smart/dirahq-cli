@@ -2,6 +2,7 @@
 id: DIRASH-0070
 title: Loop lint results ride the knowledge channel as ids and statuses
 status: active
+amends: DIRASH-0068
 guards:
   - cli/core/src/loop_recipe/wire.rs
   - cli/core/src/bin/loop_lint_vector.rs

@@ -31,7 +31,7 @@ use std::collections::BTreeMap;
 
 /// The current wire schema version. Bump the major when making a breaking change;
 /// the cloud rejects unknown majors.
-pub const SCHEMA_VERSION: &str = "2.2.0";
+pub const SCHEMA_VERSION: &str = "2.3.0";
 
 /// A signed batch as it travels over the wire to `POST /api/v1/ingest`.
 ///
@@ -1126,6 +1126,10 @@ pub struct KnowledgeDecision {
     /// `active` — this is lineage, like `supersedes`, not a status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corrected_by: Option<String>,
+    /// Every lineage pointer the record declares. `supersedes` and
+    /// `correctedBy` carry one each; a record can be corrected twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<KnowledgeLink>,
     /// How this record's invariants are verified — see [`KnowledgeCheck`] for
     /// why only half of a check crosses at the metadata tier.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1134,6 +1138,17 @@ pub struct KnowledgeDecision {
     /// batch is full-tier. Allowlisted in the no-content-fields invariant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_md: Option<String>,
+}
+
+/// A pointer from one decision to another. Ids and an enum word: metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeLink {
+    /// `supersedes` | `superseded-by` | `corrected-by` | `amends` (open set —
+    /// ignore a kind you do not know).
+    pub kind: String,
+    /// Canonical decision id. May name a record that was never captured.
+    pub to: String,
 }
 
 /// One verification binding on a decision or spec.
@@ -1968,6 +1983,10 @@ mod tests {
                 verified: Some(true),
                 guards: vec!["contract/**".into()],
                 corrected_by: Some("D-0002".into()),
+                links: vec![KnowledgeLink {
+                    kind: "corrected-by".into(),
+                    to: "D-0002".into(),
+                }],
                 checks: vec![KnowledgeCheck {
                     label: "wire carries no content fields".into(),
                     command: Some("full-tier command".into()),

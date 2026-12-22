@@ -1524,7 +1524,27 @@ fn print_zavet_why(v: &ZavetWhyView) {
             )
         );
     }
-    if let Some(s) = &v.superseded_by {
+    // The end of the chain, not the next hop: the next record may itself have
+    // been replaced. An older daemon sends only the hop, and so does this one
+    // when the successor was never captured.
+    let named = |refs: &[dira_core::protocol::ZavetDecisionRef]| -> String {
+        refs.iter()
+            .map(|r| match &r.title {
+                Some(t) => format!("{} {t}", r.id),
+                None => r.id.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(&dot_sep().plain)
+    };
+    if !v.current.is_empty() {
+        println!(
+            "{}",
+            theme::paint(
+                &format!("superseded — read {} instead", named(&v.current)),
+                Role::Negative
+            )
+        );
+    } else if let Some(s) = &v.superseded_by {
         println!(
             "{}",
             theme::paint(
@@ -1536,7 +1556,19 @@ fn print_zavet_why(v: &ZavetWhyView) {
     // Amber and ABOVE the body: the record still stands (it was not
     // superseded), but one claim inside it is wrong, and a reader who stops
     // before the correction leaves with the wrong answer.
-    if let Some(s) = &d.corrected_by {
+    if !v.read_with.is_empty() {
+        println!(
+            "{}",
+            theme::paint(
+                &format!(
+                    "{} read with {} — corrected or amended there",
+                    theme::glyphs().warn,
+                    named(&v.read_with)
+                ),
+                Role::Compute
+            )
+        );
+    } else if let Some(s) = &d.corrected_by {
         println!(
             "{}",
             theme::paint(

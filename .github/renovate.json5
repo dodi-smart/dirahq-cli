@@ -28,5 +28,13 @@
       allowedVersions: "<0.13",
       description: "held: 0.13 changes the TLS provider + trust anchors; migrate deliberately",
     },
+    // windows-sys is pinned to the copy tokio/mio/zip/keyring already pull (see the
+    // windows-sys comment in the root Cargo.toml). Bumping only our pin adds a third copy
+    // to the lockfile and replaces none, so move it when that ecosystem moves, by hand.
+    {
+      matchPackageNames: ["windows-sys"],
+      allowedVersions: "<0.62",
+      description: "held: must match the windows-sys tokio/mio resolve to, or the tree gains a copy",
+    },
   ],
 }

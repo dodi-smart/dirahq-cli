@@ -9,23 +9,23 @@
       "template": "commitlintrc.json",
       "version": null
     },
-    ".github/jactionlint.yaml": {
+    ".github/arbitre.yaml": {
       "kind": "rendered",
-      "sha256": "56ae569e233745eace56b2618fd65b740f4d5b04a7f46e7f847f14c2ca9664a2",
-      "template": "jactionlint.yaml",
-      "version": "1.25.3"
+      "sha256": "e898f7a2bd4d7621b418cc0e9ed23a8475ac1c6fd3b12adbfa1332ca18a40e95",
+      "template": "arbitre.yaml",
+      "version": "1.71.0"
     },
     ".github/renovate.json5": {
       "kind": "seeded",
-      "sha256": "7ba40823fc7e0c7e2d8fcfc304dbc2bd420ba704fb0c341b7ffe4b19a8edb9e6",
+      "sha256": "ea7e0e9c6d93f02ae45f6b73704b62384787b5e6b748374f5f1ae88437a10b07",
       "template": "renovate.json5",
-      "version": "1.25.3"
+      "version": "1.71.0"
     },
     ".github/workflows/agents.yml": {
       "kind": "rendered",
-      "sha256": "cea19350c2bdec760aaaf9f8ce563be421cfdf4ebbc6ebe3beaf221536ba1b65",
+      "sha256": "66763f504ab98810234b31f542650066a7244444b28d34177ff5c6be4a767890",
       "template": "workflows/agents.yml",
-      "version": "1.25.3"
+      "version": "1.60.6"
     },
     ".github/workflows/deps-automerge.yml": {
       "kind": "rendered",
@@ -35,15 +35,33 @@
     },
     ".github/workflows/deps-verify.yml": {
       "kind": "rendered",
-      "sha256": "9697bced8ecf64ac210f092632ba56f773eb359d247557dafdb2c03e2ea1ef0e",
+      "sha256": "18fb7f0bcff7c1c3b72fd29c07f2294837a219556ca7399c3aac29c1a2b0ff72",
       "template": "workflows/deps-verify.yml",
-      "version": "1.36.0"
+      "version": "1.60.4"
+    },
+    ".github/workflows/dispatch.yml": {
+      "kind": "rendered",
+      "sha256": "a865d25538d60c1cbbd7374153ff7d78bae6364c9a6f89c9d7ebd235bc6986f3",
+      "template": "workflows/dispatch.yml",
+      "version": "1.59.1"
+    },
+    ".github/workflows/judge.yml": {
+      "kind": "rendered",
+      "sha256": "d07679004f3d62415af86572ea785307a6c4068887980cc6447c068ab8008ef5",
+      "template": "workflows/judge.yml",
+      "version": "1.60.6"
     },
     ".github/workflows/pr-checks.yml": {
       "kind": "rendered",
-      "sha256": "866f910f8f1c6a7ab9b1b95b7de84bec78c5f75523d220af742ca0d257969820",
+      "sha256": "0044c530731197360c7252ff79f5f05091c7dc220af5599fc8057905d989503e",
       "template": "workflows/pr-checks.yml",
-      "version": "1.36.0"
+      "version": "1.60.6"
+    },
+    ".github/workflows/pr-iterate.yml": {
+      "kind": "rendered",
+      "sha256": "255fb0771795c0bcc485d60a4e9ca54349c84eca12004338cab5214e386754d7",
+      "template": "workflows/pr-iterate.yml",
+      "version": "1.46.0"
     },
     ".github/workflows/pr-review.yml": {
       "kind": "rendered",
@@ -60,9 +78,9 @@
     },
     ".gitleaks.toml": {
       "kind": "seeded",
-      "sha256": "4984cf5b022a8222da5009f7ee38e9a12a609ab1c15f2fa175e318ca947aa6c9",
+      "sha256": "02ffd577fc834b401db54c391bfd1dd5e521c84cc0b902891fbf5c9055ec29c8",
       "template": "gitleaks.toml",
-      "version": "1.25.3"
+      "version": "1.46.0"
     },
     "SECURITY.md": {
       "kind": "filled",
@@ -84,9 +102,9 @@
     },
     "mise.toml": {
       "kind": "seeded",
-      "sha256": "d8782eff4b0cb8c680eb225228e4e77c34950a90c83845b691ae94dd4abfb6a0",
+      "sha256": "80f042ad871bb13bc2c623b08531cb968ced456a2453fd689d8904e3a383491c",
       "template": "mise.toml",
-      "version": "1.28.0"
+      "version": "1.71.0"
     },
     "typos.toml": {
       "kind": "seeded",
@@ -106,5 +124,5 @@
   },
   "schema": 1,
   "stack": "rust",
-  "version": "1.36.2"
+  "version": "1.71.0"
 }

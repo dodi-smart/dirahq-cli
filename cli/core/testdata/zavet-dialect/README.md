@@ -47,6 +47,14 @@ Row order = filename sort order (the sh glob and the Rust walker both sort).
   its body, and a pointer at a record that does not exist still parses
   (danglingness is a store-side finding, not a parse error)
 
+## Lineage pointers
+
+`supersedes`, `superseded-by`, `corrected-by` and `amends` each take a scalar,
+an inline list, a block list, or the key repeated. All four forms accumulate in
+file order, and a repeated target counts once. `expected/decision-links.tsv`
+holds `id<TAB>kind<TAB>target` for every record, active or not. `D-0019` pins
+the forms, `D-0020` the empty ones.
+
 ## `spec-source:` lines
 
 `config` also declares the repeatable, flat `spec-source: <kind> <root>
@@ -82,10 +90,15 @@ it is restricted to the config's prefix set precisely because prose contains
 - `version:` and `decisions:` keys are parsed by Rust only; the sh
   projections simply never show them (fixtures include them to prove both
   sides tolerate their presence).
-- **Id canonicalization of `corrected-by`** is likewise Rust-only: `D-7`
+- **Id canonicalization of lineage targets** is likewise Rust-only: `D-7`
   becomes `D-0007` on the Rust side, while the sh projection reports the
   frontmatter verbatim. `D-0015` pins that both sides tolerate the short form.
 - Body `D-NNNN` auto-linking is capture-side behavior, not frontmatter.
+
+`lineage/` is a separate graph of small records, and
+`expected/decision-lineage.tsv` holds what each one resolves to: `id`, the
+records that hold today, the records to read with them (`-` for none). It pins
+the resolution rules, which both sides implement by hand.
 
 Editing anything here means regenerating goldens on BOTH sides, updating
 both MANIFESTs, and keeping the copies byte-identical.

@@ -1,8 +1,8 @@
-# yaml-language-server: $schema=https://raw.githubusercontent.com/jdx/jactionlint/main/schema/jactionlint-config.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/jdx/arbitre/main/schema/arbitre-config.json
 #
-# Config for jactionlint, the workflow linter that hk runs for correctness and
-# security in one pass. Copy to <repo>/.github/jactionlint.yaml, where
-# jactionlint finds it on its own.
+# Config for arbitre, the workflow linter that hk runs for correctness and
+# security in one pass. Copy to <repo>/.github/arbitre.yaml, where
+# arbitre finds it on its own.
 profile: default
 
 rules:
@@ -38,18 +38,6 @@ ignores:
     file: .github/workflows/deps-automerge.yml
     uses: dodi-smart/.github/*
     reason: the shared merge gate needs the org App secrets to merge
-  - rule: secrets-inherit
-    file: .github/workflows/deps-verify.yml
-    uses: dodi-smart/.github/*
-    reason: the shared dependency verifier needs the secrets the repo's own build needs
-  - rule: secrets-inherit
-    file: .github/workflows/pr-checks.yml
-    uses: dodi-smart/.github/*
-    reason: the shared checks run the repo's own build, which needs the repo's own secrets
-  - rule: secrets-inherit
-    file: .github/workflows/pr-iterate.yml
-    uses: dodi-smart/.github/*
-    reason: the shared fix loop needs the Claude token and the org App secrets
   - rule: secrets-inherit
     file: .github/workflows/pr-review.yml
     uses: dodi-smart/.github/*
@@ -97,9 +85,22 @@ ignores:
   - rule: dangerous-triggers
     file: .github/workflows/pr-iterate.yml
     reason: workflow_run on PR Checks, gated by the shared workflow before any agent step
+  # pr-evidence.yml posts the merge gate as the org App, so it runs from the
+  # default branch: on the pull request's target, on a Submit ticked in a
+  # comment, and on PR Checks finishing. None of the three shared workflows
+  # checks out the pull request's code, every comment it reads counts only when
+  # the App wrote it, and agent-gate runs before any model.
+  - rule: dangerous-triggers
+    file: .github/workflows/pr-evidence.yml
+    reason: the gate runs from the default branch, never runs the pull request's code, and trusts only the App's comments
+  # pr-checklist queues its own runs; pr-evidence and pr-quiz read state, so a
+  # dropped run loses nothing.
+  - rule: concurrency-limits
+    file: .github/workflows/pr-evidence.yml
+    reason: the called workflows queue their own runs or read state; a caller group would delay or cancel them
 
   # --- this repo's own workflows -------------------------------------------
-  # Findings in workflows that predate jactionlint, carried over from the
+  # Findings in workflows that predate arbitre, carried over from the
   # zizmor.yml and actionlint.yaml it replaced. Each is a decision about the
   # release pipeline or token scopes, not a lint fix, so it is ignored per rule
   # and per file: a new occurrence in another file still fails.

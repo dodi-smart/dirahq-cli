@@ -130,6 +130,7 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0068 — The loop recipe schema lives in dira-core, not the contract (active)
 - DIRASH-0069 — The check catalogue ships in the contract, the recipe still does not (active)
 - DIRASH-0070 — Loop lint results ride the knowledge channel as ids and statuses (active)
+- DIRASH-0071 — A decision carries every lineage link it declares, on the wire too (active)
 
 ### Living specs (.zavet/specs/ — keep current while you work)
 

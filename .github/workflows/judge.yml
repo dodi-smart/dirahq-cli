@@ -1,7 +1,7 @@
 # Thin caller, copy to <repo>/.github/workflows/judge.yml
 #
 # Opt-in: install it only in a repo the independent judge covers, and install
-# the `dodi-judge` App on the same repo (DODI-00065). `agent:judge` on a PR
+# the `dodi-judge` App on the same repo. `agent:judge` on a PR
 # asks Grok Bot, acting as `dodi-judge[bot]`, for a verdict on the head commit;
 # the shared workflow turns its review into the `judge / verdict` status. No
 # gate reads that status yet. Without this caller the label does nothing.
@@ -35,11 +35,9 @@ jobs:
     secrets:
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
-    # The union of what the called workflow's jobs request. The status and the
-    # label removal use the org App token.
+    # Exactly what the called job requests. The status and the label removal use
+    # the org App token.
     permissions:
       contents: read
-      pull-requests: read
-      statuses: read
     # with:
     #   timeout-minutes: 240   # a request with no verdict this long ends in error

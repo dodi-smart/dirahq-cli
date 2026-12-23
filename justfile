@@ -14,9 +14,10 @@ build:
 release:
     cargo build --release -p dira -p dirad
 
-# Run all Rust tests (unit + property + integration).
+# Run all Rust tests (unit + property + integration), with cargo-nextest as CI
+# does when it is installed (`mise install`).
 test:
-    cargo test --workspace
+    if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run --workspace; else cargo test --workspace; fi
 
 # Format + lint; fails on warnings (matches CI).
 check:

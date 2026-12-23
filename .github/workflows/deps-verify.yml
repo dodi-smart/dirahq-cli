@@ -52,10 +52,10 @@ jobs:
       id-token: write
     with:
       stack: rust
-      # Cargo resolves dependencies on demand, `cargo test` compiles every target,
+      # Cargo resolves dependencies on demand, nextest compiles every target,
       # and release binaries are build-release.yml's job (D-0015), so the only
       # step is the workspace tests.
       install: ""
       typecheck: ""
       build: ""
-      test: cargo test --workspace
+      test: .github/scripts/nextest.sh --workspace

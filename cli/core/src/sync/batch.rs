@@ -37,6 +37,7 @@ pub struct TokenRow {
     /// never sent. See D-0020.
     pub rowid: i64,
     pub id: String,
+    pub request_id: Option<String>,
     pub session_id: String,
     pub project: Option<String>,
     pub model: String,
@@ -221,7 +222,7 @@ fn assemble_batch(
     // decomposition in (see `batch_id_for_chunk`): a re-derivation that changes an
     // interval's (start,end) split of the same minutes yields a DIFFERENT batch id so
     // the cloud re-unpacks it, while a byte-identical rebuild stays stable (issue #21).
-    let batch_id = batch_id_for_chunk(events, artifact_rows, &intervals);
+    let batch_id = batch_id_for_chunk(events, artifact_rows, token_rows, &intervals);
     let mut sessions = build_sessions(events, history, agent);
     // Drop degenerate sessions before shipping: no engaged time AND no agent
     // activity is empty noise (a bare SessionStart with nothing after it), so it
@@ -1043,7 +1044,7 @@ pub fn build_lineage_resend_batches(
                 Some(ts) => {
                     Ulid::from(((ts as u128) << 80) | (content & ((1u128 << 80) - 1))).to_string()
                 }
-                None => Ulid::from(content).to_string(),
+                None => Ulid::from(content & ((1u128 << 80) - 1)).to_string(),
             };
             AttestationBatch {
                 batch_id,
@@ -1071,6 +1072,7 @@ fn build_token_usage(rows: &[TokenRow]) -> Vec<TokenUsage> {
     rows.iter()
         .map(|r| TokenUsage {
             id: r.id.clone(),
+            request_id: r.request_id.clone(),
             session_id: r.session_id.clone(),
             repo_canonical: r.project.clone(),
             model: r.model.clone(),
@@ -1116,8 +1118,8 @@ fn kind_of(harness: Harness) -> SessionKind {
     }
 }
 
-/// Deterministic batch id over the window's events + artifact shas + INTERVAL
-/// decomposition, so a crash-retry of the *same* window (same events AND same
+/// Deterministic batch id over the window's events + artifact shas + token rows
+/// with their counts + INTERVAL decomposition, so a crash-retry of the *same* window (same events AND same
 /// interval split) produces the *same* `batchId` and the cloud no-ops on it
 /// (idempotent ingest), while a re-derivation that changes the interval split of the
 /// same minutes (the per-gap fix, issue #21) produces a DIFFERENT `batchId` and
@@ -1128,19 +1130,34 @@ fn kind_of(harness: Harness) -> SessionKind {
 /// The ULID's 48-bit timestamp is stamped with the chunk's **maximum covered event
 /// time**, so `max(batchId)` — the cloud's persisted device watermark — stays
 /// monotonic in covered event time and comparable to the daemon's event cursor.
-/// Falls back to the pure content hash for an artifact-only chunk (no covered time).
+/// A chunk without events covers no time and gets timestamp 0, so it never reads
+/// as newer than one that does.
+///
+/// Token rows are folded with their counts: a row whose counts grew is sent again
+/// under its own id (DIRASH-0084), and must not look like a batch the cloud has.
 fn batch_id_for_chunk(
     events: &[RawEvent],
     artifacts: &[ArtifactRow],
+    tokens: &[TokenRow],
     intervals: &[Interval],
 ) -> String {
     // Fold each interval's content id into the hash so a decomposition change (the
     // per-gap fix, issue #21) produces a different batch id and forces a cloud re-
     // unpack, while a byte-identical rebuild yields the same id (crash-retry dedup).
+    let token_keys: Vec<String> = tokens
+        .iter()
+        .map(|t| {
+            format!(
+                "{}:{}:{}:{}:{}",
+                t.id, t.input, t.output, t.cache_read, t.cache_create
+            )
+        })
+        .collect();
     let mut ids: Vec<&str> = events
         .iter()
         .map(|e| e.id.as_str())
         .chain(artifacts.iter().map(|a| a.sha.as_str()))
+        .chain(token_keys.iter().map(String::as_str))
         .chain(intervals.iter().map(|iv| iv.id.as_str()))
         .collect();
     ids.sort_unstable();
@@ -1160,7 +1177,7 @@ fn batch_id_for_chunk(
         // ULID = 48-bit timestamp (high) | 80-bit randomness (low). Stamp the time
         // and keep the low 80 bits of the content hash as the "randomness".
         Some(ts) => Ulid::from(((ts as u128) << 80) | (content & ((1u128 << 80) - 1))).to_string(),
-        None => Ulid::from(content).to_string(),
+        None => Ulid::from(content & ((1u128 << 80) - 1)).to_string(),
     }
 }
 
@@ -1468,15 +1485,15 @@ mod tests {
         let full = build_intervals(&events, IDLE); // two per-gap intervals
         assert_eq!(full.len(), 2);
         let coarser = full[..1].to_vec(); // a DIFFERENT decomposition of the same events
-        let id_full = batch_id_for_chunk(&events, &[], &full);
-        let id_coarser = batch_id_for_chunk(&events, &[], &coarser);
+        let id_full = batch_id_for_chunk(&events, &[], &[], &full);
+        let id_coarser = batch_id_for_chunk(&events, &[], &[], &coarser);
         assert_ne!(
             id_full, id_coarser,
             "decomposition change → different batch_id"
         );
         assert_eq!(
             id_full,
-            batch_id_for_chunk(&events, &[], &full),
+            batch_id_for_chunk(&events, &[], &[], &full),
             "byte-identical rebuild → same batch_id"
         );
     }
@@ -1646,6 +1663,7 @@ mod tests {
         let rows = vec![TokenRow {
             rowid: 1,
             id: "t1".into(),
+            request_id: None,
             session_id: "s1".into(),
             project: Some("p".into()),
             model: "claude-opus-4-8".into(),
@@ -1795,6 +1813,7 @@ mod tests {
         TokenRow {
             rowid,
             id: id.into(),
+            request_id: None,
             session_id: "s1".into(),
             project: Some("p".into()),
             model: "claude-opus-4-8".into(),
@@ -2064,6 +2083,42 @@ mod tests {
             rolled_branch(&[start, w1, w2, end]).as_deref(),
             Some("feat/y")
         );
+    }
+
+    /// A row whose counts grew goes out again under its own id (DIRASH-0084).
+    /// The batch that carries it must not look like one the cloud already has.
+    #[test]
+    fn a_grown_token_row_is_a_new_batch() {
+        let row = TokenRow {
+            rowid: 1,
+            id: "t".into(),
+            request_id: Some("req_1".into()),
+            session_id: "s".into(),
+            project: None,
+            model: "m".into(),
+            input: 1,
+            output: 10,
+            cache_read: 0,
+            cache_create: 0,
+            est_cost_usd: None,
+            at: "2026-06-27T10:00:00Z".into(),
+        };
+        let grown = TokenRow {
+            output: 90,
+            ..row.clone()
+        };
+        let other = TokenRow {
+            id: "u".into(),
+            ..row.clone()
+        };
+        let id = |t: &TokenRow| batch_id_for_chunk(&[], &[], std::slice::from_ref(t), &[]);
+        assert_eq!(id(&row), id(&row.clone()));
+        assert_ne!(id(&row), id(&grown));
+        assert_ne!(id(&row), id(&other));
+        // It covers no event time, so it is never the newest batch.
+        assert_eq!(Ulid::from_string(&id(&row)).unwrap().timestamp_ms(), 0);
+        let wire = build_token_usage(&[row]);
+        assert_eq!(wire[0].request_id.as_deref(), Some("req_1"));
     }
 
     #[test]

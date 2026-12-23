@@ -1,6 +1,6 @@
 //! Device identity over the local store's `meta` table + the OS keychain.
 //!
-//! A device holds one Ed25519 keypair ([`crate::signing::DeviceKey`]). The
+//! A device holds one composite keypair ([`crate::signing::DeviceKey`]). The
 //! secret seed lives in the OS keychain (never synced, never logged); the public
 //! key and — once the device is linked to the cloud — its `device_id` live in
 //! `meta`.
@@ -25,7 +25,7 @@
 //! For headless / ephemeral environments (CI, containers) where neither the OS
 //! keychain nor an at-rest db secret is desirable, the secret seed may be supplied
 //! out-of-band via the `DIRA_DEVICE_SECRET` env var (standard base64 of the
-//! 32-byte Ed25519 seed). When set and well-formed it takes precedence over both
+//! 64 secret bytes, ML-DSA seed then Ed25519 seed). When set and well-formed it takes precedence over both
 //! the keychain and the meta fallback, and is **never written to disk** — the
 //! operator owns its lifecycle (e.g. injected from a secrets manager). A
 //! malformed value is ignored (we fall through to the keychain/meta) so a typo
@@ -50,7 +50,7 @@ const KEYCHAIN_ACCOUNT: &str = "device-secret";
 /// keychain (both can be present at once mid-rotation).
 const KEYCHAIN_ACCOUNT_PENDING: &str = "device-pending-secret";
 /// Env var supplying the device secret seed out-of-band (standard base64 of the
-/// 32-byte seed). Takes precedence over the keychain/meta and is never persisted.
+/// 64 secret bytes). Takes precedence over the keychain/meta and is never persisted.
 pub const ENV_DEVICE_SECRET: &str = "DIRA_DEVICE_SECRET";
 
 /// `meta` key holding the device's base64 public key.

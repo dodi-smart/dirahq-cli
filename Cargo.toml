@@ -80,6 +80,10 @@ schemars = "1"
 
 # Crypto + identity
 ed25519-dalek = { version = "3", features = ["rand_core"] }
+# The post-quantum half of a device signature (DIRASH-0077). Pure Rust, on the
+# same signature 3 line as ed25519-dalek. aws-lc-rs signs ML-DSA without a
+# context, which RFC 10073 needs. `getrandom`/`pkcs8` stay off: keys are raw seeds.
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 # The post-quantum half of the release signature (DIRASH-0073). Pure Rust, on the
 # same signature 3 / sha2 0.11 line as ed25519-dalek. aws-lc-rs has no SLH-DSA API.
 slh-dsa = { version = "0.2", features = ["zeroize"] }

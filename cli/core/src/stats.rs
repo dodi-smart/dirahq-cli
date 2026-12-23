@@ -1,4 +1,4 @@
-//! Contract 2.0 session stats derived from the stored event log (DIRASH-0052).
+//! Session stats derived from the stored event log (DIRASH-0052).
 //!
 //! Only what the event log already holds is measured here: the tool name of
 //! each `PreTool` (bucketed into a category, never sent as a name), permission
@@ -49,6 +49,7 @@ pub fn tool_category(tool: &str) -> &'static str {
 #[derive(Debug, Default)]
 pub struct StatsAcc {
     tools: ToolCalls,
+    subagent_starts: u32,
     permission_prompts: u32,
     approval_wait_seconds: u64,
     pending_permission: Option<OffsetDateTime>,
@@ -78,6 +79,7 @@ impl StatsAcc {
                 };
                 *slot += 1;
             }
+            EventKind::SubagentStart => self.subagent_starts += 1,
             _ => {}
         }
         if matches!(
@@ -95,7 +97,12 @@ impl StatsAcc {
 
     pub fn finish(self) -> SessionStats {
         SessionStats {
-            subagents: self.tools.task,
+            // A start signal is the fact; a call can be denied, or start several.
+            // Only harnesses without the signal are counted by their calls.
+            subagents: match self.subagent_starts {
+                0 => self.tools.task,
+                n => n,
+            },
             tool_calls: self.tools,
             files_touched: None,
             agent_lines_added: None,
@@ -131,6 +138,20 @@ mod tests {
             spec: None,
             lineage: Default::default(),
         }
+    }
+
+    #[test]
+    fn subagents_are_counted_by_their_starts_where_the_harness_says() {
+        let count = |evs: &[RawEvent]| {
+            let mut acc = StatsAcc::default();
+            evs.iter().for_each(|e| acc.observe(e));
+            acc.finish().subagents
+        };
+        let call = |t| ev(EventKind::PreTool, Some("Task"), t);
+        let start = |t| ev(EventKind::SubagentStart, None, t);
+        assert_eq!(count(&[call(1), call(2)]), 2, "no start signal: the calls");
+        assert_eq!(count(&[call(1), start(2)]), 1, "never both");
+        assert_eq!(count(&[call(1), start(2), start(3)]), 2);
     }
 
     #[test]

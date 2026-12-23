@@ -59,6 +59,14 @@ fn main() -> std::io::Result<()> {
     std::fs::write(&responses_out, responses_json + "\n")?;
     eprintln!("wrote {}", responses_out.display());
 
+    // How a device gets its identity: the claim and the browser login. Several
+    // small requests under one root, like the responses.
+    let auth = schemars::schema_for!(dira_contract::device::DeviceAuthRequests);
+    let auth_json = serde_json::to_string_pretty(&auth).expect("schema serializes");
+    let auth_out = dir.join("device-auth.schema.json");
+    std::fs::write(&auth_out, auth_json + "\n")?;
+    eprintln!("wrote {}", auth_out.display());
+
     // The check catalogue (DIRASH-0069): loop and change check ids in one
     // format. Data, not a schema: the cloud vendors it and pins proba's
     // registry to it.

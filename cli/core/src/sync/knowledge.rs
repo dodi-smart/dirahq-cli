@@ -99,7 +99,6 @@ fn decision_to_wire(row: &ZavetDecisionRow, tier: KnowledgeTier) -> KnowledgeDec
         id: row.id.clone(),
         slug: row.slug.clone(),
         status: row.status.clone(),
-        supersedes: row.supersedes.clone(),
         path: row.path.clone(),
         title: row.title.clone(),
         record_sha: row.content_hash.clone(),
@@ -111,7 +110,6 @@ fn decision_to_wire(row: &ZavetDecisionRow, tier: KnowledgeTier) -> KnowledgeDec
         origin: row.origin.clone(),
         verified: row.verified,
         guards: row.guards.clone(),
-        corrected_by: row.corrected_by.clone(),
         links: row
             .links
             .iter()

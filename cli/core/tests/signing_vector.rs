@@ -1,15 +1,10 @@
-//! Guards on `contract/testdata/signing-vector.json` — the deterministic
-//! Ed25519 cross-language signing fixture (see `cli/core/src/bin/sign_vector.rs`).
-//!
-//! The fixture is 819 bytes of pure ASCII today, which exercises none of the
-//! byte-escaping rules JCS canonicalizers most commonly disagree on. These
-//! tests pin the gap (non-ASCII coverage) and close the other one this repo
-//! never checked at all: that the fixture's own signature actually verifies,
-//! and that regenerating it in-process reproduces the on-disk bytes exactly
-//! (mirrors the CI drift gate, but runnable locally without `just vector`).
+//! Guards on `contract/testdata/signing-vector.json`, the cross-language signing
+//! vectors (see `cli/core/src/bin/sign_vector.rs`): they cover the bytes JCS
+//! canonicalizers disagree on, every case reads as the file says, and
+//! regenerating them reproduces the file.
 
 use dira_contract::AttestationBatch;
-use dira_core::signing::verify_payload;
+use dira_core::signing::{canonical_bytes, verify_payload, SigningPurpose};
 use std::path::PathBuf;
 
 fn vector_path() -> PathBuf {
@@ -49,21 +44,56 @@ fn vector_contains_non_ascii() {
     );
 }
 
+/// Every case in the file, the bad ones included, reads here as the file says.
 #[test]
-fn vector_signature_verifies() {
-    let bytes = vector_bytes();
-    let json: serde_json::Value =
-        serde_json::from_slice(&bytes).expect("signing-vector.json is valid JSON");
+fn every_case_verifies_as_it_says() {
+    let v: serde_json::Value = serde_json::from_slice(&vector_bytes()).unwrap();
+    let purpose = |name: &str| {
+        SigningPurpose::ALL
+            .into_iter()
+            .find(|p| sign_vector_bin::purpose_name(*p) == name)
+            .unwrap_or_else(|| panic!("unknown purpose {name}"))
+    };
+    let str = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+    let (mut good, mut bad) = (0, 0);
+    for c in v["cases"].as_array().unwrap() {
+        let valid = c["valid"].as_bool().unwrap();
+        assert_eq!(
+            verify_payload(
+                purpose(&str(&c["purpose"])),
+                &str(&v["publicKey"]),
+                &str(&c["sig"]),
+                &c["payload"],
+            )
+            .unwrap(),
+            valid,
+            "{}",
+            c["name"]
+        );
+        assert_eq!(
+            str(&c["canonical"]).as_bytes(),
+            canonical_bytes(&c["payload"]).unwrap()
+        );
+        *(if valid { &mut good } else { &mut bad }) += 1;
+    }
+    assert_eq!((good, bad), (7, 18));
 
-    let public_key = json["publicKey"].as_str().expect("publicKey field");
-    let sig = json["sig"].as_str().expect("sig field");
-    let payload: AttestationBatch =
-        serde_json::from_value(json["payload"].clone()).expect("payload deserializes");
+    let p = &v["newKeyProof"];
+    let new_key = str(&p["publicKey"]);
+    assert_eq!(p["payload"]["newPublicKey"]["key"], new_key);
+    assert!(verify_payload(
+        purpose(&str(&p["purpose"])),
+        &new_key,
+        &str(&p["sig"]),
+        &p["payload"]
+    )
+    .unwrap());
 
-    assert!(
-        verify_payload(public_key, sig, &payload).expect("verify_payload"),
-        "the signature embedded in signing-vector.json must verify against its own \
-         publicKey and payload — nothing else in this repo checks that"
+    // The typed batch signs the same bytes as the JSON in the file.
+    let batch: AttestationBatch = serde_json::from_value(v["cases"][0]["payload"].clone()).unwrap();
+    assert_eq!(
+        canonical_bytes(&batch).unwrap(),
+        str(&v["cases"][0]["canonical"]).as_bytes()
     );
 }
 

@@ -998,7 +998,7 @@ impl Store {
         let rows = match cursor {
             Some(c) => {
                 sqlx::query(
-                    "SELECT rowid, id, session_id, project, model, input, output, \
+                    "SELECT rowid, id, request_id, session_id, project, model, input, output, \
                      cache_read, cache_create, est_cost, at \
                      FROM token_usage \
                      WHERE rowid > ?1 AND rowid <= ?2 ORDER BY rowid ASC",
@@ -1010,7 +1010,7 @@ impl Store {
             }
             None => {
                 sqlx::query(
-                    "SELECT rowid, id, session_id, project, model, input, output, \
+                    "SELECT rowid, id, request_id, session_id, project, model, input, output, \
                      cache_read, cache_create, est_cost, at \
                      FROM token_usage \
                      WHERE rowid <= ?1 ORDER BY rowid ASC",
@@ -2694,8 +2694,8 @@ pub struct ZavetDecisionCapture {
     /// record stays `active` and keeps its body — recall paths just lead with
     /// the correction. Canonical `D-NNNN`, possibly dangling.
     pub corrected_by: Option<String>,
-    /// Every lineage pointer, in declaration order. `supersedes` and
-    /// `corrected_by` above hold one each and stay for older clouds.
+    /// Every lineage pointer, in declaration order. This is what syncs;
+    /// `supersedes` and `corrected_by` hold one each, for local display.
     pub links: Vec<ZavetLink>,
 }
 
@@ -3178,6 +3178,7 @@ fn row_to_token_row(row: &sqlx::sqlite::SqliteRow) -> Result<TokenRow, Error> {
     Ok(TokenRow {
         rowid: row.get("rowid"),
         id: row.get("id"),
+        request_id: row.get("request_id"),
         session_id: row.get("session_id"),
         project: row.get("project"),
         model: row.get("model"),

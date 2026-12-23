@@ -1,0 +1,281 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DeviceAuthRequests",
+  "description": "Emit-only root for the requests that give a device its identity. Never\nconstructed (see [`crate::ContractResponses`]).",
+  "type": "object",
+  "properties": {
+    "claim": {
+      "$ref": "#/$defs/ClaimEnvelope"
+    },
+    "loginFinish": {
+      "$ref": "#/$defs/LoginFinishEnvelope"
+    },
+    "loginPoll": {
+      "$ref": "#/$defs/LoginPollRequest"
+    },
+    "loginStart": {
+      "$ref": "#/$defs/LoginStartRequest"
+    }
+  },
+  "required": [
+    "claim",
+    "loginStart",
+    "loginPoll",
+    "loginFinish"
+  ],
+  "$defs": {
+    "ClaimCredential": {
+      "description": "What authorizes a claim. Exactly one.",
+      "oneOf": [
+        {
+          "description": "A short-lived, single-use code a signed-in person got from the web app.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "link_code"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ]
+        },
+        {
+          "description": "A revocable token for machines with nobody at the keyboard. It can be\nused many times; each claim makes a new device.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "runner_token"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ]
+        }
+      ]
+    },
+    "ClaimEnvelope": {
+      "description": "`POST /api/device/v1/claim`.",
+      "type": "object",
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/ClaimRequest"
+        },
+        "schemaVersion": {
+          "type": "string"
+        },
+        "sig": {
+          "description": "By `payload.publicKey`, context `dira/v1/claim`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "payload",
+        "sig"
+      ]
+    },
+    "ClaimRequest": {
+      "description": "Bind this device to an account.",
+      "type": "object",
+      "properties": {
+        "client": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "clientNonce": {
+          "description": "Makes a repeated claim return the same device. The cloud keys it with\nthe credential. It is not an identity.",
+          "type": "string"
+        },
+        "credential": {
+          "$ref": "#/$defs/ClaimCredential"
+        },
+        "label": {
+          "description": "The name the person sees for this device, usually its hostname.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "publicKey": {
+          "$ref": "#/$defs/DevicePublicKey"
+        },
+        "sentAt": {
+          "description": "RFC 3339. The cloud refuses a claim more than 5 minutes off its own\nclock with `stale_request`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "credential",
+        "publicKey",
+        "clientNonce",
+        "sentAt"
+      ]
+    },
+    "ClientInfo": {
+      "description": "The build and platform that produced a batch.",
+      "type": "object",
+      "properties": {
+        "arch": {
+          "description": "`aarch64`, `x86_64`, ...",
+          "type": "string"
+        },
+        "channel": {
+          "description": "The update channel the device follows (`stable`, `prerelease`), when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "os": {
+          "description": "`macos`, `linux` or `windows`.",
+          "type": "string"
+        },
+        "version": {
+          "description": "The `dirad` version, e.g. `\"0.13.0\"`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "os",
+        "arch"
+      ]
+    },
+    "DevicePublicKey": {
+      "description": "A device's public key as it is registered.\n\nPeople compare keys by fingerprint: the lowercase hex SHA-256 of the 1984\nraw key bytes.",
+      "type": "object",
+      "properties": {
+        "alg": {
+          "$ref": "#/$defs/SignatureAlgorithm"
+        },
+        "key": {
+          "description": "The 1984 key bytes, standard base64 with padding.",
+          "type": "string",
+          "maxLength": 2648,
+          "minLength": 2648
+        }
+      },
+      "required": [
+        "alg",
+        "key"
+      ]
+    },
+    "LoginFinishEnvelope": {
+      "description": "`POST /api/device/v1/login/finish`.",
+      "type": "object",
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/LoginFinishRequest"
+        },
+        "schemaVersion": {
+          "type": "string"
+        },
+        "sig": {
+          "description": "By the key from the start, context `dira/v1/login-finish`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "payload",
+        "sig"
+      ]
+    },
+    "LoginFinishRequest": {
+      "description": "Collect the approved identity.",
+      "type": "object",
+      "properties": {
+        "challenge": {
+          "type": "string"
+        },
+        "deviceCode": {
+          "type": "string"
+        },
+        "publicKey": {
+          "description": "The key from the start. The cloud refuses any other.",
+          "$ref": "#/$defs/DevicePublicKey"
+        }
+      },
+      "required": [
+        "deviceCode",
+        "challenge",
+        "publicKey"
+      ]
+    },
+    "LoginPollRequest": {
+      "description": "`POST /api/device/v1/login/poll`.",
+      "type": "object",
+      "properties": {
+        "deviceCode": {
+          "type": "string"
+        },
+        "schemaVersion": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "deviceCode"
+      ]
+    },
+    "LoginStartRequest": {
+      "description": "`POST /api/device/v1/login/start`. Unsigned: the device proves its key at\nthe end, and nothing is granted here.",
+      "type": "object",
+      "properties": {
+        "client": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "publicKey": {
+          "description": "The key the login is for. Only this key can finish it.",
+          "$ref": "#/$defs/DevicePublicKey"
+        },
+        "schemaVersion": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "publicKey"
+      ]
+    },
+    "SignatureAlgorithm": {
+      "description": "The algorithms a device key can have. One today; a verifier refuses any\nother word.",
+      "oneOf": [
+        {
+          "description": "ML-DSA-65 with Ed25519: `id-MLDSA65-Ed25519-SHA512`, RFC 10073\n(October 2026).",
+          "type": "string",
+          "const": "mldsa65-ed25519"
+        }
+      ]
+    }
+  }
+}

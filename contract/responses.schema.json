@@ -1,76 +1,206 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ContractResponses",
-  "description": "Emit-only root gathering every RESPONSE shape the cloud produces.\n\nschemars walks from a root type, and every other root here is a *request*\nenvelope — so a response type, which nothing requests, is reachable from no\nroot and never gets a schema emitted. The cloud then hand-authors its\ncounterpart with nothing to compare it against: exactly the gap that let the\n`grok` harness variant sit missing from the cloud's enum through several\nreleases of green CI.\n\nOne root rather than four files because the four share a lifecycle and the\nconsumer's vendor list is hardcoded in three places per artifact.\n\nNever constructed, on either side. It exists so `emit-schema` has something\nto walk; the emitted `$defs` are what the cloud generates its types from.\nContent-free like every other type here (D-0001) — these are acks and error\ncodes, and nothing prose-bearing may be added to any of them.",
+  "description": "Emit-only root gathering every RESPONSE shape the cloud produces.\n\nschemars walks from a root type, and every other root here is a *request*\nenvelope — so a response type, which nothing requests, is reachable from no\nroot and never gets a schema emitted. The cloud then hand-authors its\ncounterpart with nothing to compare it against: exactly the gap that let the\n`grok` harness variant sit missing from the cloud's enum through several\nreleases of green CI.\n\nOne root rather than a file each because they share a lifecycle.\n\nNever constructed, on either side. It exists so `emit-schema` has something\nto walk; the emitted `$defs` are what the cloud generates its types from.\nContent-free like every other type here (D-0001) — these are acks and error\ncodes, and nothing prose-bearing may be added to any of them.",
   "type": "object",
   "properties": {
-    "ingestError": {
-      "description": "`POST /api/v1/ingest`, on a 4xx.",
-      "$ref": "#/$defs/IngestError"
+    "deviceBinding": {
+      "description": "Claim and login finish, on a 2xx.",
+      "$ref": "#/$defs/DeviceBinding"
     },
-    "knowledgeAck": {
-      "description": "`POST /api/v1/knowledge`, on a 2xx.",
-      "$ref": "#/$defs/KnowledgeAck"
+    "error": {
+      "description": "Every device route, on a 4xx.",
+      "$ref": "#/$defs/ErrorResponse"
+    },
+    "loginPoll": {
+      "$ref": "#/$defs/LoginPollResponse"
+    },
+    "loginStart": {
+      "$ref": "#/$defs/LoginStartResponse"
     },
     "presenceAck": {
-      "description": "`POST /api/v1/presence`, on a 2xx.",
       "$ref": "#/$defs/PresenceAck"
     },
+    "rotateKeyAck": {
+      "$ref": "#/$defs/RotateKeyAck"
+    },
     "serverMeta": {
-      "description": "`GET /api/v1/meta`.",
       "$ref": "#/$defs/ServerMeta"
+    },
+    "syncAck": {
+      "description": "Ingest and knowledge, on a 2xx.",
+      "$ref": "#/$defs/SyncAck"
     }
   },
   "required": [
-    "ingestError",
+    "error",
+    "syncAck",
     "presenceAck",
-    "knowledgeAck",
-    "serverMeta"
+    "serverMeta",
+    "rotateKeyAck",
+    "deviceBinding",
+    "loginStart",
+    "loginPoll"
   ],
   "$defs": {
-    "IngestError": {
-      "description": "A typed ingest error body, returned with a 4xx on `POST /api/v1/ingest`.\n\nReplaces the brittle substring match on the response text: `error ==\n\"unknown_device\"` means the device isn't linked cloud-side and needs a\nre-link. New error codes can be added without breaking the producer.",
+    "DeviceBinding": {
+      "description": "The identity the cloud gave this device: the answer to a claim and to a\nfinished login.",
+      "type": "object",
+      "properties": {
+        "deviceId": {
+          "description": "ULID, chosen by the cloud.",
+          "type": "string"
+        },
+        "generation": {
+          "description": "The generation this device now belongs to (see\n[`crate::ServerMeta::generation`]).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "deviceId",
+        "generation"
+      ]
+    },
+    "ErrorResponse": {
+      "description": "The body of every 4xx a device route answers with.\n\n`error` is a stable machine code. A device acts on the ones in\n[`error_codes`] and treats any other as \"about this request\". A 4xx without\nthis body did not come from this contract's cloud.",
       "type": "object",
       "properties": {
         "error": {
-          "description": "A stable machine code, e.g. `\"unknown_device\"`.",
-          "type": "string",
-          "default": ""
+          "type": "string"
+        },
+        "message": {
+          "description": "One sentence for a person. Never echoes the request.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
-      }
+      },
+      "required": [
+        "error"
+      ]
     },
-    "KnowledgeAck": {
-      "description": "The cloud's typed response to a successful `POST /api/v1/knowledge`.\nTolerant: an empty body deserializes with defaults.",
+    "LoginPollResponse": {
+      "description": "The state of a login. Always a 200; an unknown `deviceCode` reads `expired`.",
+      "oneOf": [
+        {
+          "description": "Nobody has decided yet. Poll again after the interval.",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "pending"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "description": "As pending, and the interval grows by 5 seconds from now on.",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "slow_down"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "description": "The person refused. Final.",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "denied"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "description": "The codes are too old. Final; start again.",
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "expired"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "description": "The person approved. Finish before the codes expire.",
+          "type": "object",
+          "properties": {
+            "challenge": {
+              "description": "A random value for this login, at least 128 bits. The finish signs\nit, so an old signature cannot finish a new login. Polling again\nreturns the same one.",
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "const": "approved"
+            }
+          },
+          "required": [
+            "status",
+            "challenge"
+          ]
+        }
+      ]
+    },
+    "LoginStartResponse": {
+      "description": "The answer to a login start (RFC 8628 section 3.2).",
       "type": "object",
       "properties": {
-        "accepted": {
-          "description": "Count of newly-accepted items in this batch.",
+        "deviceCode": {
+          "description": "Secret. Never shown, logged or put in a URL.",
+          "type": "string"
+        },
+        "expiresIn": {
+          "description": "Seconds until both codes expire. At most 900.",
           "type": "integer",
-          "format": "uint64",
-          "default": 0,
+          "format": "uint32",
           "minimum": 0
         },
-        "duplicates": {
-          "description": "Count of items the cloud already had (idempotent duplicates).",
+        "interval": {
+          "description": "Fewest seconds between two polls.",
           "type": "integer",
-          "format": "uint64",
-          "default": 0,
+          "format": "uint32",
           "minimum": 0
         },
-        "schemaVersion": {
-          "description": "The contract version the cloud processed under. Empty when unknown.",
-          "type": "string",
-          "default": ""
+        "userCode": {
+          "description": "What the person compares or types, `WDJB-MJHT`.",
+          "type": "string"
         },
-        "serverTime": {
-          "description": "RFC 3339 timestamp the cloud processed the batch. Empty when unknown.",
-          "type": "string",
-          "default": ""
+        "verificationUri": {
+          "description": "The page to open. The device opens it only when its origin is the\nconfigured cloud's.",
+          "type": "string"
+        },
+        "verificationUriComplete": {
+          "description": "The same page with the user code filled in. The page still asks the\nperson to compare the code.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
-      }
+      },
+      "required": [
+        "deviceCode",
+        "userCode",
+        "verificationUri",
+        "expiresIn",
+        "interval"
+      ]
     },
     "PresenceAck": {
-      "description": "The cloud's typed response to a successful `POST /api/v1/presence`.\n\nReturned on a 2xx. `ttl_secs` is the TTL the cloud will actually honor for\nthis device (it may clamp the device's requested `presence_ttl_secs`), and\n`next_beat_hint_secs` is an optional adaptive-cadence hint the daemon can use\nto pace future beats (Phase 6). Tolerant of an empty/absent body for\nback-compat with an older cloud.",
+      "description": "The cloud's typed response to a successful `POST /api/device/v1/presence`.\n\nReturned on a 2xx. `ttl_secs` is the TTL the cloud will actually honor for\nthis device (it may clamp the device's requested `presence_ttl_secs`), and\n`next_beat_hint_secs` is an optional adaptive-cadence hint the daemon can use\nto pace future beats.",
       "type": "object",
       "properties": {
         "nextBeatHintSecs": {
@@ -96,37 +226,100 @@
         }
       }
     },
+    "RotateKeyAck": {
+      "description": "The answer to a rotation the cloud committed.",
+      "type": "object",
+      "properties": {
+        "fingerprint": {
+          "description": "Lowercase hex SHA-256 of the raw bytes of the key now registered.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "fingerprint"
+      ]
+    },
     "ServerMeta": {
-      "description": "The cloud's advertised contract-version range, from `GET /api/v1/meta`.\n\nLets the daemon perform a best-effort startup handshake: if our\n[`SCHEMA_VERSION`] falls outside `[min_schema_version, schema_version]`, the\ndaemon logs a clear warning (non-fatal). Evolution is additive within a major,\nso a mismatch is usually a heads-up, not a hard stop.",
+      "description": "Which cloud this is and what it accepts, from `GET /api/device/v1/meta`.\nUnsigned and public.\n\nA device reads it before it sends anything, and again at least every ten\nminutes while it sends. Without a readable answer it sends nothing.",
       "type": "object",
       "properties": {
         "acceptEncodings": {
-          "description": "2.0: request-body encodings ingest accepts besides identity, e.g.\n`[\"zstd\"]`. Absent (an older cloud) means none: the producer then sends\nan uncompressed body rather than fail.",
+          "description": "Request-body encodings ingest accepts besides identity, e.g.\n`[\"zstd\"]`. Absent means none.",
           "type": "array",
-          "default": [],
           "items": {
             "type": "string"
           }
         },
-        "capabilities": {
-          "description": "2.1: named cloud behaviours a device may rely on, beyond what the\nversion range says. Absent (an older cloud) means none. See\n[`CAPABILITY_RESTATEMENT_WINDOWS`].",
-          "type": "array",
-          "default": [],
-          "items": {
-            "type": "string"
-          }
+        "generation": {
+          "description": "Names this cloud's data. An opaque value made once, when the database is\ncreated, and kept through every deploy, migration and restore. A new or\nemptied database gets a new one.\n\nA device remembers the generation it was linked to and sends only to\nthat one. On any other it stops every sender, says so, and loses\nnothing; linking again accepts the new generation and sends everything\nfrom the start.",
+          "type": "string"
         },
         "minSchemaVersion": {
-          "description": "The oldest contract version the cloud still accepts, e.g. `\"1.0.0\"`.",
-          "type": "string",
-          "default": ""
+          "description": "The oldest contract version the cloud still accepts.",
+          "type": "string"
         },
         "schemaVersion": {
-          "description": "The newest contract version the cloud supports, e.g. `\"1.2.0\"`.",
-          "type": "string",
-          "default": ""
+          "description": "The newest contract version the cloud supports.",
+          "type": "string"
         }
-      }
+      },
+      "required": [
+        "generation",
+        "schemaVersion",
+        "minSchemaVersion"
+      ]
+    },
+    "SyncAck": {
+      "description": "The answer to an accepted batch, on ingest and knowledge.\n\nA 2xx is an acknowledgement only when it carries this body with the\n`batchId` that was sent. Anything else (a proxy page, another service, an\nempty body) acknowledges nothing: the device keeps the batch and its cursors\nand tries again.",
+      "type": "object",
+      "properties": {
+        "accepted": {
+          "description": "Records this batch newly added. Omitted when the cloud does not count.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "batchId": {
+          "description": "The batch this answers.",
+          "type": "string"
+        },
+        "dataEpoch": {
+          "description": "Changes when the same cloud lost records it had acknowledged (a restore\nfrom a backup). The device then sends everything again, under a new\n`chainEpoch`. A cloud that starts empty changes its\n[`ServerMeta::generation`] instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duplicates": {
+          "description": "Records the cloud already had.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "recordsMissing": {
+          "description": "How many records of this batch the cloud has **not** stored. `0` means\neverything is safe, and only then does the device move on. Above `0` it\nkeeps its cursors and sends the same batch again later: the cloud stores\nwhat was missing and answers with what still is.\n\nRequired, so that a cloud that does not know cannot look complete. A\nrecord counts as stored when the cloud holds it durably, a duplicate of\none it already had included. A record the cloud decided not to keep (a\nworkspace rule) is not missing.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "syncedBatchId": {
+          "description": "The largest `batchId` the cloud holds for this device. The time in it is\nthat of the newest event the batch covers. For display.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "batchId",
+        "recordsMissing"
+      ]
     }
   }
 }

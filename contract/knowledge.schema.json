@@ -1,11 +1,15 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "KnowledgeEnvelope",
-  "description": "A signed knowledge batch as it travels to `POST /api/v1/knowledge`.\n\nMirrors [`Envelope`] exactly (same framing, same signing rule): the signature\nis computed over the canonical-JSON (RFC 8785) encoding of `payload` only.\nKnowledge is a **separate, consent-gated channel** beside attestations — it\nnever rides [`AttestationBatch`] (decision D-0001), has its own sync cursors,\nand flows only when the producer's `[sync] knowledge` knob is enabled AND the\nworkspace has opted in cloud-side.",
+  "description": "A signed knowledge batch as it travels to `POST /api/device/v1/knowledge`.\n\nMirrors [`Envelope`] exactly (same framing, same signing rule): the signature\nis computed over the canonical-JSON (RFC 8785) encoding of `payload` only.\nKnowledge is a **separate, consent-gated channel** beside attestations — it\nnever rides [`AttestationBatch`] (decision D-0001), has its own sync cursors,\nand flows only when the producer's `[sync] knowledge` knob is enabled AND the\nworkspace has opted in cloud-side.",
   "type": "object",
   "properties": {
     "deviceId": {
       "description": "ULID of the device that produced and signed this batch.",
+      "type": "string"
+    },
+    "generation": {
+      "description": "The [`ServerMeta::generation`] this is meant for.",
       "type": "string"
     },
     "payload": {
@@ -13,16 +17,17 @@
       "$ref": "#/$defs/KnowledgeBatch"
     },
     "schemaVersion": {
-      "description": "Semver of this contract, e.g. `\"1.2.0\"`.",
+      "description": "Semver of this contract.",
       "type": "string"
     },
     "sig": {
-      "description": "`ed25519(JCS(payload))`, base64 (standard, no padding).",
+      "description": "Over `JCS(payload)`, context `dira/v1/knowledge` (see [`signing`]).",
       "type": "string"
     }
   },
   "required": [
     "schemaVersion",
+    "generation",
     "deviceId",
     "payload",
     "sig"
@@ -73,7 +78,7 @@
           }
         },
         "loopLints": {
-          "description": "2.2: `dira loop lint` results for repos that hold a loop recipe (see\n[`KnowledgeLoopLint`]). Metadata at every tier (D-0001, DIRASH-0070), so\n[`KnowledgeBatch::strip_content`] leaves it alone. Optional and skipped\nwhen empty so older payloads stay byte-identical.",
+          "description": "`dira loop lint` results for repos that hold a loop recipe (see\n[`KnowledgeLoopLint`]). Metadata at every tier (D-0001, DIRASH-0070), so\n[`KnowledgeBatch::strip_content`] leaves it alone.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/KnowledgeLoopLint"
@@ -148,13 +153,6 @@
             "$ref": "#/$defs/KnowledgeCheck"
           }
         },
-        "correctedBy": {
-          "description": "A later decision that corrects one claim in this one. The record stays\n`active` — this is lineage, like `supersedes`, not a status.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "createdAt": {
           "description": "Author date of the introducing commit, RFC 3339.",
           "type": [
@@ -188,7 +186,7 @@
           ]
         },
         "links": {
-          "description": "Every lineage pointer the record declares. `supersedes` and\n`correctedBy` carry one each; a record can be corrected twice.",
+          "description": "Every lineage pointer the record declares, in its order. The only\nlineage on the wire. A `corrected-by` or `amends` link does not change\n`status`.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/KnowledgeLink"
@@ -232,13 +230,6 @@
         },
         "status": {
           "description": "`active` | `superseded` (open set — stored verbatim).",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "supersedes": {
-          "description": "The decision this one supersedes, if any.",
           "type": [
             "string",
             "null"
@@ -436,7 +427,7 @@
           "minimum": 0
         },
         "zavetSince": {
-          "description": "RFC 3339 author date of the commit that added `.zavet/` — when the repo\nadopted the practice these counts measure. `None` when it can't be dated.\n\nLets a consumer say *why* `window_days` is short (\"coverage over the 34\ndays since zavet started\") instead of a bare number that reads like a bug.\nOptional and skipped when absent so older payloads stay byte-identical.",
+          "description": "RFC 3339 author date of the commit that added `.zavet/` — when the repo\nadopted the practice these counts measure. `None` when it can't be dated.\n\nLets a consumer say *why* `window_days` is short (\"coverage over the 34\ndays since zavet started\") instead of a bare number that reads like a bug.",
           "type": [
             "string",
             "null"

@@ -27,6 +27,7 @@ tracing.workspace = true
 figment.workspace = true
 directories.workspace = true
 ed25519-dalek.workspace = true
+ml-dsa.workspace = true
 getrandom.workspace = true
 serde_jcs.workspace = true
 # Contract 2.0 day-rollup interval digests (DIRASH-0052).

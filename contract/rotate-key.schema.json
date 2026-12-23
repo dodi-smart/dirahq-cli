@@ -1,11 +1,19 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "RotateKeyEnvelope",
-  "description": "A signed key-rotation request as it travels over the wire.\n\nMirrors [`Envelope`]'s framing, but the signature is computed by the **old**\nkey over `JCS(payload)` — the cloud verifies against the device's\ncurrently-registered pubkey before swapping in `payload.new_pubkey`.",
+  "description": "A signed key-rotation request.\n\nTwo signatures over the same payload: the current key authorizes the swap,\nand the new key proves the device holds it. The cloud checks both, then\nreplaces the key in one step. The batch chain continues.",
   "type": "object",
   "properties": {
     "deviceId": {
-      "description": "ULID of the device (matches `payload.device_id`).",
+      "description": "ULID of the device (matches `payload.deviceId`).",
+      "type": "string"
+    },
+    "generation": {
+      "description": "The [`ServerMeta::generation`] this is meant for.",
+      "type": "string"
+    },
+    "newKeySig": {
+      "description": "By the **new** key, context `dira/v1/rotate-key-new`.",
       "type": "string"
     },
     "payload": {
@@ -13,42 +21,73 @@
       "$ref": "#/$defs/RotateKeyRequest"
     },
     "schemaVersion": {
-      "description": "Semver of this contract, e.g. `\"1.1.0\"`. Empty string means a pre-1.1\nclient that predates this field; consumers must tolerate an absent or\nempty value rather than rejecting the rotation.",
-      "type": "string",
-      "default": ""
+      "description": "Semver of this contract.",
+      "type": "string"
     },
     "sig": {
-      "description": "`ed25519_oldkey(JCS(payload))`, base64 (standard, no padding).",
+      "description": "By the **current** key, context `dira/v1/rotate-key`.",
       "type": "string"
     }
   },
   "required": [
+    "schemaVersion",
+    "generation",
     "deviceId",
     "payload",
-    "sig"
+    "sig",
+    "newKeySig"
   ],
   "$defs": {
+    "DevicePublicKey": {
+      "description": "A device's public key as it is registered.\n\nPeople compare keys by fingerprint: the lowercase hex SHA-256 of the 1984\nraw key bytes.",
+      "type": "object",
+      "properties": {
+        "alg": {
+          "$ref": "#/$defs/SignatureAlgorithm"
+        },
+        "key": {
+          "description": "The 1984 key bytes, standard base64 with padding.",
+          "type": "string",
+          "maxLength": 2648,
+          "minLength": 2648
+        }
+      },
+      "required": [
+        "alg",
+        "key"
+      ]
+    },
     "RotateKeyRequest": {
-      "description": "A request to rotate a device's signing key, sent to\n`POST /api/v1/devices/rotate-key`.\n\nThe payload names the device, the *new* public key, and when the rotation was\nrequested. It is signed by the **old** key (see [`RotateKeyEnvelope`]), proving\nthe holder of the current key authorized the swap. The cloud verifies the\nsignature against the device's currently-registered pubkey, then installs the\nnew one. Cloud-side verification is out of scope for this repo (producer-side).",
+      "description": "A request to replace a device's signing key, sent to\n`POST /api/device/v1/rotate-key`.",
       "type": "object",
       "properties": {
         "deviceId": {
           "description": "ULID of the device whose key is rotating.",
           "type": "string"
         },
-        "newPubkey": {
-          "description": "The new Ed25519 public key, standard base64 — what the cloud will register.",
-          "type": "string"
+        "newPublicKey": {
+          "description": "The key the cloud will register.",
+          "$ref": "#/$defs/DevicePublicKey"
         },
         "rotatedAt": {
-          "description": "RFC 3339 timestamp the rotation was requested.",
+          "description": "RFC 3339 timestamp the rotation was requested. Must be newer than the\ndevice's last rotation. A retry repeats it.",
           "type": "string"
         }
       },
       "required": [
         "deviceId",
-        "newPubkey",
+        "newPublicKey",
         "rotatedAt"
+      ]
+    },
+    "SignatureAlgorithm": {
+      "description": "The algorithms a device key can have. One today; a verifier refuses any\nother word.",
+      "oneOf": [
+        {
+          "description": "ML-DSA-65 with Ed25519: `id-MLDSA65-Ed25519-SHA512`, RFC 10073\n(October 2026).",
+          "type": "string",
+          "const": "mldsa65-ed25519"
+        }
       ]
     }
   }

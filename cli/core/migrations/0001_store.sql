@@ -386,8 +386,8 @@ CREATE TABLE zavet_decisions (
     verified       INTEGER,            -- 1/0/NULL; reverse-engineered starts 0
     corrected_by   TEXT,               -- the decision that corrects one claim in this one
     -- Every lineage pointer the record declares, as JSON: [{"kind","to"}]
-    -- (DIRASH-0071). `supersedes` and `corrected_by` hold one id each and stay
-    -- for clouds that read only them.
+    -- (DIRASH-0076). This is what syncs; `supersedes` and `corrected_by` hold
+    -- one id each, for local display.
     links          TEXT NOT NULL DEFAULT '[]',
     -- Knowledge-sync watermark: bumped on every write, because upserted rows
     -- keep their rowid and git author dates are not monotonic.

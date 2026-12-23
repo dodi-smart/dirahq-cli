@@ -7,11 +7,16 @@
 //! one of these — generate it.
 //!
 //! ## Invariants
-//! - Every envelope carries a `schemaVersion`; evolution is **additive** (new
-//!   optional fields only) within a major version. 2.0 is the one breaking step
-//!   so far: every attestation batch now carries a per-device hash chain
-//!   (`seq`, `prevBatchHash`, `chainEpoch`), see [`AttestationBatch`]
-//!   (DIRASH-0052).
+//! - Every envelope carries a `schemaVersion`; evolution within a major version
+//!   is **additive**: new optional fields only. The contract restarted at 1.0.0
+//!   with new routes, keys and ids, and shares nothing with the 0.x contract
+//!   (DIRASH-0076). A receiver never derives a rule from a minor version.
+//! - An optional field the producer did not measure is omitted, never
+//!   zero-filled.
+//! - Every signed envelope also names the cloud's `generation` it is meant for.
+//!   A cloud refuses any other with `wrong_generation` and stores nothing.
+//! - [`signing`] has the key and signature layout, [`routes`] the routes and
+//!   what each status means, [`device`] the claim and the browser login.
 //! - Capture is **policy-free**: there is no money, rate, or currency field
 //!   anywhere in this contract. Billing is resolved late, in the cloud.
 //! - **Metadata only**: there is deliberately no field for prompt text, file
@@ -24,6 +29,9 @@
 //!   join them silently.
 
 pub mod catalogue;
+pub mod device;
+pub mod routes;
+pub mod signing;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -31,22 +39,24 @@ use std::collections::BTreeMap;
 
 /// The current wire schema version. Bump the major when making a breaking change;
 /// the cloud rejects unknown majors.
-pub const SCHEMA_VERSION: &str = "2.3.0";
+pub const SCHEMA_VERSION: &str = "1.0.0";
 
-/// A signed batch as it travels over the wire to `POST /api/v1/ingest`.
+/// A signed batch as it travels over the wire to `POST /api/device/v1/ingest`.
 ///
 /// The signature is computed over the canonical-JSON (RFC 8785) encoding of
 /// `payload` only, so it verifies independently of how the envelope is framed.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Envelope {
-    /// Semver of this contract, e.g. `"1.0.0"`.
+    /// Semver of this contract.
     pub schema_version: String,
+    /// The [`ServerMeta::generation`] this is meant for.
+    pub generation: String,
     /// ULID of the device that produced and signed this batch.
     pub device_id: String,
     /// The attestation batch being attested to.
     pub payload: AttestationBatch,
-    /// `ed25519(JCS(payload))`, base64 (standard, no padding).
+    /// Over `JCS(payload)`, context `dira/v1/batch` (see [`signing`]).
     pub sig: String,
 }
 
@@ -63,23 +73,27 @@ pub struct AttestationBatch {
     pub device_id: String,
     /// RFC 3339 timestamp the batch was assembled.
     pub generated_at: String,
-    /// 2.0: this batch's position in the device's chain, starting at 0 for each
-    /// [`Self::chain_epoch`]. It advances only when a batch is acknowledged, so a
-    /// retry re-sends the same `seq` (and the same payload, deduplicated by
-    /// `batchId`).
+    /// This batch's position in the device's chain, starting at 0 for each
+    /// [`Self::chain_epoch`]. It advances only when a batch is acknowledged.
+    ///
+    /// So the same `seq` can arrive twice when an answer was lost: with the same
+    /// `batchId`, or with another one because new activity joined the window
+    /// meanwhile. Neither is a fork. Every record is an upsert, so the receiver
+    /// takes both, and the next batch chains to one of them.
     pub seq: u64,
-    /// 2.0: lowercase hex SHA-256 of the RFC 8785 (JCS) encoding of the
+    /// Lowercase hex SHA-256 of the RFC 8785 (JCS) encoding of the
     /// previous acknowledged batch's payload in this epoch; `""` at `seq` 0.
     /// Makes a device's history tamper-evident: a dropped, altered or
-    /// reordered batch breaks the chain the cloud recomputes.
+    /// reordered batch breaks the chain the cloud recomputes. It is broken when
+    /// this matches none of the payloads received for `seq - 1`.
     pub prev_batch_hash: String,
-    /// 2.0: increments when the chain restarts (a local wipe, a re-link, a key
-    /// rotation). The cloud treats `(deviceId, chainEpoch)` as one chain.
+    /// Increments when the chain restarts (a local wipe, a new link, a changed
+    /// [`SyncAck::data_epoch`]). The cloud treats `(deviceId, chainEpoch)` as one chain.
     pub chain_epoch: u32,
-    /// 2.0: the build and platform that produced the batch. Optional.
+    /// The build and platform that produced the batch. Optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<ClientInfo>,
-    /// 2.0: capture-health counters since the previous acknowledged batch, so
+    /// Capture-health counters since the previous acknowledged batch, so
     /// the cloud can show when a device lost or delayed events. Optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_health: Option<CaptureHealth>,
@@ -95,34 +109,33 @@ pub struct AttestationBatch {
     /// Git artifacts referenced by intervals, for cloud-side anchoring.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<ArtifactRef>,
-    /// 2.0: per-day totals for reconciliation (see [`DayRollup`]).
+    /// Per-day totals for reconciliation (see [`DayRollup`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub day_rollups: Vec<DayRollup>,
-    /// 2.1: meetings this device detected or the person confirmed (see
+    /// Meetings this device detected or the person confirmed (see
     /// [`Meeting`]). Their time rides [`Interval`]s carrying `meetingId`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub meetings: Vec<Meeting>,
-    /// 2.1: time ranges whose intervals this batch restates IN FULL for its
+    /// Time ranges whose intervals this batch restates IN FULL for its
     /// device. The cloud replaces the device's claims inside each window even
     /// where the batch sends no interval, so re-decomposing a window down to
     /// nothing (a retracted meeting with no work left) removes the stale claim
-    /// (D-0085). Empty means "only where my intervals land", as before.
+    /// (D-0085). Empty means "only where my intervals land".
     ///
     /// A window may only come from a builder that read EVERY stored event whose
     /// `at` falls in it (a re-decompose by time, an explicit resync), never
     /// from an ordinary flush: a flush is an event-id slice, and spool replays
     /// insert events with past `at` values, so its time span overlaps minutes
     /// synced in earlier batches. Declaring that span would delete valid claims.
-    /// Readers ignore `windows` from a producer older than 2.1. A reader applies
-    /// each window to ALL of the device's claims, in every workspace, including
-    /// ones where this batch lands no interval: a meeting and the work around it
-    /// can route to different workspaces. Producers send meetings only to a
-    /// cloud that does so.
+    /// A reader applies each window to ALL of the device's claims, in every
+    /// workspace, including ones where this batch lands no interval: a meeting
+    /// and the work around it can route to different workspaces. A reader that
+    /// applied it per workspace would bill a restated minute twice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<BatchWindow>,
 }
 
-/// 2.1: a range a batch restates in full (see [`AttestationBatch::windows`]).
+/// A range a batch restates in full (see [`AttestationBatch::windows`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchWindow {
@@ -132,7 +145,7 @@ pub struct BatchWindow {
     pub ended_at: String,
 }
 
-/// 2.0: the build and platform that produced a batch.
+/// The build and platform that produced a batch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientInfo {
@@ -147,7 +160,7 @@ pub struct ClientInfo {
     pub arch: String,
 }
 
-/// 2.0: capture-health counters, each a count since the previous acknowledged
+/// Capture-health counters, each a count since the previous acknowledged
 /// batch (DIRASH-0049). All zero is the healthy case.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -170,7 +183,7 @@ pub struct CaptureHealth {
     pub hook_failures: Option<u64>,
 }
 
-/// 2.0: one device's totals for one UTC day and repo, sent so the cloud can
+/// One device's totals for one UTC day and repo, sent so the cloud can
 /// reconcile its own daily facts and flag drift. A reconciliation check, not a
 /// display source: display buckets come from intervals in the viewer's time
 /// zone. Re-sent with a higher `revision` whenever late data changes the day.
@@ -202,7 +215,7 @@ pub struct DayRollup {
     pub revision: u32,
 }
 
-/// 2.0: token totals for one model within a [`DayRollup`].
+/// Token totals for one model within a [`DayRollup`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DayTokens {
@@ -213,7 +226,7 @@ pub struct DayTokens {
     pub cache_create: u64,
 }
 
-/// 2.0: counts describing what happened in a session. Counts only (D-0001):
+/// Counts describing what happened in a session. Counts only (D-0001):
 /// tool categories, not tool names or arguments; numbers of lines and files,
 /// never their content or paths. A field the producer did not measure is
 /// omitted, never zero-filled.
@@ -230,10 +243,11 @@ pub struct SessionStats {
     pub agent_lines_added: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_lines_removed: Option<u32>,
-    /// Subagents the session started.
+    /// Subagents the session started: the harness's own start signals where it
+    /// has them, else the calls to its subagent tool.
     #[serde(default)]
     pub subagents: u32,
-    /// Context compactions.
+    /// Context compactions. One that the harness announces twice counts once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compactions: Option<u32>,
     /// Times the harness asked the person for permission.
@@ -248,7 +262,7 @@ pub struct SessionStats {
     pub test_runs: Option<TestRuns>,
 }
 
-/// 2.0: tool calls by category. A tool the producer cannot place is `other`;
+/// Tool calls by category. A tool the producer cannot place is `other`;
 /// MCP tools count as `mcp` without naming the server.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -273,7 +287,7 @@ pub struct ToolCalls {
     pub other: u32,
 }
 
-/// 2.0: test runs by outcome.
+/// Test runs by outcome.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TestRuns {
@@ -357,7 +371,7 @@ pub struct Interval {
     pub activity: Option<String>,
     /// The session this interval was derived from.
     pub source_session: String,
-    /// 2.1: the [`Meeting`] this interval is a slice of; `activity` is then
+    /// The [`Meeting`] this interval is a slice of; `activity` is then
     /// `meeting`. The device has already decided, on its own timeline, which
     /// seconds were meeting and which were work, so a reader sums intervals as
     /// before and never adds meeting time twice (DIRASH-0063).
@@ -365,7 +379,7 @@ pub struct Interval {
     pub meeting_id: Option<String>,
 }
 
-/// 2.1: a meeting, detected from local device-in-use signals or confirmed by the
+/// A meeting, detected from local device-in-use signals or confirmed by the
 /// person (DIRASH-0060, DIRASH-0062). Content-free by construction (D-0001):
 /// every field is a closed enum, a time, a count bucket, a boolean, a
 /// device-minted id, a reference to the workspace's own entities, or a keyed
@@ -402,7 +416,7 @@ pub struct Meeting {
     pub engaged_during_meeting_seconds: u64,
 }
 
-/// 2.1: a meeting's lifecycle.
+/// A meeting's lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MeetingState {
@@ -414,7 +428,7 @@ pub enum MeetingState {
     Retracted,
 }
 
-/// 2.1: the evidence family that decided a meeting.
+/// The evidence family that decided a meeting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MeetingSource {
@@ -424,7 +438,7 @@ pub enum MeetingSource {
     User,
 }
 
-/// 2.1: how sure the device is. Low-confidence runs stay local suggestions and
+/// How sure the device is. Low-confidence runs stay local suggestions and
 /// never cross the wire unconfirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -433,7 +447,7 @@ pub enum MeetingConfidence {
     Confirmed,
 }
 
-/// 2.1: the kind of call. Deliberately coarser than the device's app catalogue,
+/// The kind of call. Deliberately coarser than the device's app catalogue,
 /// so adding an app never changes the wire. Readers map an unknown value to `other`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -451,7 +465,7 @@ pub enum ProviderClass {
     Other,
 }
 
-/// 2.1: a signal family that contributed to a meeting.
+/// A signal family that contributed to a meeting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MeetingEvidence {
@@ -464,7 +478,7 @@ pub enum MeetingEvidence {
     Presence,
 }
 
-/// 2.1: what survives of a matched calendar event after on-device reduction
+/// What survives of a matched calendar event after on-device reduction
 /// (DIRASH-0064). No title, attendee or domain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -479,7 +493,7 @@ pub struct CalendarFacts {
     pub external: bool,
 }
 
-/// 2.1: attendee count, bucketed.
+/// Attendee count, bucketed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AttendeeBucket {
@@ -490,7 +504,7 @@ pub enum AttendeeBucket {
     ElevenPlus,
 }
 
-/// 2.1: where a meeting's time belongs, resolved on the device against the
+/// Where a meeting's time belongs, resolved on the device against the
 /// workspace's own directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -507,7 +521,7 @@ pub struct MeetingAttribution {
     pub method: AttributionMethod,
 }
 
-/// 2.1: how a meeting was attributed.
+/// How a meeting was attributed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AttributionMethod {
@@ -536,35 +550,29 @@ pub struct SessionRollup {
     /// Total agent wall-clock seconds observed for this session.
     pub agent_wall_seconds: u64,
     /// Count of human prompts (user_prompt events) observed in this session.
-    /// Optional + omitted-when-absent so older payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompts: Option<u64>,
     /// The session branch (`git rev-parse --abbrev-ref HEAD`), if resolved. Lets
     /// the cloud anchor commits on this session to the branch it was worked on.
-    /// Optional + omitted-when-absent so older payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     /// Free-text human description for a manual session (`dira log`/`invoice`/`start`
     /// `--note`, or the trailing comment). Purely descriptive — the invoice line.
-    /// Optional + omitted-when-absent so older payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     /// Operational tag for a manual session (`--label`), used locally to select/stop
     /// sessions; surfaced read-only in the cloud.
-    /// Optional + omitted-when-absent so older payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// The cloud runtime the session ran in (`claude-web`, `cursor-cloud`, …),
     /// from `dira_core::runtime::detect`. Absent for local sessions, so the
     /// dashboard can badge cloud-agent work without inferring it from device
     /// labels. Still metadata-only: a runtime name, never content.
-    /// Optional + omitted-when-absent so older payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
     /// The runtime's own session reference (e.g. Claude's remote session id),
     /// letting the dashboard deep-link the harness-side transcript. Only ever
     /// set alongside `runtime`.
-    /// Optional + omitted-when-absent so older payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_session_ref: Option<String>,
     /// The spec slug this session worked under (`openspec:add-csv-import`,
@@ -572,42 +580,36 @@ pub struct SessionRollup {
     /// producer-side from an explicit `dira start --spec`, an exact `Spec:`
     /// trailer on the session's commits, or an exact branch match; absent when
     /// none applies. Lets the dashboard attribute time, agent share and tokens
-    /// per spec. Optional + omitted-when-absent so pre-1.5 payloads stay
-    /// byte-identical.
+    /// per spec.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec: Option<String>,
     /// Set for an orchestrating session (see [`SessionRole`]).
-    /// Optional + omitted-when-absent so pre-1.6 payloads stay byte-identical.
     ///
-    /// From 1.7, `role`, `repos` and `workspaceRef` are authoritative on every
-    /// rollup: absent means "not set", so a newer rollup that omits one
-    /// retracts the value an earlier one sent (a child whose scratch-dir
-    /// preamble read as an orchestrator). Before 1.7, absent meant "unknown".
+    /// `role`, `repos` and `workspaceRef` are authoritative on every rollup:
+    /// absent means "not set", so a newer rollup that omits one retracts the
+    /// value an earlier one sent (a child whose scratch-dir preamble read as an
+    /// orchestrator).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<SessionRole>,
     /// Harness session id of the orchestrator that spawned this session, when
     /// the producer could link them. An id only — never a title.
-    /// Optional + omitted-when-absent so pre-1.6 payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session: Option<String>,
     /// Canonical repo refs this session demonstrably touched, sorted and
     /// capped. Set for orchestrators, whose `repoCanonical` stays absent
-    /// because no single repo describes them, and (from 1.7) for a session
+    /// because no single repo describes them, and for a session
     /// that spawned others from its own repo, which also keeps its
     /// `repoCanonical`.
-    /// Optional + omitted-when-absent so pre-1.6 payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repos: Option<Vec<String>>,
     /// Opaque 16-hex digest of the scratch workspace an orchestrator ran in,
     /// so sibling runs from one workspace can be stacked. Never a path.
-    /// Optional + omitted-when-absent so pre-1.6 payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_ref: Option<String>,
     /// What started this session when it was a trigger rather than a person
     /// (see [`SessionTrigger`]). Absent means "not started by a trigger, or
     /// unknown". A trigger is never retracted: a newer rollup that omits it
     /// does not clear one an earlier rollup sent.
-    /// Optional + omitted-when-absent so pre-1.8 payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<SessionTrigger>,
     /// The slug of the Claude Desktop scheduled task that started this session
@@ -618,24 +620,42 @@ pub struct SessionRollup {
     /// identifier like a branch name, never prompt text, a task description,
     /// a schedule or SKILL.md content (DIRASH-0046, an exception to D-0001
     /// scoped to this verified identifier).
-    /// Optional + omitted-when-absent so pre-1.8 payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_name: Option<String>,
-    /// 2.0: what happened in the session, as counts (see [`SessionStats`]).
+    /// What happened in the session, as counts (see [`SessionStats`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<SessionStats>,
-    /// 2.0: the cloud workspace the session's repo is pinned to, when the
+    /// The cloud workspace the session's repo is pinned to, when the
     /// device knows it (the repo's committed cloud pin). A routing hint the
     /// cloud validates, never trusts; unrelated to the lineage `workspaceRef`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_hint: Option<String>,
 }
 
-/// Token usage for a session/turn. Cost is always an estimate, separate from time.
+/// Token usage of one model request. Cost is always an estimate, separate from
+/// time.
+///
+/// **The same request can arrive more than once, with larger counts.** A
+/// harness reports usage while an answer streams, so a row that was already
+/// acknowledged is sent again, with the same `id`, when its counts grew. The
+/// receiver keeps one row per `(deviceId, id)` and stores the **larger** of the
+/// old and new value for each of `input`, `output`, `cacheRead` and
+/// `cacheCreate`. It never adds them, and an older, smaller copy that arrives
+/// late changes nothing. `estCostUsd` and `model` come from the copy with the
+/// larger `output`.
+///
+/// Two rows with different `id`s and the same `requestId` are one request too
+/// (a transcript copied to a second device). Totals count it once, by the same
+/// rule.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
+    /// Stable for the request on this device. The upsert key.
     pub id: String,
+    /// The provider's id for the request, when the harness records one. Opaque;
+    /// it says nothing about the content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub session_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_canonical: Option<String>,
@@ -673,17 +693,13 @@ pub struct ArtifactRef {
     pub sha: String,
     /// RFC 3339 author date of the commit. Lets the cloud anchor an interval to a
     /// commit by author + time without re-reading the remote.
-    /// Optional + omitted-when-absent so older payloads (and the signing vector)
-    /// stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authored_at: Option<String>,
     /// Commit author email — the identity the cloud anchors the commit to.
-    /// Optional + omitted-when-absent (keeps the signing vector byte-identical).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author_email: Option<String>,
     /// The session the daemon observed producing this repo at capture time, IFF
     /// unambiguous. Lets the cloud anchor deterministically instead of guessing.
-    /// Optional + omitted-when-absent (keeps the signing vector byte-identical).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_session: Option<String>,
     /// `git patch-id --stable` of the commit — a stable hash of the *change* that
@@ -696,7 +712,6 @@ pub struct ArtifactRef {
     /// a patch/diff — the privacy invariant denylists the `patch` token to keep
     /// content off the wire, and this id (a SHA-1 over the normalized diff) is not
     /// content.
-    /// Optional + omitted-when-absent (keeps the signing vector byte-identical).
     #[serde(default, rename = "changeId", skip_serializing_if = "Option::is_none")]
     pub patch_id: Option<String>,
     /// **Squash-resilient session signal.** `git patch-id --stable` over the
@@ -708,15 +723,14 @@ pub struct ArtifactRef {
     /// share it) so an artifact-only flush still ships it.
     ///
     /// Named `sessionChangeId` (not `*PatchId`/`*Diff*`): a stable change identity,
-    /// never the diff. Optional + omitted-when-absent (keeps the signing vector
-    /// byte-identical).
+    /// never the diff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_change_id: Option<String>,
     /// **Squash-resilient session signal.** Repo-relative paths the session changed
     /// across the cumulative range. Survives squash *and* rebase (the squashed
     /// commit touches the union of paths), enabling fuzzy path-set overlap when
     /// `sessionChangeId` misses (base moved / conflict resolution). Paths only —
-    /// no file content. Optional + omitted-when-absent.
+    /// no file content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub touched_paths: Option<Vec<String>>,
     /// **Squash-resilient session signal.** Per touched path, the git post-image
@@ -726,10 +740,10 @@ pub struct ArtifactRef {
     /// the cloud can verify against the remote (which exposes the same blob SHAs).
     ///
     /// `blobs` is git's own term (no denylisted token); each entry is a path + an
-    /// object id, never file content. Optional + omitted-when-absent.
+    /// object id, never file content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blobs: Option<Vec<BlobRef>>,
-    /// 2.0: lines the commit added and removed (`git diff --numstat`), counts
+    /// Lines the commit added and removed (`git diff --numstat`), counts
     /// only. With the session's `agentLinesAdded` the cloud can estimate how
     /// much of a commit the agent wrote, and must label it an estimate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -759,13 +773,15 @@ pub struct BlobRef {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PresenceEnvelope {
-    /// Semver of this contract, e.g. `"1.0.0"`.
+    /// Semver of this contract.
     pub schema_version: String,
+    /// The [`ServerMeta::generation`] this is meant for.
+    pub generation: String,
     /// ULID of the device that produced and signed this heartbeat.
     pub device_id: String,
     /// The presence heartbeat being attested to.
     pub payload: PresencePing,
-    /// `ed25519(JCS(payload))`, base64 (standard, no padding).
+    /// Over `JCS(payload)`, context `dira/v1/presence` (see [`signing`]).
     pub sig: String,
 }
 
@@ -786,8 +802,7 @@ pub struct PresencePing {
     /// The device's configured presence TTL in seconds — how long the cloud should
     /// treat this beat as fresh before considering the device offline. Sent in-band
     /// so the cloud knows the device's intended TTL even before it answers with a
-    /// [`PresenceAck`]. Optional + omitted-when-None so older payloads (and the
-    /// signing vector) stay byte-identical.
+    /// [`PresenceAck`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence_ttl_secs: Option<u64>,
 }
@@ -821,26 +836,91 @@ pub struct PresenceSession {
     pub idle: bool,
 }
 
-/// A typed ingest error body, returned with a 4xx on `POST /api/v1/ingest`.
+/// The body of every 4xx a device route answers with.
 ///
-/// Replaces the brittle substring match on the response text: `error ==
-/// "unknown_device"` means the device isn't linked cloud-side and needs a
-/// re-link. New error codes can be added without breaking the producer.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+/// `error` is a stable machine code. A device acts on the ones in
+/// [`error_codes`] and treats any other as "about this request". A 4xx without
+/// this body did not come from this contract's cloud.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct IngestError {
-    /// A stable machine code, e.g. `"unknown_device"`.
-    #[serde(default)]
+pub struct ErrorResponse {
     pub error: String,
+    /// One sentence for a person. Never echoes the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
-/// The cloud's typed response to a successful `POST /api/v1/presence`.
+/// The [`ErrorResponse::error`] codes a device knows.
+pub mod error_codes {
+    /// 401. The device is not linked, or was removed. Link again.
+    pub const UNKNOWN_DEVICE: &str = "unknown_device";
+    /// 401. The signature does not verify under the registered key.
+    pub const BAD_SIGNATURE: &str = "bad_signature";
+    /// 409. The envelope names another generation. Nothing was stored.
+    pub const WRONG_GENERATION: &str = "wrong_generation";
+    /// 400. This cloud does not read the envelope's major version.
+    pub const UNSUPPORTED_SCHEMA_VERSION: &str = "unsupported_schema_version";
+    /// 400. `sentAt` is too far from the cloud's clock.
+    pub const STALE_REQUEST: &str = "stale_request";
+    /// 409. `rotatedAt` is not newer than the last rotation.
+    pub const STALE_ROTATION: &str = "stale_rotation";
+    /// 400. No such code, or it expired.
+    pub const INVALID_CODE: &str = "invalid_code";
+    /// 409. The code was spent by a different request.
+    pub const CODE_USED: &str = "code_used";
+    /// 409. The key already belongs to a device.
+    pub const KEY_IN_USE: &str = "key_in_use";
+    /// 403 on knowledge. The workspace did not opt in.
+    pub const KNOWLEDGE_DISABLED: &str = "knowledge_disabled";
+    /// 400 on knowledge. The workspace takes metadata only.
+    pub const CONTENT_NOT_ALLOWED: &str = "content_not_allowed";
+}
+
+/// The answer to an accepted batch, on ingest and knowledge.
+///
+/// A 2xx is an acknowledgement only when it carries this body with the
+/// `batchId` that was sent. Anything else (a proxy page, another service, an
+/// empty body) acknowledges nothing: the device keeps the batch and its cursors
+/// and tries again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAck {
+    /// The batch this answers.
+    pub batch_id: String,
+    /// How many records of this batch the cloud has **not** stored. `0` means
+    /// everything is safe, and only then does the device move on. Above `0` it
+    /// keeps its cursors and sends the same batch again later: the cloud stores
+    /// what was missing and answers with what still is.
+    ///
+    /// Required, so that a cloud that does not know cannot look complete. A
+    /// record counts as stored when the cloud holds it durably, a duplicate of
+    /// one it already had included. A record the cloud decided not to keep (a
+    /// workspace rule) is not missing.
+    pub records_missing: u64,
+    /// Records this batch newly added. Omitted when the cloud does not count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<u64>,
+    /// Records the cloud already had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicates: Option<u64>,
+    /// The largest `batchId` the cloud holds for this device. The time in it is
+    /// that of the newest event the batch covers. For display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_batch_id: Option<String>,
+    /// Changes when the same cloud lost records it had acknowledged (a restore
+    /// from a backup). The device then sends everything again, under a new
+    /// `chainEpoch`. A cloud that starts empty changes its
+    /// [`ServerMeta::generation`] instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_epoch: Option<String>,
+}
+
+/// The cloud's typed response to a successful `POST /api/device/v1/presence`.
 ///
 /// Returned on a 2xx. `ttl_secs` is the TTL the cloud will actually honor for
 /// this device (it may clamp the device's requested `presence_ttl_secs`), and
 /// `next_beat_hint_secs` is an optional adaptive-cadence hint the daemon can use
-/// to pace future beats (Phase 6). Tolerant of an empty/absent body for
-/// back-compat with an older cloud.
+/// to pace future beats.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PresenceAck {
@@ -856,82 +936,79 @@ pub struct PresenceAck {
     pub next_beat_hint_secs: Option<u64>,
 }
 
-/// The cloud's advertised contract-version range, from `GET /api/v1/meta`.
+/// Which cloud this is and what it accepts, from `GET /api/device/v1/meta`.
+/// Unsigned and public.
 ///
-/// Lets the daemon perform a best-effort startup handshake: if our
-/// [`SCHEMA_VERSION`] falls outside `[min_schema_version, schema_version]`, the
-/// daemon logs a clear warning (non-fatal). Evolution is additive within a major,
-/// so a mismatch is usually a heads-up, not a hard stop.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+/// A device reads it before it sends anything, and again at least every ten
+/// minutes while it sends. Without a readable answer it sends nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerMeta {
-    /// The newest contract version the cloud supports, e.g. `"1.2.0"`.
-    #[serde(default)]
+    /// Names this cloud's data. An opaque value made once, when the database is
+    /// created, and kept through every deploy, migration and restore. A new or
+    /// emptied database gets a new one.
+    ///
+    /// A device remembers the generation it was linked to and sends only to
+    /// that one. On any other it stops every sender, says so, and loses
+    /// nothing; linking again accepts the new generation and sends everything
+    /// from the start.
+    pub generation: String,
+    /// The newest contract version the cloud supports.
     pub schema_version: String,
-    /// The oldest contract version the cloud still accepts, e.g. `"1.0.0"`.
-    #[serde(default)]
+    /// The oldest contract version the cloud still accepts.
     pub min_schema_version: String,
-    /// 2.0: request-body encodings ingest accepts besides identity, e.g.
-    /// `["zstd"]`. Absent (an older cloud) means none: the producer then sends
-    /// an uncompressed body rather than fail.
-    #[serde(default)]
+    /// Request-body encodings ingest accepts besides identity, e.g.
+    /// `["zstd"]`. Absent means none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accept_encodings: Vec<String>,
-    /// 2.1: named cloud behaviours a device may rely on, beyond what the
-    /// version range says. Absent (an older cloud) means none. See
-    /// [`CAPABILITY_RESTATEMENT_WINDOWS`].
-    #[serde(default)]
-    pub capabilities: Vec<String>,
 }
 
-/// [`ServerMeta::capabilities`] entry: the cloud applies a batch's `windows`
-/// to the device's claims in EVERY workspace (dirahq-cloud D-0087). A device
-/// sends meeting restatements, and clips its flushes around meetings, only to
-/// a cloud that lists it: an older cloud would replace claims per workspace and
-/// bill a restated minute twice.
-pub const CAPABILITY_RESTATEMENT_WINDOWS: &str = "restatement-windows";
-
-/// A request to rotate a device's signing key, sent to
-/// `POST /api/v1/devices/rotate-key`.
-///
-/// The payload names the device, the *new* public key, and when the rotation was
-/// requested. It is signed by the **old** key (see [`RotateKeyEnvelope`]), proving
-/// the holder of the current key authorized the swap. The cloud verifies the
-/// signature against the device's currently-registered pubkey, then installs the
-/// new one. Cloud-side verification is out of scope for this repo (producer-side).
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+/// A request to replace a device's signing key, sent to
+/// `POST /api/device/v1/rotate-key`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RotateKeyRequest {
     /// ULID of the device whose key is rotating.
     pub device_id: String,
-    /// The new Ed25519 public key, standard base64 — what the cloud will register.
-    pub new_pubkey: String,
-    /// RFC 3339 timestamp the rotation was requested.
+    /// The key the cloud will register.
+    pub new_public_key: signing::DevicePublicKey,
+    /// RFC 3339 timestamp the rotation was requested. Must be newer than the
+    /// device's last rotation. A retry repeats it.
     pub rotated_at: String,
 }
 
-/// A signed key-rotation request as it travels over the wire.
+/// A signed key-rotation request.
 ///
-/// Mirrors [`Envelope`]'s framing, but the signature is computed by the **old**
-/// key over `JCS(payload)` — the cloud verifies against the device's
-/// currently-registered pubkey before swapping in `payload.new_pubkey`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+/// Two signatures over the same payload: the current key authorizes the swap,
+/// and the new key proves the device holds it. The cloud checks both, then
+/// replaces the key in one step. The batch chain continues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RotateKeyEnvelope {
-    /// Semver of this contract, e.g. `"1.1.0"`. Empty string means a pre-1.1
-    /// client that predates this field; consumers must tolerate an absent or
-    /// empty value rather than rejecting the rotation.
-    #[serde(default)]
+    /// Semver of this contract.
     pub schema_version: String,
-    /// ULID of the device (matches `payload.device_id`).
+    /// The [`ServerMeta::generation`] this is meant for.
+    pub generation: String,
+    /// ULID of the device (matches `payload.deviceId`).
     pub device_id: String,
     /// The rotation request being attested to.
     pub payload: RotateKeyRequest,
-    /// `ed25519_oldkey(JCS(payload))`, base64 (standard, no padding).
+    /// By the **current** key, context `dira/v1/rotate-key`.
     pub sig: String,
+    /// By the **new** key, context `dira/v1/rotate-key-new`.
+    pub new_key_sig: String,
+}
+
+/// The answer to a rotation the cloud committed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RotateKeyAck {
+    /// Lowercase hex SHA-256 of the raw bytes of the key now registered.
+    pub fingerprint: String,
 }
 
 /// A request for the device owner's billing summary, sent to
-/// `POST /api/v1/billing/summary`.
+/// `POST /api/device/v1/billing/summary`.
 ///
 /// The request is a *query*, not a fact: it names the device asking, when it
 /// asked (freshness window, like presence), and the period it wants. It stays
@@ -959,17 +1036,19 @@ pub struct BillingSummaryRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BillingSummaryEnvelope {
-    /// Semver of this contract, e.g. `"1.1.0"`.
+    /// Semver of this contract.
     pub schema_version: String,
+    /// The [`ServerMeta::generation`] this is meant for.
+    pub generation: String,
     /// ULID of the device that produced and signed this request.
     pub device_id: String,
     /// The billing-summary request being attested to.
     pub payload: BillingSummaryRequest,
-    /// `ed25519(JCS(payload))`, base64 (standard, no padding).
+    /// Over `JCS(payload)`, context `dira/v1/billing-summary` (see [`signing`]).
     pub sig: String,
 }
 
-/// A signed knowledge batch as it travels to `POST /api/v1/knowledge`.
+/// A signed knowledge batch as it travels to `POST /api/device/v1/knowledge`.
 ///
 /// Mirrors [`Envelope`] exactly (same framing, same signing rule): the signature
 /// is computed over the canonical-JSON (RFC 8785) encoding of `payload` only.
@@ -980,13 +1059,15 @@ pub struct BillingSummaryEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeEnvelope {
-    /// Semver of this contract, e.g. `"1.2.0"`.
+    /// Semver of this contract.
     pub schema_version: String,
+    /// The [`ServerMeta::generation`] this is meant for.
+    pub generation: String,
     /// ULID of the device that produced and signed this batch.
     pub device_id: String,
     /// The knowledge batch being attested to.
     pub payload: KnowledgeBatch,
-    /// `ed25519(JCS(payload))`, base64 (standard, no padding).
+    /// Over `JCS(payload)`, context `dira/v1/knowledge` (see [`signing`]).
     pub sig: String,
 }
 
@@ -1028,10 +1109,9 @@ pub struct KnowledgeBatch {
     /// Per-repo coverage/capture snapshot (see [`KnowledgeRepoStats`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repo_stats: Vec<KnowledgeRepoStats>,
-    /// 2.2: `dira loop lint` results for repos that hold a loop recipe (see
+    /// `dira loop lint` results for repos that hold a loop recipe (see
     /// [`KnowledgeLoopLint`]). Metadata at every tier (D-0001, DIRASH-0070), so
-    /// [`KnowledgeBatch::strip_content`] leaves it alone. Optional and skipped
-    /// when empty so older payloads stay byte-identical.
+    /// [`KnowledgeBatch::strip_content`] leaves it alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loop_lints: Vec<KnowledgeLoopLint>,
 }
@@ -1087,9 +1167,6 @@ pub struct KnowledgeDecision {
     /// `active` | `superseded` (open set — stored verbatim).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    /// The decision this one supersedes, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supersedes: Option<String>,
     /// Repo-relative path of the record file.
     pub path: String,
     /// Human title — metadata (it names the record, like a filename).
@@ -1122,12 +1199,9 @@ pub struct KnowledgeDecision {
     /// Guard globs (active enforcement surface).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guards: Vec<String>,
-    /// A later decision that corrects one claim in this one. The record stays
-    /// `active` — this is lineage, like `supersedes`, not a status.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub corrected_by: Option<String>,
-    /// Every lineage pointer the record declares. `supersedes` and
-    /// `correctedBy` carry one each; a record can be corrected twice.
+    /// Every lineage pointer the record declares, in its order. The only
+    /// lineage on the wire. A `corrected-by` or `amends` link does not change
+    /// `status`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<KnowledgeLink>,
     /// How this record's invariants are verified — see [`KnowledgeCheck`] for
@@ -1513,7 +1587,6 @@ pub struct KnowledgeRepoStats {
     ///
     /// Lets a consumer say *why* `window_days` is short ("coverage over the 34
     /// days since zavet started") instead of a bare number that reads like a bug.
-    /// Optional and skipped when absent so older payloads stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zavet_since: Option<String>,
     /// Spec frameworks declared via `spec-source:` in `.zavet/config`, with
@@ -1610,25 +1683,6 @@ pub struct RepoSpecSource {
     pub by_state: BTreeMap<String, u32>,
 }
 
-/// The cloud's typed response to a successful `POST /api/v1/knowledge`.
-/// Tolerant: an empty body deserializes with defaults.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct KnowledgeAck {
-    /// RFC 3339 timestamp the cloud processed the batch. Empty when unknown.
-    #[serde(default)]
-    pub server_time: String,
-    /// Count of newly-accepted items in this batch.
-    #[serde(default)]
-    pub accepted: u64,
-    /// Count of items the cloud already had (idempotent duplicates).
-    #[serde(default)]
-    pub duplicates: u64,
-    /// The contract version the cloud processed under. Empty when unknown.
-    #[serde(default)]
-    pub schema_version: String,
-}
-
 /// Emit-only root gathering every RESPONSE shape the cloud produces.
 ///
 /// schemars walks from a root type, and every other root here is a *request*
@@ -1638,24 +1692,26 @@ pub struct KnowledgeAck {
 /// `grok` harness variant sit missing from the cloud's enum through several
 /// releases of green CI.
 ///
-/// One root rather than four files because the four share a lifecycle and the
-/// consumer's vendor list is hardcoded in three places per artifact.
+/// One root rather than a file each because they share a lifecycle.
 ///
 /// Never constructed, on either side. It exists so `emit-schema` has something
 /// to walk; the emitted `$defs` are what the cloud generates its types from.
 /// Content-free like every other type here (D-0001) — these are acks and error
 /// codes, and nothing prose-bearing may be added to any of them.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ContractResponses {
-    /// `POST /api/v1/ingest`, on a 4xx.
-    pub ingest_error: IngestError,
-    /// `POST /api/v1/presence`, on a 2xx.
+    /// Every device route, on a 4xx.
+    pub error: ErrorResponse,
+    /// Ingest and knowledge, on a 2xx.
+    pub sync_ack: SyncAck,
     pub presence_ack: PresenceAck,
-    /// `POST /api/v1/knowledge`, on a 2xx.
-    pub knowledge_ack: KnowledgeAck,
-    /// `GET /api/v1/meta`.
     pub server_meta: ServerMeta,
+    pub rotate_key_ack: RotateKeyAck,
+    /// Claim and login finish, on a 2xx.
+    pub device_binding: device::DeviceBinding,
+    pub login_start: device::LoginStartResponse,
+    pub login_poll: device::LoginPollResponse,
 }
 
 #[cfg(test)]
@@ -1666,6 +1722,7 @@ mod tests {
     fn envelope_roundtrips_through_json() {
         let env = Envelope {
             schema_version: SCHEMA_VERSION.to_string(),
+            generation: "g".into(),
             device_id: "01J0DEVICE".to_string(),
             payload: AttestationBatch {
                 batch_id: "01J0BATCH".to_string(),
@@ -1719,8 +1776,7 @@ mod tests {
 
     #[test]
     fn presence_ttl_is_omitted_when_none() {
-        // A ping without an explicit TTL must not serialize `presenceTtlSecs`, so
-        // older payloads (and the signing vector) stay byte-identical.
+        // A ping without an explicit TTL must not serialize `presenceTtlSecs`.
         let ping = PresencePing {
             device_id: "d".into(),
             sent_at: "t".into(),
@@ -1747,22 +1803,6 @@ mod tests {
     }
 
     #[test]
-    fn ingest_error_parses_unknown_device() {
-        let err: IngestError = serde_json::from_str(r#"{"error":"unknown_device"}"#).unwrap();
-        assert_eq!(err.error, "unknown_device");
-        // Missing field tolerated (defaults to empty).
-        let empty: IngestError = serde_json::from_str("{}").unwrap();
-        assert!(empty.error.is_empty());
-    }
-
-    #[test]
-    fn presence_ack_tolerates_empty_body() {
-        let ack: PresenceAck = serde_json::from_str("{}").unwrap();
-        assert_eq!(ack.ttl_secs, 0);
-        assert_eq!(ack.next_beat_hint_secs, None);
-    }
-
-    #[test]
     fn presence_ack_roundtrips_with_hint() {
         let ack = PresenceAck {
             server_time: "2026-06-29T10:00:00Z".into(),
@@ -1778,25 +1818,61 @@ mod tests {
     }
 
     #[test]
-    fn server_meta_roundtrips_camel_case() {
-        let meta = ServerMeta {
-            schema_version: "1.2.0".into(),
-            min_schema_version: "1.0.0".into(),
-            accept_encodings: Vec::new(),
-            capabilities: vec![CAPABILITY_RESTATEMENT_WINDOWS.into()],
+    fn an_ack_must_say_how_much_is_missing() {
+        let ack: SyncAck =
+            serde_json::from_str(r#"{"batchId":"01ABC","recordsMissing":0}"#).unwrap();
+        assert_eq!((ack.batch_id.as_str(), ack.records_missing), ("01ABC", 0));
+        assert_eq!(ack.accepted, None, "unreported is unknown, not zero");
+        for bad in ["{}", r#"{"batchId":"01ABC"}"#, r#"{"recordsMissing":0}"#] {
+            assert!(serde_json::from_str::<SyncAck>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn meta_must_name_its_generation() {
+        let meta: ServerMeta = serde_json::from_str(
+            r#"{"generation":"g1","schemaVersion":"1.0.0","minSchemaVersion":"1.0.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(meta.generation, "g1");
+        assert!(meta.accept_encodings.is_empty());
+        // What a 0.x cloud answers.
+        assert!(serde_json::from_str::<ServerMeta>(
+            r#"{"schemaVersion":"2.3.0","minSchemaVersion":"1.2.0","capabilities":[]}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn links_are_the_only_lineage_on_the_wire() {
+        let json = serde_json::to_string(&full_knowledge_batch()).unwrap();
+        assert!(json.contains("\"links\":[{\"kind\":\"corrected-by\""));
+        for gone in ["\"supersedes\"", "\"correctedBy\""] {
+            assert!(!json.contains(gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn a_rotation_carries_both_signatures() {
+        let env = RotateKeyEnvelope {
+            schema_version: SCHEMA_VERSION.into(),
+            generation: "g".into(),
+            device_id: "d".into(),
+            payload: RotateKeyRequest {
+                device_id: "d".into(),
+                new_public_key: signing::DevicePublicKey {
+                    alg: Default::default(),
+                    key: "k".into(),
+                },
+                rotated_at: "2026-06-29T10:00:00Z".into(),
+            },
+            sig: "s".into(),
+            new_key_sig: "n".into(),
         };
-        let json = serde_json::to_string(&meta).unwrap();
-        assert!(json.contains("\"schemaVersion\""));
-        assert!(json.contains("\"minSchemaVersion\""));
-        assert!(json.contains("\"capabilities\":[\"restatement-windows\"]"));
-        let back: ServerMeta = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.schema_version, "1.2.0");
-        assert_eq!(back.min_schema_version, "1.0.0");
-        // An older cloud's meta has no capabilities: none.
-        let old: ServerMeta =
-            serde_json::from_str(r#"{"schemaVersion":"2.1.0","minSchemaVersion":"1.2.0"}"#)
-                .unwrap();
-        assert!(old.capabilities.is_empty());
+        let mut json = serde_json::to_value(&env).unwrap();
+        assert_eq!(json["payload"]["newPublicKey"]["alg"], signing::ALGORITHM);
+        json.as_object_mut().unwrap().remove("newKeySig");
+        assert!(serde_json::from_value::<RotateKeyEnvelope>(json).is_err());
     }
 
     // The emit root is only useful if it stays complete: a fifth response type
@@ -1806,7 +1882,16 @@ mod tests {
     #[test]
     fn responses_schema_covers_every_response_type() {
         let schema = serde_json::to_string(&schemars::schema_for!(ContractResponses)).unwrap();
-        for name in ["IngestError", "PresenceAck", "KnowledgeAck", "ServerMeta"] {
+        for name in [
+            "ErrorResponse",
+            "SyncAck",
+            "PresenceAck",
+            "ServerMeta",
+            "RotateKeyAck",
+            "DeviceBinding",
+            "LoginStartResponse",
+            "LoginPollResponse",
+        ] {
             assert!(
                 schema.contains(&format!("\"{name}\"")),
                 "{name} is missing from responses.schema.json — add it to ContractResponses"
@@ -1837,7 +1922,7 @@ mod tests {
         "payload.specs[].bodyMd",
         "payload.decisions[].checks[].command",
         "payload.specs[].checks[].command",
-        // Spec-source full tier (1.5). The container paths hold no denied
+        // Spec-source full tier. The container paths hold no denied
         // token themselves; they are listed so the metadata-tier test proves
         // `strip_content` empties every one of them.
         "payload.specs[].source.requirementBodies",
@@ -1847,6 +1932,60 @@ mod tests {
         "payload.specs[].source.summaryMd",
         "payload.specs[].source.trackerRefs",
     ];
+
+    /// Login codes: one-time secrets the cloud minted, not captured content.
+    /// They trip the `code` token and are named here by exact path.
+    const CREDENTIAL_PATHS: &[&str] = &["loginPoll.deviceCode", "loginFinish.payload.deviceCode"];
+
+    fn public_key() -> signing::DevicePublicKey {
+        signing::DevicePublicKey {
+            alg: Default::default(),
+            key: "pk".into(),
+        }
+    }
+
+    /// Every request that gives a device its identity, every field set.
+    fn full_device_auth() -> device::DeviceAuthRequests {
+        let client = Some(ClientInfo {
+            version: "1.0.0".into(),
+            channel: Some("stable".into()),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+        });
+        device::DeviceAuthRequests {
+            claim: device::ClaimEnvelope {
+                schema_version: SCHEMA_VERSION.into(),
+                payload: device::ClaimRequest {
+                    credential: device::ClaimCredential::LinkCode { value: "c".into() },
+                    public_key: public_key(),
+                    client_nonce: "n".into(),
+                    sent_at: "t".into(),
+                    label: Some("laptop".into()),
+                    client: client.clone(),
+                },
+                sig: "sig".into(),
+            },
+            login_start: device::LoginStartRequest {
+                schema_version: SCHEMA_VERSION.into(),
+                public_key: public_key(),
+                label: Some("laptop".into()),
+                client,
+            },
+            login_poll: device::LoginPollRequest {
+                schema_version: SCHEMA_VERSION.into(),
+                device_code: "dc".into(),
+            },
+            login_finish: device::LoginFinishEnvelope {
+                schema_version: SCHEMA_VERSION.into(),
+                payload: device::LoginFinishRequest {
+                    device_code: "dc".into(),
+                    challenge: "ch".into(),
+                    public_key: public_key(),
+                },
+                sig: "sig".into(),
+            },
+        }
+    }
 
     // Split a field name (snake_case on disk, camelCase on the wire) into its
     // lowercase word tokens.
@@ -1970,7 +2109,6 @@ mod tests {
                 id: "D-0001".into(),
                 slug: Some("wire-is-metadata-only".into()),
                 status: Some("active".into()),
-                supersedes: Some("D-0000".into()),
                 path: ".zavet/decisions/D-0001-wire.md".into(),
                 title: Some("Wire is metadata only".into()),
                 record_sha: Some("blob1".into()),
@@ -1982,7 +2120,6 @@ mod tests {
                 origin: Some("recorded".into()),
                 verified: Some(true),
                 guards: vec!["contract/**".into()],
-                corrected_by: Some("D-0002".into()),
                 links: vec![KnowledgeLink {
                     kind: "corrected-by".into(),
                     to: "D-0002".into(),
@@ -2054,7 +2191,7 @@ mod tests {
                 }],
                 spec_cited_commits: Some(12),
             }],
-            // Populated so the content-token walk covers the 2.2 field.
+            // Populated so the content-token walk covers loop lints.
             loop_lints: vec![KnowledgeLoopLint {
                 repo_canonical: "github.com/acme/api".into(),
                 recipe_path: ".dira/loop.yml".into(),
@@ -2092,6 +2229,7 @@ mod tests {
     fn wire_contract_carries_no_content_fields() {
         let envelope = Envelope {
             schema_version: SCHEMA_VERSION.into(),
+            generation: "g".into(),
             device_id: "d".into(),
             payload: AttestationBatch {
                 batch_id: "b".into(),
@@ -2106,7 +2244,7 @@ mod tests {
                     human_seconds: 1,
                     activity: Some("a".into()),
                     source_session: "ss".into(),
-                    // Populated so the content-token walk covers the 2.1 field.
+                    // Populated so the content-token walk covers meetings.
                     meeting_id: Some("m".into()),
                 }],
                 sessions: vec![SessionRollup {
@@ -2122,17 +2260,17 @@ mod tests {
                     branch: Some("b".into()),
                     note: None,
                     label: None,
-                    // Populated so the content-token walk covers the 1.4 fields.
+                    // Populated so the content-token walk covers the runtime.
                     runtime: Some("claude-web".into()),
                     runtime_session_ref: Some("cse".into()),
-                    // Populated so the content-token walk covers the 1.5 field.
+                    // Populated so the content-token walk covers the spec.
                     spec: Some("openspec:add-csv-import".into()),
-                    // Populated so the content-token walk covers the 1.6 fields.
+                    // Populated so the content-token walk covers the lineage.
                     role: Some(SessionRole::Orchestrator),
                     parent_session: Some("ps".into()),
                     repos: Some(vec!["r".into()]),
                     workspace_ref: Some("0123456789abcdef".into()),
-                    // Populated so the content-token walk covers the 1.8 fields.
+                    // Populated so the content-token walk covers the trigger.
                     trigger: Some(SessionTrigger::Scheduled),
                     trigger_name: Some("dodi-smart-triage-refresh".into()),
                     stats: Some(SessionStats {
@@ -2157,6 +2295,7 @@ mod tests {
                 }],
                 token_usage: vec![TokenUsage {
                     id: "t".into(),
+                    request_id: Some("req_1".into()),
                     session_id: "s".into(),
                     repo_canonical: Some("r".into()),
                     model: "m".into(),
@@ -2190,7 +2329,7 @@ mod tests {
                 prev_batch_hash: String::new(),
                 chain_epoch: 0,
                 client: Some(ClientInfo {
-                    version: "2.0.0".into(),
+                    version: "1.0.0".into(),
                     channel: Some("stable".into()),
                     os: "macos".into(),
                     arch: "aarch64".into(),
@@ -2202,7 +2341,7 @@ mod tests {
                     quarantined: 1,
                     hook_failures: Some(1),
                 }),
-                // Populated so the content-token walk covers the 2.0 fields.
+                // Populated so the content-token walk covers the counters.
                 day_rollups: vec![DayRollup {
                     day: "2026-11-09".into(),
                     repo_canonical: Some("r".into()),
@@ -2224,7 +2363,7 @@ mod tests {
                     interval_digest: "d".into(),
                     revision: 0,
                 }],
-                // Populated so the content-token walk covers the 2.1 fields.
+                // Populated so the content-token walk covers meetings.
                 meetings: vec![Meeting {
                     id: "m".into(),
                     version: 1,
@@ -2258,6 +2397,7 @@ mod tests {
         };
         let presence = PresenceEnvelope {
             schema_version: SCHEMA_VERSION.into(),
+            generation: "g".into(),
             device_id: "d".into(),
             payload: PresencePing {
                 device_id: "d".into(),
@@ -2281,16 +2421,19 @@ mod tests {
         };
         let rotate = RotateKeyEnvelope {
             schema_version: SCHEMA_VERSION.into(),
+            generation: "g".into(),
             device_id: "d".into(),
             payload: RotateKeyRequest {
                 device_id: "d".into(),
-                new_pubkey: "pk".into(),
+                new_public_key: public_key(),
                 rotated_at: "t".into(),
             },
             sig: "sig".into(),
+            new_key_sig: "sig".into(),
         };
         let billing = BillingSummaryEnvelope {
             schema_version: SCHEMA_VERSION.into(),
+            generation: "g".into(),
             device_id: "d".into(),
             payload: BillingSummaryRequest {
                 device_id: "d".into(),
@@ -2302,12 +2445,23 @@ mod tests {
 
         let knowledge = KnowledgeEnvelope {
             schema_version: SCHEMA_VERSION.into(),
+            generation: "g".into(),
             device_id: "d".into(),
             payload: full_knowledge_batch(),
             sig: "sig".into(),
         };
 
+        let auth = full_device_auth();
         let mut fields = Vec::new();
+        collect_paths(&serde_json::to_value(&auth).unwrap(), "", &mut fields);
+        assert_eq!(
+            fields
+                .iter()
+                .filter(|(p, _)| CREDENTIAL_PATHS.contains(&p.as_str()))
+                .count(),
+            CREDENTIAL_PATHS.len()
+        );
+        fields.retain(|(p, _)| !CREDENTIAL_PATHS.contains(&p.as_str()));
         collect_paths(&serde_json::to_value(&envelope).unwrap(), "", &mut fields);
         collect_paths(&serde_json::to_value(&presence).unwrap(), "", &mut fields);
         collect_paths(&serde_json::to_value(&rotate).unwrap(), "", &mut fields);
@@ -2417,7 +2571,7 @@ mod tests {
     }
 
     #[test]
-    fn spec_source_roundtrips_camel_case_and_pre_1_5_payloads_parse() {
+    fn spec_source_roundtrips_camel_case_and_payloads_without_it_parse() {
         let batch = full_knowledge_batch();
         let json = serde_json::to_string(&batch).unwrap();
         for key in [
@@ -2447,7 +2601,7 @@ mod tests {
         assert_eq!(src.counts.story_status.get("done"), Some(&1));
         assert_eq!(back.repo_stats[0].spec_sources[0].by_state["active"], 2);
 
-        // A pre-1.5 (1.4) batch — none of the new keys — still deserializes.
+        // A batch without the optional keys deserializes.
         let mut old = serde_json::to_value(&batch).unwrap();
         old["specs"][0].as_object_mut().unwrap().remove("source");
         old["trailerRefs"][0]
@@ -2463,7 +2617,7 @@ mod tests {
         assert!(old.repo_stats[0].spec_sources.is_empty());
         assert_eq!(old.repo_stats[0].spec_cited_commits, None);
 
-        // And absent, none of the keys reach the wire (byte-identical to 1.4).
+        // And absent, none of the keys reach the wire.
         let mut bare = batch;
         bare.specs[0].source = None;
         bare.trailer_refs[0].spec_refs.clear();
@@ -2581,6 +2735,7 @@ mod tests {
     fn knowledge_envelope_roundtrips_camel_case() {
         let env = KnowledgeEnvelope {
             schema_version: SCHEMA_VERSION.into(),
+            generation: "g".into(),
             device_id: "d".into(),
             payload: full_knowledge_batch(),
             sig: "sig".into(),
@@ -2622,14 +2777,6 @@ mod tests {
     }
 
     #[test]
-    fn knowledge_ack_tolerates_empty_body() {
-        let ack: KnowledgeAck = serde_json::from_str("{}").unwrap();
-        assert_eq!(ack.accepted, 0);
-        assert_eq!(ack.duplicates, 0);
-        assert!(ack.server_time.is_empty());
-    }
-
-    #[test]
     fn artifact_ref_session_signals_roundtrip_camel_case() {
         // The squash-resilient signals serialize under their camelCase wire names
         // and round-trip; `blobs` entries carry `path` + `blob` only.
@@ -2663,8 +2810,7 @@ mod tests {
 
     #[test]
     fn artifact_ref_session_signals_omitted_when_none() {
-        // A ref without the new signals must not serialize their keys, so older
-        // payloads (and the signing vector) stay byte-identical.
+        // A ref without the signals must not serialize their keys.
         let r = ArtifactRef {
             id: "sha".into(),
             repo_canonical: None,
@@ -2689,9 +2835,8 @@ mod tests {
 
     #[test]
     fn session_runtime_roundtrips_camel_case_and_is_omitted_when_none() {
-        // The 1.4 runtime marker serializes under its camelCase wire names and
-        // round-trips; absent, neither key reaches the wire, so pre-1.4
-        // payloads (and any fixture omitting them) stay byte-identical.
+        // The runtime marker serializes under its camelCase wire names and
+        // round-trips; absent, neither key reaches the wire.
         let mut s = SessionRollup {
             session_id: "s".into(),
             harness: Harness::ClaudeCode,
@@ -2728,7 +2873,7 @@ mod tests {
         s.runtime_session_ref = None;
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("runtime"));
-        // And a pre-1.4 payload (no runtime keys) still deserializes.
+        // And a payload without runtime keys deserializes.
         let old: SessionRollup = serde_json::from_str(&json).unwrap();
         assert_eq!(old.runtime, None);
         assert_eq!(old.runtime_session_ref, None);
@@ -2738,6 +2883,7 @@ mod tests {
     fn billing_summary_envelope_roundtrips_camel_case() {
         let env = BillingSummaryEnvelope {
             schema_version: SCHEMA_VERSION.into(),
+            generation: "g".into(),
             device_id: "01J0DEVICE".into(),
             payload: BillingSummaryRequest {
                 device_id: "01J0DEVICE".into(),
@@ -2754,45 +2900,5 @@ mod tests {
         let back: BillingSummaryEnvelope = serde_json::from_str(&json).unwrap();
         assert_eq!(back.payload.period, "week");
         assert_eq!(back.payload.device_id, "01J0DEVICE");
-    }
-
-    #[test]
-    fn rotate_key_envelope_roundtrips_camel_case() {
-        let env = RotateKeyEnvelope {
-            schema_version: SCHEMA_VERSION.into(),
-            device_id: "01J0DEVICE".into(),
-            payload: RotateKeyRequest {
-                device_id: "01J0DEVICE".into(),
-                new_pubkey: "newpubkeyb64".into(),
-                rotated_at: "2026-06-29T10:00:00Z".into(),
-            },
-            sig: "deadbeef".into(),
-        };
-        let json = serde_json::to_string(&env).unwrap();
-        assert!(json.contains("\"schemaVersion\""));
-        assert!(json.contains("\"deviceId\""));
-        assert!(json.contains("\"newPubkey\""));
-        assert!(json.contains("\"rotatedAt\""));
-        let back: RotateKeyEnvelope = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.schema_version, SCHEMA_VERSION);
-        assert_eq!(back.payload.new_pubkey, "newpubkeyb64");
-    }
-
-    #[test]
-    fn rotate_key_envelope_defaults_schema_version_when_absent() {
-        // Pre-1.1 clients never sent `schemaVersion`; the cloud (and this
-        // struct) must still deserialize the envelope and treat it as empty.
-        let json = r#"{
-            "deviceId": "01J0DEVICE",
-            "payload": {
-                "deviceId": "01J0DEVICE",
-                "newPubkey": "newpubkeyb64",
-                "rotatedAt": "2026-06-29T10:00:00Z"
-            },
-            "sig": "deadbeef"
-        }"#;
-        let env: RotateKeyEnvelope = serde_json::from_str(json).unwrap();
-        assert_eq!(env.schema_version, "");
-        assert_eq!(env.payload.new_pubkey, "newpubkeyb64");
     }
 }

@@ -323,8 +323,10 @@ jobs:
             contract/billing-summary.schema.json \
             contract/knowledge.schema.json \
             contract/responses.schema.json \
+            contract/device-auth.schema.json \
             contract/check-catalogue.json \
             contract/testdata/signing-vector.json \
+            contract/testdata/rfc10073-mldsa65-ed25519.json \
             contract/testdata/loop-lint-vector.json \
             install.sh \
             install.ps1 \

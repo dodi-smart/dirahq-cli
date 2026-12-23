@@ -8,21 +8,26 @@
       "description": "ULID of the device that produced and signed this heartbeat.",
       "type": "string"
     },
+    "generation": {
+      "description": "The [`ServerMeta::generation`] this is meant for.",
+      "type": "string"
+    },
     "payload": {
       "description": "The presence heartbeat being attested to.",
       "$ref": "#/$defs/PresencePing"
     },
     "schemaVersion": {
-      "description": "Semver of this contract, e.g. `\"1.0.0\"`.",
+      "description": "Semver of this contract.",
       "type": "string"
     },
     "sig": {
-      "description": "`ed25519(JCS(payload))`, base64 (standard, no padding).",
+      "description": "Over `JCS(payload)`, context `dira/v1/presence` (see [`signing`]).",
       "type": "string"
     }
   },
   "required": [
     "schemaVersion",
+    "generation",
     "deviceId",
     "payload",
     "sig"
@@ -51,7 +56,7 @@
           "type": "string"
         },
         "presenceTtlSecs": {
-          "description": "The device's configured presence TTL in seconds — how long the cloud should\ntreat this beat as fresh before considering the device offline. Sent in-band\nso the cloud knows the device's intended TTL even before it answers with a\n[`PresenceAck`]. Optional + omitted-when-None so older payloads (and the\nsigning vector) stay byte-identical.",
+          "description": "The device's configured presence TTL in seconds — how long the cloud should\ntreat this beat as fresh before considering the device offline. Sent in-band\nso the cloud knows the device's intended TTL even before it answers with a\n[`PresenceAck`].",
           "type": [
             "integer",
             "null"

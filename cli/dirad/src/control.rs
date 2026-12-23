@@ -106,7 +106,10 @@ pub async fn handle_conn(state: AppState, mut stream: dira_ipc::Stream) {
     if is_shutdown {
         // See the field doc on `AppState::shutdown`: `notify_one` stores a
         // permit even if `run()`'s select! hasn't started waiting yet, so
-        // this can never race a startup window and drop the request.
+        // this can never race a startup window and drop the request. It wakes
+        // one waiter only, and background tasks wait on this too, so everyone
+        // already waiting is woken first.
+        state.shutdown.notify_waiters();
         state.shutdown.notify_one();
     }
 }

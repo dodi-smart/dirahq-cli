@@ -70,7 +70,7 @@ jobs:
       # generates its Zod/TS from these files, so a stale one ships a wrong
       # boundary downstream while the tests stay green.
       test: >-
-        cargo test --workspace
+        .github/scripts/nextest.sh --workspace
         && cargo run -q -p dira-contract --bin emit-schema
         && cargo run -q -p dira-core --bin sign_vector > contract/testdata/signing-vector.json
         && cargo run -q -p dira-core --bin loop_lint_vector > contract/testdata/loop-lint-vector.json

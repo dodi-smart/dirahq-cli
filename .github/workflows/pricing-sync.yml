@@ -100,12 +100,9 @@ jobs:
         # family, and still splits generations correctly — so a bad refresh
         # fails here rather than shipping.
         #
-        # The `--` is load-bearing: `cargo test` takes a single filter, so the
-        # bare `… --lib pricing tokens` this used to run died on "unexpected
-        # argument 'tokens'" before a test could execute. Nothing noticed,
-        # because the fetch above had never once succeeded far enough to reach
-        # this step. Past `--`, libtest takes both filters.
-        run: cargo test -p dira-core --lib -- pricing tokens
+        # nextest takes both filters as they are and fails when they match no
+        # test at all, so this step cannot pass by running nothing.
+        run: .github/scripts/nextest.sh -p dira-core --lib pricing tokens
       # The PR is opened with the dodi-smart App token, not GITHUB_TOKEN: GitHub
       # starts no workflow on a PR that GITHUB_TOKEN opens, so PR Checks never
       # ran and the refresh sat unmergeable (PR 242). Same as the cloud's job.

@@ -185,17 +185,21 @@ jobs:
         with:
           shared-key: ci-windows
           save-if: ${{ github.ref == 'refs/heads/develop' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       # The e2e tests in cli/dira/tests and cli/dirad/tests need the binaries, so
       # this builds target/debug/dira.exe and dirad.exe, which the CRT step below
       # inspects. Any copy the cache restored is deleted first, so a stale binary
-      # can never pass that check.
+      # can never pass that check. nextest skips doctests; the workspace has none.
       - name: test
         shell: pwsh
         run: |
           Remove-Item target/debug/dira.exe, target/debug/dirad.exe -ErrorAction Ignore
-          cargo test --workspace
+          cargo nextest run --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Proves `.cargo/config.toml`'s `+crt-static` actually takes effect, from
       # THIS branch's source (#60). build-release.yml carries the same assertion,

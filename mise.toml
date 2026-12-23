@@ -8,6 +8,8 @@
 rust = { version = "stable", mr_boxington = true }
 "mr-boxington" = "1.31.0"
 just = "latest"
+# The test runner. CI pins the same version in .github/scripts/nextest.sh and ci.yml.
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.154"
 node = "24"
 bun = "latest"
 

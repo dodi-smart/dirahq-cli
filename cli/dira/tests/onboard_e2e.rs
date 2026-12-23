@@ -36,7 +36,7 @@
 #![cfg(unix)]
 
 mod common;
-use common::{isolate_user_dirs, output_staged, MockGitHub};
+use common::{isolate_user_dirs, mock_release, output_staged, sha256, trust_release_key, LINUX};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -55,7 +55,7 @@ fn run_onboard(home: &Path, args: &[&str]) -> Output {
 /// `dira onboard <args…>` with `$HOME` isolated at `home` but the process
 /// `cwd` set to a different directory (e.g. a git repo nested inside `home`,
 /// for the `cloud:repo` step) — plus any extra env vars the cloud step needs
-/// (namely `DIRA_DOWNLOAD_URL`, pointed at a [`MockGitHub`] so the digest
+/// (namely `DIRA_DOWNLOAD_URL`, pointed at a [`mock_release`] so the digest
 /// fetch never touches the network).
 fn run_onboard_in(home: &Path, cwd: &Path, extra_env: &[(&str, &str)], args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dira"));
@@ -63,6 +63,7 @@ fn run_onboard_in(home: &Path, cwd: &Path, extra_env: &[(&str, &str)], args: &[&
         .arg("--no-service")
         .args(args)
         .current_dir(cwd);
+    trust_release_key(&mut cmd);
     isolate_user_dirs(&mut cmd, home);
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -97,24 +98,6 @@ fn git_init(dir: &Path) {
             dir.display()
         );
     }
-}
-
-/// A mock release server seeded with `.sha256` assets for both musl targets,
-/// at the version this test binary was built with — the same version the
-/// `cloud:repo` step's bootstrap pin uses (`CARGO_PKG_VERSION`). Mirrors
-/// `cloud_init_e2e.rs`'s `mock_release`.
-async fn mock_release() -> MockGitHub {
-    let mock = MockGitHub::start().await;
-    let version = env!("CARGO_PKG_VERSION");
-    for (target, digest) in [
-        ("x86_64-unknown-linux-musl", "a".repeat(64)),
-        ("aarch64-unknown-linux-musl", "b".repeat(64)),
-    ] {
-        let archive = format!("dira-{version}-{target}.tar.gz");
-        let sha_name = format!("dira-{version}-{target}.sha256");
-        mock.put_asset(&sha_name, format!("{digest}  {archive}\n").into_bytes());
-    }
-    mock
 }
 
 fn stdout(out: &Output) -> String {
@@ -339,8 +322,8 @@ async fn yes_wires_the_repo_for_cloud_agents_and_a_second_run_is_a_noop() {
         bootstrap.contains(&format!("${{DIRA_VERSION:-{ver}}}")),
         "{bootstrap}"
     );
-    assert!(bootstrap.contains(&"a".repeat(64)), "{bootstrap}");
-    assert!(bootstrap.contains(&"b".repeat(64)), "{bootstrap}");
+    assert!(bootstrap.contains(&sha256(LINUX[0])), "{bootstrap}");
+    assert!(bootstrap.contains(&sha256(LINUX[1])), "{bootstrap}");
 
     assert!(
         out1.contains("wired") && out1.contains("for cloud agents"),

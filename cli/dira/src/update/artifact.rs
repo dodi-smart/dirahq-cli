@@ -69,11 +69,11 @@ fn user_agent() -> String {
     format!("dira/{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Ceiling on a declared `Content-Length` before [`download_once`] refuses to
+/// Ceiling on a declared `Content-Length` before [`fetch_once`] refuses to
 /// even start reading the body.
 ///
-/// `resp.bytes()` below buffers the whole response into memory with nothing
-/// else bounding its size once the status check passes — wall clock was the
+/// `fetch_once` buffers the whole response into memory, and nothing else
+/// bounds its size once the status check passes — wall clock was the
 /// only limit (at 1Gbps and the old 120s total-request timeout, ~15GB into
 /// RAM), and even the corrected inactivity timeout ([`retry::READ_TIMEOUT`])
 /// bounds a *stall*, not an implausibly large but steadily-streaming body.
@@ -81,28 +81,21 @@ fn user_agent() -> String {
 /// 10x headroom over that — enough for legitimate growth without coming
 /// anywhere near "unbounded".
 ///
-/// A response with **no** `Content-Length` at all passes this check: GitHub's
-/// release CDN always sends one for these assets, so a missing header here
-/// is a proxy quirk, not evidence of an oversized artifact, and rejecting it
-/// would brick a working path over nothing this check can actually see.
+/// A response with **no** `Content-Length` at all is not refused up front:
+/// GitHub's release CDN always sends one for these assets, so a missing header
+/// is a proxy quirk, not evidence of an oversized artifact. Its body is counted
+/// as it arrives instead.
 const MAX_ARTIFACT_BYTES: u64 = 200 * 1024 * 1024;
 
-/// True if a declared `Content-Length` is implausible for a release artifact.
-/// Strict `>`, not `>=` — a real artifact landing exactly on
-/// [`MAX_ARTIFACT_BYTES`] must not be refused for hitting a round number.
-/// Split out from [`download_once`] purely so the boundary is unit-testable
-/// without an actual (multi-hundred-megabyte) transfer.
-fn exceeds_artifact_size_cap(declared: u64) -> bool {
-    declared > MAX_ARTIFACT_BYTES
-}
+/// The same ceiling for the manifest and its signatures, which are about 10 KB per
+/// signing key.
+const MAX_SMALL_BYTES: u64 = 1024 * 1024;
 
-/// Fatal message for a declared `Content-Length` over [`MAX_ARTIFACT_BYTES`].
-/// Shared by [`download_once`] and its tests so the wording can't drift.
-fn oversized_content_length_message(url: &str, declared: u64) -> String {
+/// Fatal message for a declared `Content-Length` over `cap`.
+fn oversized_content_length_message(url: &str, declared: u64, cap: u64) -> String {
     format!(
         "download failed: {url} declared a Content-Length of {declared} bytes, over the \
-         {MAX_ARTIFACT_BYTES}-byte cap for a release artifact — refusing to buffer it into \
-         memory (the largest published artifact is ~20MB)"
+         {cap}-byte cap for this file — refusing to buffer it into memory"
     )
 }
 
@@ -122,15 +115,14 @@ pub async fn download(http: &reqwest::Client, asset: &AssetRef, dest: &Path) -> 
     download_with(http, asset, dest, retry::Policy::download()).await
 }
 
-/// Download the `.sha256` companion file. Same retry ladder as [`download`],
-/// but a per-attempt timeout sized to ~100 bytes instead of to the archive —
-/// see [`retry::Policy::checksum`].
-pub async fn download_checksum(
-    http: &reqwest::Client,
-    asset: &AssetRef,
-    dest: &Path,
-) -> Result<()> {
-    download_with(http, asset, dest, retry::Policy::checksum()).await
+/// Download one of the release's small text files into memory, with a budget sized
+/// to it (see [`retry::Policy::checksum`]).
+pub async fn download_small(http: &reqwest::Client, asset: &AssetRef) -> Result<Vec<u8>> {
+    let policy = retry::Policy::checksum();
+    retry::with_retry(policy, "download", asset.url(), || {
+        fetch_once(http, asset, policy.timeout, MAX_SMALL_BYTES)
+    })
+    .await
 }
 
 async fn download_with(
@@ -139,21 +131,22 @@ async fn download_with(
     dest: &Path,
     policy: retry::Policy,
 ) -> Result<()> {
-    let url = asset.url();
-    retry::with_retry(policy, "download", url, || {
-        download_once(http, asset, dest, policy.timeout)
+    let bytes = retry::with_retry(policy, "download", asset.url(), || {
+        fetch_once(http, asset, policy.timeout, MAX_ARTIFACT_BYTES)
     })
-    .await
+    .await?;
+    // Outside the retried unit: a full disk is not a network problem.
+    std::fs::write(dest, &bytes).with_context(|| format!("write {}", dest.display()))
 }
 
-/// One attempt: request, status check, body read, write. Every failure is
-/// classified here so [`download_with`] only has to decide whether to wait.
-async fn download_once(
+/// One attempt: request, status check, body read. Every failure is classified
+/// here so the retry loop only has to decide whether to wait.
+async fn fetch_once(
     http: &reqwest::Client,
     asset: &AssetRef,
-    dest: &Path,
     timeout: Duration,
-) -> std::result::Result<(), Attempt> {
+    cap: u64,
+) -> std::result::Result<Vec<u8>, Attempt> {
     let url = asset.url();
     let mut req = http
         .get(url)
@@ -165,7 +158,7 @@ async fn download_once(
             .header("X-GitHub-Api-Version", "2022-11-28");
     }
 
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| Attempt::from_transport(e, format!("GET {url}")))?;
@@ -192,53 +185,31 @@ async fn download_once(
     // declare a smaller length on the next attempt, so this is fatal, not
     // retried.
     if let Some(declared) = resp.content_length() {
-        if exceeds_artifact_size_cap(declared) {
+        if declared > cap {
             return Err(Attempt::Fatal(anyhow::anyhow!(
-                oversized_content_length_message(url, declared)
+                oversized_content_length_message(url, declared, cap)
             )));
         }
     }
 
     // The observed failure lands here: the body starts arriving and the stream
-    // dies part-way through.
-    let bytes = resp
-        .bytes()
+    // dies part-way through. Counted as it arrives, because a response does not
+    // have to declare its length.
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| Attempt::from_transport(e, format!("read response body for {url}")))?;
-
-    // A local write failure is never a network problem — don't spend the retry
-    // budget on a full disk or a read-only directory.
-    std::fs::write(dest, &bytes)
-        .with_context(|| format!("write {}", dest.display()))
-        .map_err(Attempt::Fatal)
-}
-
-/// Parse a `sha256sum`-style checksum file and return the hex digest for
-/// `want_name`.
-///
-/// The `.sha256` asset holds one line per asset built in that release job
-/// (raw `sha256sum` output), so this must select the line whose filename
-/// field matches — never just the first line. Tolerates both `sha256sum`'s
-/// `<hash>  <name>` (two spaces, or a single space/tab) and `shasum -a
-/// 256`'s `<hash> *<name>` (a leading `*` marking binary mode).
-pub fn parse_sha256_file(contents: &str, want_name: &str) -> Result<String> {
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
+        .map_err(|e| Attempt::from_transport(e, format!("read response body for {url}")))?
+    {
+        if (body.len() + chunk.len()) as u64 > cap {
+            return Err(Attempt::Fatal(anyhow::anyhow!(
+                "download failed: {url} sent more than the {cap}-byte cap for this file — \
+                 refusing to buffer it into memory"
+            )));
         }
-        let mut parts = line.splitn(2, char::is_whitespace);
-        let hash = parts.next().unwrap_or("");
-        let name = parts
-            .next()
-            .unwrap_or("")
-            .trim_start()
-            .trim_start_matches('*');
-        if name.eq_ignore_ascii_case(want_name) {
-            return Ok(hash.to_ascii_lowercase());
-        }
+        body.extend_from_slice(&chunk);
     }
-    anyhow::bail!("checksum file has no entry for {want_name}")
+    Ok(body)
 }
 
 /// Hash `path` and compare against `expected_hex` (case-insensitive).
@@ -409,7 +380,7 @@ mod tests {
         let url = format!("{base}/artifact.zip");
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("artifact.zip");
-        let http = reqwest::Client::builder().build().unwrap();
+        let http = dira_core::httpclient::builder().build().unwrap();
         let out = download_with(&http, &AssetRef::Url(url), &dest, fast_policy(attempts)).await;
         (out, hits.load(Ordering::SeqCst), dest, dir)
     }
@@ -529,11 +500,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "payload-bytes");
     }
 
-    #[test]
-    fn the_cap_boundary_is_strict_greater_than() {
-        assert!(!exceeds_artifact_size_cap(MAX_ARTIFACT_BYTES));
-        assert!(exceeds_artifact_size_cap(MAX_ARTIFACT_BYTES + 1));
-        assert!(!exceeds_artifact_size_cap(0));
+    /// The cap holds for what arrives, not only for what is announced. The signed
+    /// manifest is read this way before any signature has been checked.
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_fatal_even_when_no_length_was_declared() {
+        let body = "x".repeat(MAX_SMALL_BYTES as usize + 1);
+        let script = vec![Reply::NoContentLength(Box::leak(body.into_boxed_str()))];
+        let (base, hits) = scripted_server(script).await;
+        let http = dira_core::httpclient::builder().build().unwrap();
+        let err = download_small(&http, &AssetRef::Url(format!("{base}/manifest")))
+            .await
+            .expect_err("a body over the cap must fail");
+        assert!(
+            format!("{err:#}").contains(&MAX_SMALL_BYTES.to_string()),
+            "error should state the cap, got: {err:#}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "retrying cannot help");
     }
 
     // --- detect_target ------------------------------------------------------
@@ -596,61 +578,6 @@ mod tests {
         let t = detect_target().unwrap();
         std::env::remove_var("DIRA_TARGET");
         assert_eq!(t, "custom-target-triple");
-    }
-
-    // --- parse_sha256_file ---------------------------------------------------
-
-    #[test]
-    fn parse_sha256_file_selects_the_matching_filename_not_the_first_line() {
-        let contents = "\
-aaaa000000000000000000000000000000000000000000000000000000000  dira-0.2.0-aarch64-unknown-linux-musl.tar.gz
-bbbb111111111111111111111111111111111111111111111111111111111  dira-0.2.0-x86_64-unknown-linux-musl.tar.gz
-cccc222222222222222222222222222222222222222222222222222222222  dira-0.2.0-universal-apple-darwin.tar.gz
-";
-        let hash =
-            parse_sha256_file(contents, "dira-0.2.0-x86_64-unknown-linux-musl.tar.gz").unwrap();
-        assert_eq!(
-            hash,
-            "bbbb111111111111111111111111111111111111111111111111111111111"
-        );
-    }
-
-    #[test]
-    fn parse_sha256_file_tolerates_shasum_star_prefix() {
-        let contents = "deadbeef00000000000000000000000000000000000000000000000000000 *dira-0.2.0-universal-apple-darwin.tar.gz\n";
-        let hash = parse_sha256_file(contents, "dira-0.2.0-universal-apple-darwin.tar.gz").unwrap();
-        assert_eq!(
-            hash,
-            "deadbeef00000000000000000000000000000000000000000000000000000"
-        );
-    }
-
-    #[test]
-    fn parse_sha256_file_is_case_insensitive_on_the_filename_and_lowercases_the_hash() {
-        let contents = "ABCDEF00000000000000000000000000000000000000000000000000000A  DIRA-0.2.0-X86_64-UNKNOWN-LINUX-MUSL.TAR.GZ\n";
-        let hash =
-            parse_sha256_file(contents, "dira-0.2.0-x86_64-unknown-linux-musl.tar.gz").unwrap();
-        assert_eq!(
-            hash,
-            "abcdef00000000000000000000000000000000000000000000000000000a"
-        );
-    }
-
-    #[test]
-    fn parse_sha256_file_missing_entry_errors() {
-        let contents = "aaaa  dira-0.2.0-x86_64-unknown-linux-musl.tar.gz\n";
-        assert!(
-            parse_sha256_file(contents, "dira-0.2.0-aarch64-unknown-linux-musl.tar.gz").is_err()
-        );
-    }
-
-    #[test]
-    fn parse_sha256_file_skips_blank_lines() {
-        let contents = "\n\naaaa  dira-x.tar.gz\n\n";
-        assert_eq!(
-            parse_sha256_file(contents, "dira-x.tar.gz").unwrap(),
-            "aaaa"
-        );
     }
 
     // --- verify_sha256 --------------------------------------------------------

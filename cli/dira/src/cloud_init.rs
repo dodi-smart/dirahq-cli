@@ -762,9 +762,10 @@ fn parse_quoted_field(text: &str, marker: &str, terminator: char) -> Option<Stri
     Some(rest[..end].trim().to_string())
 }
 
-/// Fetch the release `.sha256` digests for the two musl Linux targets — the
-/// only ones the bootstrap ever installs onto (see `install_dira`'s
-/// `uname`-based target selection in the template).
+/// The archive digests for the two musl Linux targets, from the release's signed
+/// manifest — the only targets the bootstrap ever installs onto (see
+/// `install_dira`'s `uname`-based target selection in the template). The digests
+/// end up committed in a repo, so they get the same verification an update does.
 async fn fetch_release_digests(
     version: &str,
     ctx: &update::resolve::GhContext,
@@ -780,52 +781,14 @@ async fn fetch_release_digests(
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .context("build HTTP client for release digest fetch")?;
-    let x86_64 = fetch_one_digest(&http, ctx, version, "x86_64-unknown-linux-musl").await?;
-    let aarch64 = fetch_one_digest(&http, ctx, version, "aarch64-unknown-linux-musl").await?;
-    Ok((x86_64, aarch64))
-}
-
-/// Download `dira-<version>-<target>.sha256` and pull out the hex digest for
-/// the matching tarball name. Goes straight at `DIRA_DOWNLOAD_URL` (or
-/// GitHub's public release-asset URL) rather than through the GitHub API's
-/// `/releases/...` lookup `dira update` uses to resolve "latest" — the
-/// version is already known here (`CARGO_PKG_VERSION`), so there is nothing
-/// to resolve, and skipping the API call is one fewer thing this can fail on
-/// (and one fewer anonymous-rate-limit hit).
-async fn fetch_one_digest(
-    http: &reqwest::Client,
-    ctx: &update::resolve::GhContext,
-    version: &str,
-    target: &str,
-) -> Result<String> {
-    let (archive_name, sha_name) = update::resolve::asset_names(version, target);
-    let base = ctx.download_base.clone().unwrap_or_else(|| {
-        format!(
-            "https://github.com/{}/releases/download/v{version}",
-            ctx.repo
-        )
-    });
-    let base = base.trim_end_matches('/');
-    let asset = update::resolve::AssetRef::Url(format!("{base}/{sha_name}"));
-
-    // `download_checksum` writes to a path, not a buffer — stage it under a
-    // pid+nanos-unique name in the scratch dir so two targets fetched in the
-    // same run (or two concurrent `cloud init`s) never collide, then read it
-    // back and clean up regardless of outcome.
-    let dest = std::env::temp_dir().join(format!(
-        "dira-cloud-init-{}-{target}-{}.sha256",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-    ));
-    let fetched = update::artifact::download_checksum(http, &asset, &dest).await;
-    let contents = std::fs::read_to_string(&dest);
-    let _ = std::fs::remove_file(&dest);
-    fetched.with_context(|| format!("download {sha_name}"))?;
-    let contents = contents.with_context(|| format!("read downloaded {sha_name}"))?;
-    update::artifact::parse_sha256_file(&contents, &archive_name)
+    // By URL, with no API call: the version is already known here.
+    let release = update::resolve::pinned_release(ctx, version)?;
+    let manifest = update::verified_manifest(&http, &release).await?;
+    let digest = |target| manifest.artifact(target).map(|a| a.sha256.clone());
+    Ok((
+        digest("x86_64-unknown-linux-musl")?,
+        digest("aarch64-unknown-linux-musl")?,
+    ))
 }
 
 /// Write `content` to `path` if it differs (create dirs as needed). Returns
@@ -996,10 +959,10 @@ fn print_snippets(version: &str, selected: &[&str]) {
        self-installs without it):
          t=x86_64-unknown-linux-musl; v={version}
          cd /tmp \\
-           && curl -fsSLO \"https://github.com/dodi-smart/dirahq-cli/releases/download/v$v/dira-$v-$t.tar.gz\" \\
-           && curl -fsSLO \"https://github.com/dodi-smart/dirahq-cli/releases/download/v$v/dira-$v-$t.sha256\" \\
-           && sha256sum -c \"dira-$v-$t.sha256\" \\
-           && tar -xzf \"dira-$v-$t.tar.gz\" \\
+           && curl -fsSLO \"https://github.com/dodi-smart/dirahq-cli/releases/download/v$v/dira-v$v-$t.tar.gz\" \\
+           && curl -fsSLO \"https://github.com/dodi-smart/dirahq-cli/releases/download/v$v/dira-v$v-$t.sha256\" \\
+           && sha256sum -c \"dira-v$v-$t.sha256\" \\
+           && tar -xzf \"dira-v$v-$t.tar.gz\" \\
            && install -m 0755 dira dirad /usr/local/bin/ || true"
         );
     }
@@ -1505,33 +1468,7 @@ mod tests {
 
     use crate::test_support::{scripted_server, Reply};
 
-    /// A well-formed pair of `.sha256` responses embeds both digests exactly.
-    /// `scripted_server` answers connections in order regardless of the
-    /// requested path, which matches `fetch_release_digests` awaiting the
-    /// x86_64 fetch fully before starting the aarch64 one.
-    #[tokio::test]
-    async fn fetch_release_digests_embeds_both_targets_from_a_scripted_server() {
-        let version = "9.9.9";
-        let (archive_x86_64, _) =
-            update::resolve::asset_names(version, "x86_64-unknown-linux-musl");
-        let (archive_aarch64, _) =
-            update::resolve::asset_names(version, "aarch64-unknown-linux-musl");
-        let x86_64_digest = "a".repeat(64);
-        let aarch64_digest = "b".repeat(64);
-        let body_x86_64: &'static str = format!("{x86_64_digest}  {archive_x86_64}\n").leak();
-        let body_aarch64: &'static str = format!("{aarch64_digest}  {archive_aarch64}\n").leak();
-
-        let (base, _hits) =
-            scripted_server(vec![Reply::Body(body_x86_64), Reply::Body(body_aarch64)]).await;
-        let ctx = ctx_at(&base);
-        let result = fetch_release_digests(version, &ctx).await;
-
-        let (x86_64, aarch64) = result.expect("both fetches should succeed");
-        assert_eq!(x86_64, x86_64_digest);
-        assert_eq!(aarch64, aarch64_digest);
-    }
-
-    /// A 404 on the `.sha256` asset is a fetch error — the caller
+    /// A 404 on the manifest is a fetch error — the caller
     /// (`resolve_digests`) is what turns that into the unpinned fallback; this
     /// pins the error case that decision rests on.
     #[tokio::test]

@@ -122,6 +122,7 @@ FLAGS:
                               hands-off daemon behaviour unless --daemon/--service given)
     --force                  Overwrite a `just install` dev symlink; skip the
                               --uninstall confirmation
+    --allow-major            Replace an install of a different major version
     --uninstall              Remove dira + dirad (never touches config or data --
                               see `dira nuke`)
     -h, --help                Show this help and exit
@@ -140,12 +141,13 @@ ENVIRONMENT:
     DIRA_INSTALL_SERVICE                 Same as --service        (set to 1)
     DIRA_NO_SERVICE                      Same as --no-service     (set to 1)
     DIRA_NO_INTERACTIVE                   Same as --no-interactive (set to 1)
+    DIRA_ALLOW_MAJOR                      Same as --allow-major   (set to 1)
     DIRA_ALLOW_ROOT                       Silence the "running as root" warning (set to 1)
     DIRA_DEBUG                             Verbose debug output on stderr (set to 1)
 
     Flags always beat their matching environment variable.
 
-Every download is sha256-verified before anything is installed -- there is
+Every download is checked against the release manifest (sha256) before anything is installed -- there is
 no --no-verify escape hatch. See docs/install.md for manual checksum
 verification, air-gapped installs, proxies, and troubleshooting.
 EOF
@@ -438,7 +440,11 @@ _dl_asset() {
 # version + asset resolution
 # ---------------------------------------------------------------------------
 
-# Sets globals: version, tag, tarball_name, sha_name, tarball_url, sha_url.
+_err_no_manifest() {
+  err "release ${tag} has no $manifest_name. It is still being built (try again in a few minutes), or it predates signed releases (install a 0.x release with the install.sh attached to it)."
+}
+
+# Sets globals: version, tag, tarball_name, tarball_url, manifest_url.
 # No jq, no API calls beyond a single grep/sed scrape of "tag_name" -- this
 # is the path every real end user takes.
 _resolve_unauthenticated() {
@@ -467,13 +473,12 @@ _resolve_unauthenticated() {
     version="${tag#v}"
   fi
 
-  tarball_name="dira-${version}-${target}.tar.gz"
-  sha_name="dira-${version}-${target}.sha256"
+  tarball_name="dira-v${version}-${target}.tar.gz"
   local base
   base="${download_url:-https://github.com/${repo}/releases/download/${tag}}"
   base="${base%/}"
   tarball_url="${base}/${tarball_name}"
-  sha_url="${base}/${sha_name}"
+  manifest_url="${base}/${manifest_name}"
 }
 
 # _asset_id <name> -- looks up an asset id by exact filename in the global
@@ -483,7 +488,7 @@ _asset_id() {
   printf '%s' "$assets_json" | jq -r --arg n "$name" '.[] | select(.name==$n) | .id' | head -n1
 }
 
-# Sets globals: version, tag, tarball_name, sha_name, tarball_id, sha_id.
+# Sets globals: version, tag, tarball_name, tarball_id, manifest_id.
 # Requires jq (only reached when a GITHUB_TOKEN/GH_TOKEN is present).
 _resolve_authenticated() {
   local body
@@ -513,12 +518,13 @@ _resolve_authenticated() {
     assets_json=$(printf '%s' "$body" | jq -c '.assets')
   fi
 
-  tarball_name="dira-${version}-${target}.tar.gz"
-  sha_name="dira-${version}-${target}.sha256"
+  tarball_name="dira-v${version}-${target}.tar.gz"
+  # The manifest first: it is uploaded last, so without it the rest may be missing
+  # too, and "still being built" is the answer the user needs.
+  manifest_id=$(_asset_id "$manifest_name")
+  [ -n "$manifest_id" ] || _err_no_manifest
   tarball_id=$(_asset_id "$tarball_name")
-  sha_id=$(_asset_id "$sha_name")
   [ -n "$tarball_id" ] || err "release ${tag} has no asset named ${tarball_name} -- was it built for this target?"
-  [ -n "$sha_id" ] || err "release ${tag} has no checksum asset named ${sha_name}"
 }
 
 # ---------------------------------------------------------------------------
@@ -536,28 +542,26 @@ _sha256_hex() {
   fi
 }
 
-# The .sha256 asset holds one line per asset built in that release job
-# (raw sha256sum output), so we must pick the line whose filename field
-# matches our tarball -- not just read the first line.
-_extract_expected_digest() {
-  local sha_file="$1" want_name="$2"
-  awk -v want="$want_name" '
-    {
-      fname = $2
-      sub(/^\*/, "", fname)
-      if (tolower(fname) == tolower(want)) { print $1; found = 1; exit }
-    }
-    END { if (!found) exit 1 }
-  ' "$sha_file"
+# The sha256 the release manifest gives for a file. The manifest keeps one artifact
+# per line with a fixed field order (dira-release's build_manifest), so this needs
+# no jq. This script does not check the manifest's signatures: it has no tool it can
+# rely on for that, and is itself trusted only as far as the HTTPS connection it
+# came over. `dira update` checks them from then on.
+_manifest_digest() {
+  local manifest="$1" want="$2"
+  grep -F "\"name\":\"$want\"" "$manifest" |
+    sed -n 's/.*"sha256":"\([0-9a-f]\{64\}\)".*/\1/p' |
+    head -n1
 }
 
 verify_checksum() {
-  local sha_file="$1" want_name="$2" file_path="$3"
+  local manifest="$1" want_name="$2" file_path="$3"
   local expected actual
-  expected=$(_extract_expected_digest "$sha_file" "$want_name") ||
-    err "checksum file has no entry for $want_name"
+  grep -qF "\"version\": \"$version\"" "$manifest" ||
+    err "the release manifest is not for dira $version -- aborting"
+  expected=$(_manifest_digest "$manifest" "$want_name")
+  [ -n "$expected" ] || err "release $version has no build for $target"
   actual=$(_sha256_hex "$file_path")
-  expected=$(printf '%s' "$expected" | tr 'A-F' 'a-f')
   actual=$(printf '%s' "$actual" | tr 'A-F' 'a-f')
   if [ "$expected" != "$actual" ]; then
     err "checksum mismatch for $want_name: expected $expected, got $actual -- download is corrupt or tampered, aborting"
@@ -577,9 +581,22 @@ _is_dev_symlink() {
   [ -L "$path" ] || return 1
   link_target=$(readlink "$path") || return 1
   case "$link_target" in
+  /*) ;;
+  *) link_target="$(dirname "$path")/$link_target" ;;
+  esac
+  # Cargo's own marker files, for a build outside a directory called target/.
+  if [ -e "$(dirname "$link_target")/.cargo-lock" ] || [ -d "$(dirname "$link_target")/.fingerprint" ]; then
+    return 0
+  fi
+  case "$link_target" in
   */target/release/* | */target/debug/* | target/release/* | target/debug/*) return 0 ;;
   *) return 1 ;;
   esac
+}
+
+# The major version of the dira at $1, or nothing if it does not say.
+_installed_major() {
+  "$1" --version 2>/dev/null | sed -n '1s/^dira \([0-9][0-9]*\)\..*/\1/p'
 }
 
 _warn_shadow() {
@@ -637,6 +654,111 @@ _path_hint() {
 # uninstall (binaries + service units only -- never config or data)
 # ---------------------------------------------------------------------------
 
+# The real path of a directory, or $1 itself if there is none. The shell's own `pwd`
+# keeps the letter case that was typed, which macOS accepts; the program does not.
+_real_dir() {
+  (cd -P "$1" 2>/dev/null && env pwd -P) || printf '%s\n' "$1"
+}
+
+_is_bin_dir() {
+  [ "$(_real_dir "$1")" = "$(_real_dir "$bin_dir")" ]
+}
+
+# True unless the service definition $1 starts a dirad outside $bin_dir: that one
+# belongs to another install, which keeps its service.
+_runs_from_here() {
+  local dirad
+  # The program is a <string> of the plist, XML-escaped, or the unit's ExecStart.
+  dirad=$(sed -n \
+    -e 's/.*<string>\(.*\/dirad\)<\/string>.*/\1/p' \
+    -e 's/^ExecStart="\{0,1\}\(.*\/dirad\)\([" ].*\)\{0,1\}$/\1/p' "$1" |
+    sed -e 's/&lt;/</g; s/&gt;/>/g; s/&quot;/"/g; s/&amp;/\&/g' -e 1q)
+  [ -z "$dirad" ] || _is_bin_dir "${dirad%/dirad}"
+}
+
+# Whose the login service of $bin_dir/dira is: `own`, `other` if it starts another
+# install's dirad, or `none`. That dira would stop and remove it by name in any case.
+_service_owner() {
+  local svc file
+  # Its settings folder ends the way its service does: dira and dirad in 0.x,
+  # dira-v1-work and dirad-v1-work here. The version number does not tell.
+  # DIRA_CONFIG_DIR would put another folder in its place.
+  svc=$(unset DIRA_CONFIG_DIR && "$bin_dir/dira" config path 2>/dev/null) || svc=""
+  svc=${svc%/*}
+  svc=${svc##*/}
+  svc=${svc#sh.dirahq.}
+  svc="dirad${svc#dira}"
+  case "$(uname -s)" in
+  Darwin) file="${HOME:-}/Library/LaunchAgents/sh.dirahq.$svc.plist" ;;
+  *) file="${HOME:-}/.config/systemd/user/$svc.service" ;;
+  esac
+  if [ ! -f "$file" ]; then
+    echo none
+  elif _runs_from_here "$file"; then
+    echo own
+  else
+    echo other
+  fi
+}
+
+# The pid in $1, the output of `daemon status --json`, if that daemon is the dirad in
+# $bin_dir.
+_own_daemon() {
+  local pid exe
+  pid=$(printf '%s\n' "$1" | sed -n -e 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' | sed 1q)
+  [ -n "$pid" ] || return 0
+  # On macOS `ps` only has the name it was started by, such as ./dirad.
+  exe=$(readlink "/proc/$pid/exe" 2>/dev/null) ||
+    exe=$(PATH="$PATH:/usr/sbin" lsof -a -p "$pid" -d txt -Fn 2>/dev/null | sed -n 's/^n//p' | sed 1q)
+  # Linux says so when the file has been replaced since.
+  exe=${exe% (deleted)}
+  case "$exe" in
+  */dirad) ! _is_bin_dir "${exe%/dirad}" || printf '%s\n' "$pid" ;;
+  esac
+}
+
+# Stop the daemon $1 and wait for it to go, as long as dira itself gives it to write
+# its data out.
+_stop_daemon() {
+  local tries
+  kill "$1" 2>/dev/null || true
+  tries=0
+  while kill -0 "$1" 2>/dev/null && [ "$tries" -lt 15 ]; do
+    sleep 1
+    tries=$((tries + 1))
+  done
+}
+
+# Stop the daemon and remove the service that $bin_dir/dira started, and no other
+# copy's. Says whether a daemon was stopped.
+_tear_down() {
+  local owner status pid again
+  owner=$(_service_owner)
+  if [ "$owner" = "other" ]; then
+    info "leaving the dirad service alone -- it belongs to another copy of dira"
+  fi
+  status=$("$bin_dir/dira" daemon status --json 2>/dev/null) || true
+  if [ -z "$status" ]; then
+    # Before 0.12 a dira cannot say which daemon runs.
+    [ "$owner" != "other" ] || return 1
+    pid=""
+    ! "$bin_dir/dira" daemon status >/dev/null 2>&1 || pid=unknown
+    "$bin_dir/dira" daemon stop >/dev/null 2>&1 || true
+    "$bin_dir/dira" daemon uninstall >/dev/null 2>&1 || true
+    [ -n "$pid" ]
+    return
+  fi
+  # Not `daemon stop`: that stops whichever daemon runs. First the service, which
+  # would start its daemon again.
+  pid=$(_own_daemon "$status")
+  [ "$owner" != "own" ] || "$bin_dir/dira" daemon uninstall >/dev/null 2>&1 || true
+  [ -z "$pid" ] || _stop_daemon "$pid"
+  # A hook of a running agent starts a daemon that is down.
+  again=$(_own_daemon "$("$bin_dir/dira" daemon status --json 2>/dev/null || true)")
+  [ -z "$again" ] || _stop_daemon "$again"
+  [ -n "$pid" ]
+}
+
 do_uninstall() {
   local dira_path dirad_path installed
   dira_path="$bin_dir/dira"
@@ -660,17 +782,22 @@ do_uninstall() {
 
     if [ -x "$dira_path" ]; then
       config_hint=$("$dira_path" config path 2>/dev/null || true)
-      "$dira_path" daemon stop >/dev/null 2>&1 || true
+      # The binary knows which service names it registered; the fallback below
+      # only knows the ones this version uses.
+      _tear_down || true
     fi
   fi
 
   # Best-effort service-unit teardown, independent of whether the binaries
   # are still present -- a stray unit from a previous install must still go.
+  # Names as in cli/core/src/instance.rs. A 0.x unit has other names and is not
+  # this installer's to remove.
+  local svc="dirad-v1${DIRA_INSTANCE:+-$DIRA_INSTANCE}"
   case "$(uname -s)" in
   Darwin)
     if [ -n "${HOME:-}" ]; then
-      local plist="$HOME/Library/LaunchAgents/sh.dirahq.dirad.plist"
-      if [ -f "$plist" ]; then
+      local plist="$HOME/Library/LaunchAgents/sh.dirahq.$svc.plist"
+      if [ -f "$plist" ] && _runs_from_here "$plist"; then
         launchctl unload "$plist" >/dev/null 2>&1 || true
         rm -f "$plist"
         info "removed launchd agent: $plist"
@@ -679,9 +806,9 @@ do_uninstall() {
     ;;
   Linux)
     if [ -n "${HOME:-}" ]; then
-      local unit="$HOME/.config/systemd/user/dirad.service"
-      if [ -f "$unit" ]; then
-        systemctl --user disable --now dirad.service >/dev/null 2>&1 || true
+      local unit="$HOME/.config/systemd/user/$svc.service"
+      if [ -f "$unit" ] && _runs_from_here "$unit"; then
+        systemctl --user disable --now "$svc.service" >/dev/null 2>&1 || true
         rm -f "$unit"
         systemctl --user daemon-reload >/dev/null 2>&1 || true
         info "removed systemd-user unit: $unit"
@@ -741,6 +868,8 @@ main() {
   no_interactive=0
   [ "${DIRA_NO_INTERACTIVE:-0}" = "1" ] && no_interactive=1
   force=0
+  allow_major=0
+  [ "${DIRA_ALLOW_MAJOR:-0}" = "1" ] && allow_major=1
   uninstall_flag=0
 
   # 2. flags (beat env)
@@ -813,6 +942,10 @@ main() {
       force=1
       shift
       ;;
+    --allow-major)
+      allow_major=1
+      shift
+      ;;
     --uninstall)
       uninstall_flag=1
       shift
@@ -845,6 +978,10 @@ main() {
     [ -n "${HOME:-}" ] || err "the HOME environment variable is not set -- pass --bin-dir explicitly, or set DIRA_BIN_DIR"
     bin_dir="$HOME/.local/bin"
   fi
+  case "$bin_dir" in
+  /*) ;;
+  *) bin_dir="$PWD/$bin_dir" ;;
+  esac
 
   # 4. auth token: GH_TOKEN wins if both are set (matches `gh`'s own precedence).
   token=""
@@ -874,8 +1011,9 @@ main() {
   trap 'rm -rf "$_tmp"' EXIT INT TERM HUP
 
   # 7. version + asset resolution
-  version="" tag="" tarball_name="" sha_name=""
-  tarball_url="" sha_url="" tarball_id="" sha_id="" assets_json=""
+  manifest_name="release-manifest.json"
+  version="" tag="" tarball_name=""
+  tarball_url="" manifest_url="" tarball_id="" manifest_id="" assets_json=""
   # A token is an optimization on a public repo, never a requirement: it only
   # lifts GitHub's 60 req/hr anonymous per-IP limit. So a token the API rejects
   # must not be fatal -- drop it and resolve anonymously, which is the path
@@ -899,19 +1037,19 @@ main() {
   fi
   info "installing dira ${version} (${target})"
 
-  # 8. download
+  # 8. download. The manifest first: a release without one is not finished.
   local_tarball="$_tmp/$tarball_name"
-  local_sha="$_tmp/$sha_name"
+  local_manifest="$_tmp/$manifest_name"
   if [ -n "$token" ]; then
+    _dl_asset "$manifest_id" "$local_manifest"
     _dl_asset "$tarball_id" "$local_tarball"
-    _dl_asset "$sha_id" "$local_sha"
   else
+    (_dl "$manifest_url" "$local_manifest") || _err_no_manifest
     _dl "$tarball_url" "$local_tarball"
-    _dl "$sha_url" "$local_sha"
   fi
 
   # 9. checksum verification is mandatory.
-  verify_checksum "$local_sha" "$tarball_name" "$local_tarball"
+  verify_checksum "$local_manifest" "$tarball_name" "$local_tarball"
 
   # 10. extract; the tarball root is flat (dira + dirad, no leading dir).
   extract_dir="$_tmp/extract"
@@ -923,7 +1061,13 @@ main() {
   [ -s "$extract_dir/dirad" ] || err "downloaded 'dirad' binary is empty"
   chmod 0755 "$extract_dir/dira" "$extract_dir/dirad"
 
-  # 11. existing-install checks, before writing anything.
+  # 11. was a daemon already running, before we touch anything?
+  daemon_was_running=0
+  if [ -x "$bin_dir/dira" ] && "$bin_dir/dira" daemon status >/dev/null 2>&1; then
+    daemon_was_running=1
+  fi
+
+  # 12. existing-install checks, before writing anything.
   mkdir -p "$bin_dir"
   _warn_shadow "$bin_dir"
 
@@ -939,12 +1083,22 @@ main() {
       info "dira ${version} is already installed at $bin_dir -- nothing to do."
       return 0
     fi
-  fi
-
-  # 12. was a daemon already running, before we touch anything?
-  daemon_was_running=0
-  if [ -x "$bin_dir/dira" ] && "$bin_dir/dira" daemon status >/dev/null 2>&1; then
-    daemon_was_running=1
+    # Another major keeps its own data and service (DIRASH-0072). Overwriting its
+    # binaries would leave that service running this version.
+    installed_major=$(_installed_major "$bin_dir/dira")
+    if [ -n "$installed_major" ] && [ "$installed_major" != "${version%%.*}" ]; then
+      if [ "$allow_major" != "1" ]; then
+        err "$bin_dir has dira $installed_major.x, a different major version. Nothing was changed. Install this one beside it with --bin-dir <DIR>, or replace it with --allow-major."
+      fi
+      # Only the old binary knows its own service. Left behind, that service would
+      # start the new dirad beside the new one's. Step 14 starts a daemon of this
+      # version in place of one that ran.
+      if _tear_down; then
+        start_daemon=1
+      fi
+      # This version cannot restart another major's daemon.
+      daemon_was_running=0
+    fi
   fi
 
   # 13. atomic install. dirad FIRST, then dira -- same order as the updater's

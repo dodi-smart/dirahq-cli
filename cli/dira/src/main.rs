@@ -613,7 +613,7 @@ off` (or DIRA_DISABLE_AUTOUPDATE=1)."
         /// Release channel to resolve against: stable (default) or prerelease.
         #[arg(long, value_name = "CHANNEL")]
         channel: Option<String>,
-        /// Skip the dev-install guard (never bypasses sha256 verification).
+        /// Skip the dev-install guard (never bypasses signature or sha256 checks).
         #[arg(long)]
         force: bool,
         /// Swap the binaries but leave a running daemon on the old version.
@@ -635,6 +635,9 @@ off` (or DIRA_DISABLE_AUTOUPDATE=1)."
         /// version you are leaving in background updates.
         #[arg(long, conflicts_with_all = ["check", "version", "channel"])]
         rollback: bool,
+        /// Install a different major version without asking.
+        #[arg(long)]
+        allow_major: bool,
         /// Background mode, run by dirad: only acts on a newer release when
         /// auto-update is on.
         #[arg(long, hide = true)]
@@ -1444,6 +1447,7 @@ async fn main() -> Result<()> {
             no_cloud,
             json,
             rollback,
+            allow_major,
             auto,
         } => {
             return update::run(
@@ -1459,6 +1463,7 @@ async fn main() -> Result<()> {
                     no_cloud: *no_cloud,
                     json: *json,
                     rollback: *rollback,
+                    allow_major: *allow_major,
                     auto: *auto,
                 },
             )

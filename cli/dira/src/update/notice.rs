@@ -189,11 +189,13 @@ impl Env {
     }
 }
 
-/// Minimal dev-build detection: true if the running executable's resolved
-/// path has a `target/{release,debug}` ancestor. Nagging someone running
-/// straight out of `just install` (which symlinks into `target/release`) is
-/// pure noise.
+/// True for any build the release workflow did not make, and for one running out of
+/// a cargo output directory. `dira update` refuses both, so telling them about an
+/// update is pure noise.
 fn is_dev_build() -> bool {
+    if !super::may_replace_installs() {
+        return true;
+    }
     let Ok(exe) = env::current_exe() else {
         return false;
     };
@@ -206,7 +208,7 @@ fn is_dev_build() -> bool {
 /// under `target/debug` regardless of what this function does).
 ///
 /// The predicate is
-/// [`replace::under_target_release_or_debug`](super::replace::under_target_release_or_debug),
+/// [`replace::in_cargo_output`](super::replace::in_cargo_output),
 /// shared with the D-0004 install guard so the two cannot disagree.
 ///
 /// They did. This side matched a `target` component and a `release`/`debug`
@@ -234,7 +236,7 @@ fn is_dev_build() -> bool {
 /// else in this module.
 fn is_dev_build_path(exe: &Path) -> bool {
     let resolved = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-    super::replace::under_target_release_or_debug(&resolved)
+    super::replace::in_cargo_output(&resolved)
 }
 
 /// Decide whether a notice should be printed, and if so, its exact text.
@@ -264,6 +266,9 @@ fn should_notify(cache: &Cache, env: &Env, is_tty: bool, current_version: &str) 
             "dira {latest} is available (you have {current_version}) — {n} recent update \
              attempts failed; run `dira update` to see why"
         ));
+    }
+    if super::crosses_major(current_version, latest) {
+        return Some(super::major_notice(latest, current_version));
     }
     Some(format!(
         "dira {latest} is available (you have {current_version}) — run `dira update`"
@@ -871,7 +876,7 @@ mod tests {
     /// whose home happened to sit under a `target/` directory got nagged
     /// about an upgrade `dira update` would then refuse (or, with the paths
     /// reversed, silently never got told). Both now go through
-    /// `replace::under_target_release_or_debug`, which requires adjacency.
+    /// `replace::in_cargo_output`, which requires adjacency.
     #[test]
     fn dev_build_path_agrees_with_the_install_guards_predicate() {
         for path in [
@@ -885,7 +890,7 @@ mod tests {
             let p = Path::new(path);
             assert_eq!(
                 is_dev_build_path(p),
-                super::super::replace::under_target_release_or_debug(p),
+                super::super::replace::in_cargo_output(p),
                 "the notice and the install guard disagree about {path}"
             );
         }

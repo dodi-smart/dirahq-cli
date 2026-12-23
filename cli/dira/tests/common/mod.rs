@@ -134,12 +134,66 @@ pub fn isolate_user_dirs(cmd: &mut Command, home: &Path) {
         .env("XDG_DATA_HOME", home.join("data"))
         .env("DIRA_SOCKET_PATH", home.join("isolated-never-created.sock"))
         .env("DIRA_DB_PATH", home.join("isolated.db"))
+        // A developer working on a named instance must not steer the subprocess.
+        .env_remove("DIRA_INSTANCE")
         // A developer with a relocated Claude Code config (`CLAUDE_CONFIG_DIR`
         // set in their own shell) must not have it leak into a subprocess that
         // is supposed to see only the isolated `home` above — `hook_yield`
         // and `init::harness_config_paths` both honour this var to find
         // Claude's user-scope settings.json.
         .env_remove("CLAUDE_CONFIG_DIR");
+}
+
+/// The key every fixture release is signed with, made once per test binary.
+pub fn release_key() -> &'static dira_release::sign::SecretKey {
+    static KEY: std::sync::OnceLock<dira_release::sign::SecretKey> = std::sync::OnceLock::new();
+    KEY.get_or_init(dira_release::sign::SecretKey::generate)
+}
+
+/// Make `cmd` trust [`release_key`] and nothing else. Debug builds only: the
+/// variable is not compiled into a release binary.
+pub fn trust_release_key(cmd: &mut Command) {
+    let keys = serde_json::to_string(&[release_key().public()]).unwrap();
+    cmd.env("DIRA_TEST_RELEASE_KEYS", keys);
+}
+
+/// `(manifest, signatures)` for the archives in `dir`, the way the release
+/// workflow makes them.
+pub fn signed_manifest(dir: &Path, version: &str, targets: &[&str]) -> (Vec<u8>, Vec<u8>) {
+    let manifest = dira_release::sign::build_manifest(dir, version, targets).unwrap();
+    let signatures = dira_release::sign::sign_manifest(&manifest, &[release_key()]);
+    (manifest, signatures)
+}
+
+/// The target of the fixture releases. No real build has this name.
+pub const TARGET: &str = "e2e-test-target";
+
+/// Build `dira-v<version>-<TARGET>.tar.gz` in `dir`, with a `dira` that is the
+/// shell script `dira` and a `dirad` that only says its version. Returns its name.
+#[cfg(unix)]
+pub fn build_fixture_archive(dir: &Path, version: &str, dira: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let root = dir.join(format!("root-{version}"));
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, body) in [
+        ("dira", dira),
+        ("dirad", &format!("echo 'dirad {version}'")),
+    ] {
+        let path = root.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let archive = dira_release::archive_name(version, TARGET);
+    // `tar` forks like any other subprocess, so its child can inherit a write fd
+    // to a binary another thread is staging. Same lock, same reason.
+    let mut tar = Command::new("tar");
+    tar.arg("-czf")
+        .arg(dir.join(&archive))
+        .arg("-C")
+        .arg(&root)
+        .args(["dira", "dirad"]);
+    assert!(status_staged(&mut tar).unwrap().success());
+    archive
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +217,7 @@ use std::sync::Arc;
 #[derive(Clone, Default)]
 struct MockState {
     latest_body: Arc<Mutex<String>>,
+    list_body: Arc<Mutex<String>>,
     assets: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     /// When set, answer 401 to any request carrying an `Authorization` header
     /// while still serving anonymous ones — GitHub's behaviour for a stale or
@@ -180,8 +235,16 @@ impl MockGitHub {
         let state = MockState::default();
 
         let latest_state = state.clone();
+        let list_state = state.clone();
         let assets_state = state.clone();
         let router = Router::new()
+            .route(
+                "/repos/{repo}/releases",
+                get(move || {
+                    let body = list_state.list_body.lock().unwrap().clone();
+                    async move { ([("content-type", "application/json")], body) }
+                }),
+            )
             .route(
                 "/repos/{repo}/releases/latest",
                 get(
@@ -241,19 +304,33 @@ impl MockGitHub {
         &self.base_url
     }
 
-    pub fn set_latest_tag(&self, tag: &str) {
-        let body = serde_json::json!({
-            "tag_name": tag,
-            "prerelease": false,
-            "draft": false,
-            "assets": []
-        });
-        *self.state.latest_body.lock().unwrap() = body.to_string();
+    /// Publish `releases` (tag, asset names), newest first. The first is what
+    /// `/releases/latest` answers.
+    pub fn set_releases(&self, releases: &[(&str, &[String])]) {
+        let body: Vec<_> = releases
+            .iter()
+            .map(|(tag, assets)| {
+                serde_json::json!({
+                    "tag_name": tag,
+                    "prerelease": false,
+                    "draft": false,
+                    "assets": assets.iter().enumerate().map(|(id, name)| serde_json::json!({
+                        "id": id, "name": name, "browser_download_url": "", "state": "uploaded",
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        *self.state.latest_body.lock().unwrap() = body[0].to_string();
+        *self.state.list_body.lock().unwrap() = serde_json::Value::from(body).to_string();
     }
 
     /// Make every authenticated request 401 while anonymous ones keep working.
     pub fn reject_authorized_requests(&self) {
         *self.state.reject_authorized.lock().unwrap() = true;
+    }
+
+    pub fn remove_asset(&self, name: &str) {
+        self.state.assets.lock().unwrap().remove(name);
     }
 
     pub fn put_asset(&self, name: &str, bytes: Vec<u8>) {
@@ -263,4 +340,29 @@ impl MockGitHub {
             .unwrap()
             .insert(name.to_string(), bytes);
     }
+}
+
+/// The targets a cloud bootstrap installs onto.
+pub const LINUX: [&str; 2] = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
+
+/// A mock release server with a signed manifest covering both musl targets, at
+/// the version this test binary was built with — the same version the cloud wiring
+/// pins, so a real run resolves against it deterministically. Each "archive" is just its target's name.
+pub async fn mock_release() -> MockGitHub {
+    let mock = MockGitHub::start().await;
+    let version = env!("CARGO_PKG_VERSION");
+    let dir = tempfile::tempdir().unwrap();
+    for target in LINUX {
+        let name = dira_release::archive_name(version, target);
+        std::fs::write(dir.path().join(name), target).unwrap();
+    }
+    let (manifest, signatures) = signed_manifest(dir.path(), version, &LINUX);
+    mock.put_asset(dira_release::MANIFEST_NAME, manifest);
+    mock.put_asset(dira_release::SIGNATURES_NAME, signatures);
+    mock
+}
+
+pub fn sha256(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(text))
 }

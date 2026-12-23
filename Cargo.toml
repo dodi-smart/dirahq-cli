@@ -6,6 +6,7 @@ members = [
     "cli/sources",
     "cli/meetings",
     "cli/ipc",
+    "cli/release",
     "cli/dirad",
     "cli/dira",
 ]
@@ -83,6 +84,9 @@ schemars = "1"
 
 # Crypto + identity
 ed25519-dalek = { version = "3", features = ["rand_core"] }
+# The post-quantum half of the release signature (DIRASH-0073). Pure Rust, on the
+# same signature 3 / sha2 0.11 line as ed25519-dalek. aws-lc-rs has no SLH-DSA API.
+slh-dsa = { version = "0.2", features = ["zeroize"] }
 # `dira update`'s sha256 artifact verification (WP-A3). Both sha2 major lines are
 # in the tree regardless (sqlx-core pins 0.10, ed25519-dalek 3 pins 0.11), so this
 # tracks 0.11 — the line the crypto we actually care about already resolves.
@@ -151,6 +155,7 @@ dira-meetings = { path = "cli/meetings" }
 # UDS (unix) / named-pipe (windows) transport + shared length-prefixed-JSON framing;
 # the only framing implementation in the workspace — both dira and dirad go through it.
 dira-ipc = { path = "cli/ipc" }
+dira-release = { path = "cli/release" }
 
 # windows-sys: only `ClientOptions::open`'s `ERROR_PIPE_BUSY` retry-loop (cli/ipc) needs
 # it directly. Pinned to "0.61" to match the version already dominant in the tree

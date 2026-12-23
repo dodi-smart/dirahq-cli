@@ -22,8 +22,9 @@ pub enum Guard {
         bin_dir: PathBuf,
         link_target: PathBuf,
     },
-    /// The *running* `dira update` process is itself a `target/{release,debug}`
-    /// build — i.e. this is `cargo run`/`cargo test`/a bare `./target/debug/dira`
+    /// The *running* `dira update` process is a development build: the release
+    /// workflow did not make it, or it runs out of a cargo output directory — i.e.
+    /// this is `cargo run`/`cargo test`/a bare `./target/debug/dira`
     /// invocation, not an installed copy. `--force` must NOT override this:
     /// there is no "old" binary to overwrite, only the build directory
     /// `cargo` itself is about to rebuild into.
@@ -32,24 +33,32 @@ pub enum Guard {
 
 /// True if `path`'s components contain `target` immediately followed by
 /// `release` or `debug` — a `just install`/`cargo build` output directory.
-///
-/// The single dev-install predicate: the D-0004 guard in [`discover_install`]
-/// and `notice::is_dev_build` both answer "is this a dev install?" with this
-/// one rule, so they cannot disagree about whether to nag versus whether to
-/// refuse (#124). Adjacency is why this is the surviving version — a looser
-/// "saw `target` anywhere and `release` anywhere" also matches
-/// `/home/target/x/release/dira`, and that mismatch is what made the notice
-/// advertise an upgrade the updater then refused.
-///
-/// Sharing the predicate does not share the *subject*, and must not: D-0004
-/// requires the install location itself to come from the PATH entry via
-/// `symlink_metadata` (below), never from `current_exe()`. The notice asks
-/// only what is running right now.
-pub(super) fn under_target_release_or_debug(path: &Path) -> bool {
+/// Adjacency matters: a looser "saw `target` anywhere and `release` anywhere"
+/// also matches `/home/target/x/release/dira`, and that mismatch is what made
+/// the notice advertise an upgrade the updater then refused (#124).
+fn under_target_release_or_debug(path: &Path) -> bool {
     let comps: Vec<_> = path.components().map(|c| c.as_os_str()).collect();
     comps
         .windows(2)
         .any(|w| w[0] == "target" && (w[1] == "release" || w[1] == "debug"))
+}
+
+/// True if `binary` sits in a cargo output directory, wherever that is. The path
+/// rule above misses `CARGO_TARGET_DIR=/tmp/build` and `target/<triple>/release`;
+/// cargo's own marker files do not.
+///
+/// The single dev-install predicate: the D-0004 guard in [`discover_install`]
+/// and `notice::is_dev_build` both answer "is this a dev install?" with this
+/// one rule, so they cannot disagree about whether to nag versus whether to
+/// refuse. Sharing the predicate does not share the *subject*, and must not:
+/// D-0004 requires the install location itself to come from the PATH entry via
+/// `symlink_metadata` (below), never from `current_exe()`. The notice asks only
+/// what is running right now.
+pub(super) fn in_cargo_output(binary: &Path) -> bool {
+    under_target_release_or_debug(binary)
+        || binary
+            .parent()
+            .is_some_and(|d| d.join(".cargo-lock").exists() || d.join(".fingerprint").is_dir())
 }
 
 /// Scan `PATH` for the first directory containing a `dira` entry (file or
@@ -67,6 +76,28 @@ fn path_scan_for_dira() -> Result<PathBuf> {
     anyhow::bail!("could not find `dira` on PATH — pass --bin-dir explicitly, or set DIRA_BIN_DIR")
 }
 
+/// The install to update when no `--bin-dir` was given: this binary's own.
+///
+/// The PATH entry is used only when it leads to this binary, because it alone can
+/// show a symlink (D-0004). A `dira` on PATH that is another file is another
+/// install, a 0.x beside this one for example (DIRASH-0072). `dirad` runs this with
+/// a service manager's PATH, which often has no `dira` at all.
+fn install_dir(on_path: Result<PathBuf>, current_exe: Option<&Path>) -> Result<PathBuf> {
+    let own = current_exe.and_then(Path::parent).map(Path::to_path_buf);
+    match (on_path, own) {
+        (Ok(dir), Some(own)) => {
+            let found = std::fs::canonicalize(dir.join(dira_ipc::DIRA_BIN)).ok();
+            Ok(if found.as_deref() == current_exe {
+                dir
+            } else {
+                own
+            })
+        }
+        (Err(_), Some(own)) => Ok(own),
+        (on_path, None) => on_path,
+    }
+}
+
 /// Work out where `dira update` should install, and whether it's safe to.
 ///
 /// Deliberately reads the PATH entry (`symlink_metadata` on `<dir>/dira`),
@@ -78,6 +109,11 @@ pub fn discover_install(bin_dir_override: Option<&Path>) -> Result<Guard> {
     let current_exe = std::env::current_exe()
         .ok()
         .and_then(|p| std::fs::canonicalize(&p).ok());
+    if !super::may_replace_installs() {
+        return Ok(Guard::DevBuild {
+            current_exe: current_exe.unwrap_or_default(),
+        });
+    }
     discover_install_with(bin_dir_override, current_exe)
 }
 
@@ -86,7 +122,7 @@ fn discover_install_with(
     current_exe: Option<PathBuf>,
 ) -> Result<Guard> {
     if let Some(exe) = &current_exe {
-        if under_target_release_or_debug(exe) {
+        if in_cargo_output(exe) {
             return Ok(Guard::DevBuild {
                 current_exe: exe.clone(),
             });
@@ -95,7 +131,7 @@ fn discover_install_with(
 
     let bin_dir = match bin_dir_override {
         Some(d) => d.to_path_buf(),
-        None => path_scan_for_dira()?,
+        None => install_dir(path_scan_for_dira(), current_exe.as_deref())?,
     };
 
     let dira_path = bin_dir.join(dira_ipc::DIRA_BIN);
@@ -107,8 +143,11 @@ fn discover_install_with(
                 } else {
                     link_target.clone()
                 };
-                if under_target_release_or_debug(&link_target)
-                    || under_target_release_or_debug(&resolved)
+                // Both the direct target and wherever a chain of links ends.
+                let end = std::fs::canonicalize(&dira_path).unwrap_or_default();
+                if [&link_target, &resolved, &end]
+                    .into_iter()
+                    .any(|p| in_cargo_output(p))
                 {
                     return Ok(Guard::DevSymlink {
                         bin_dir,
@@ -570,6 +609,25 @@ mod tests {
     use super::*;
 
     // --- discover_install ----------------------------------------------------
+
+    /// With 0.x first on PATH and this binary elsewhere, the update belongs here.
+    #[test]
+    fn another_install_on_path_is_never_the_one_updated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (old, new) = (root.join("old"), root.join("new"));
+        for dir in [&old, &new] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join(dira_ipc::DIRA_BIN), "x").unwrap();
+        }
+        let me = new.join(dira_ipc::DIRA_BIN);
+        let pick = |on_path| install_dir(on_path, Some(&me)).unwrap();
+        assert_eq!(pick(Ok(old.clone())), new);
+        assert_eq!(pick(Ok(new.clone())), new);
+        // A service manager's PATH.
+        assert_eq!(pick(Err(anyhow::anyhow!("not on PATH"))), new);
+        assert!(install_dir(Err(anyhow::anyhow!("nothing")), None).is_err());
+    }
 
     #[test]
     fn ok_when_bin_dir_has_no_existing_dira() {

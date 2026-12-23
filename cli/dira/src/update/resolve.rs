@@ -4,11 +4,11 @@
 //! functions (see the repo root `install.sh` and `docs/install.md`) closely
 //! enough that the two stay easy to cross-check by eye: same env vars, same
 //! two-path split (public asset URLs vs. bearer-authenticated asset ids for
-//! the private-repo window), same asset naming (`dira-<version>-<target>.tar.gz`
-//! / `.sha256` for the unix targets, `dira-<version>-<target>.zip` / `.sha256`
-//! for the `windows`-containing ones (D-0010) — never `.tar.gz.sha256` /
-//! `.zip.sha256`, see `taiki-e/upload-rust-binary-action`'s `checksum: sha256`
-//! behavior).
+//! the private-repo window). Asset names come from [`dira_release`].
+//!
+//! A release without its signed manifest does not exist as far as this module is
+//! concerned (DIRASH-0073): the manifest is uploaded last, so its absence means
+//! the binaries are still being built, or never were.
 //!
 //! No CLI flag carries the repo/API base URL/download URL/token — those are
 //! maintainer/CI/air-gapped knobs, not something an end user tunes per
@@ -34,6 +34,13 @@ pub struct RawAsset {
     #[allow(dead_code)]
     // carried for parity with the API shape; unused on the unauthenticated path
     pub browser_download_url: String,
+    /// `uploaded` once GitHub has the whole file; anything else is in flight.
+    #[serde(default = "uploaded")]
+    pub state: String,
+}
+
+fn uploaded() -> String {
+    "uploaded".to_string()
 }
 
 /// One GitHub release, as returned by `/releases`, `/releases/latest`, or
@@ -47,6 +54,21 @@ pub struct RawRelease {
     pub draft: bool,
     #[serde(default)]
     pub assets: Vec<RawAsset>,
+}
+
+impl RawRelease {
+    fn asset(&self, name: &str) -> Option<&RawAsset> {
+        self.assets
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name) && a.state == "uploaded")
+    }
+
+    /// Whether the release workflow finished. Not a trust decision: `dira`
+    /// verifies the files afterwards.
+    fn is_complete(&self) -> bool {
+        self.asset(dira_release::MANIFEST_NAME).is_some()
+            && self.asset(dira_release::SIGNATURES_NAME).is_some()
+    }
 }
 
 /// Parse a GitHub `/releases?per_page=…` array response (used for the
@@ -90,7 +112,8 @@ pub fn compare_versions(candidate: &str, current: &str) -> Option<std::cmp::Orde
     Some(tag_semver(candidate)?.cmp(&tag_semver(current)?))
 }
 
-/// Pick the newest non-draft release for `channel`.
+/// Pick the newest complete, non-draft release for `channel`, within `major` when
+/// one is given.
 ///
 /// Stable only considers non-prerelease releases (mirrors GitHub's own
 /// `/releases/latest`, which never returns a prerelease). Prerelease
@@ -99,14 +122,24 @@ pub fn compare_versions(candidate: &str, current: &str) -> Option<std::cmp::Orde
 /// outranks a same-core-version prerelease (`0.2.0` > `0.2.0-develop.10`) and
 /// prerelease identifiers compare numerically, not lexically:
 /// `0.2.0-develop.9 < 0.2.0-develop.10 < 0.2.0`.
-pub fn pick_latest(releases: &[RawRelease], channel: Channel) -> Option<&RawRelease> {
+pub fn pick_latest(
+    releases: &[RawRelease],
+    channel: Channel,
+    major: Option<u64>,
+) -> Option<&RawRelease> {
     releases
         .iter()
-        .filter(|r| !r.draft)
+        .filter(|r| !r.draft && r.is_complete())
         .filter(|r| channel == Channel::Prerelease || !r.prerelease)
         .filter_map(|r| tag_semver(&r.tag_name).map(|v| (v, r)))
+        .filter(|(v, _)| major.is_none_or(|m| v.major == m))
         .max_by(|(a, _), (b, _)| a.cmp(b))
         .map(|(_, r)| r)
+}
+
+/// The major version of a bare version or tag.
+pub fn major_of(version: &str) -> Option<u64> {
+    tag_semver(version).map(|v| v.major)
 }
 
 /// GitHub API context, read from the environment (see the module docs for
@@ -173,9 +206,13 @@ pub fn is_unauthorized(err: &anyhow::Error) -> bool {
 /// A 4xx is never retried ([`retry::classify_status`]), so the
 /// authenticated→anonymous fallback in [`resolve`] is unaffected: a 401 is
 /// `Fatal`, surfaces immediately, and is caught there exactly as before.
-async fn gh_get(http: &reqwest::Client, ctx: &GhContext, path: &str) -> Result<String> {
+async fn gh_get(
+    http: &reqwest::Client,
+    ctx: &GhContext,
+    path: &str,
+    policy: retry::Policy,
+) -> Result<String> {
     let url = format!("{}{path}", ctx.api_url.trim_end_matches('/'));
-    let policy = retry::Policy::api();
     retry::with_retry(policy, "release lookup", &url, || {
         gh_get_once(http, ctx, &url, policy.timeout)
     })
@@ -190,7 +227,7 @@ async fn gh_get_once(
     url: &str,
     timeout: std::time::Duration,
 ) -> std::result::Result<String, retry::Attempt> {
-    // Per-request budget rather than a client-wide one: this is a small JSON
+    // Per-request budget rather than a client-wide one: this is a JSON
     // response, unlike the artifact download sharing the same client. `--check`
     // also runs speculatively from a detached background refresh, where hanging
     // is worse than missing a check. Rebuilt per attempt — a `RequestBuilder`
@@ -272,72 +309,99 @@ impl AssetRef {
     }
 }
 
-/// A resolved release + the two assets `dira update` needs.
+/// A release that exists, and how to fetch its files. Nothing in it is trusted
+/// yet: see [`super::offer`].
 #[derive(Debug, Clone)]
-pub struct Resolved {
+pub struct Release {
     pub version: String,
     pub tag: String,
-    pub archive_name: String,
-    pub sha_name: String,
-    pub archive: AssetRef,
-    pub sha: AssetRef,
+    source: Source,
+    /// The release's uploaded files, when the API told us.
+    listed: Option<RawRelease>,
 }
 
-/// The release archive extension for `target` — `.zip` for the `windows`
-/// targets (D-0010: windows release assets are packaged as `.zip`, not
-/// `.tar.gz`, since neither `tar`/`gzip` nor `Expand-Archive` can be assumed
-/// present/scriptable the way `tar` is on every macOS/Linux target), `.tar.gz`
-/// for everything else. String-driven off `target` (not `cfg!`) so a
-/// `DIRA_TARGET` override still resolves the matching archive kind rather
-/// than the host's own platform.
-fn archive_extension(target: &str) -> &'static str {
-    if target.contains("windows") {
-        "zip"
-    } else {
-        "tar.gz"
+#[derive(Debug, Clone)]
+enum Source {
+    /// Files at `<base>/<name>`.
+    Base(String),
+    /// Files at `<prefix>/<asset id>`, with a bearer token.
+    Api(String),
+}
+
+impl Release {
+    fn at(ctx: &GhContext, tag: String, listed: Option<RawRelease>) -> Self {
+        let source = if ctx.token.is_some() {
+            Source::Api(format!(
+                "{}/repos/{}/releases/assets",
+                ctx.api_url.trim_end_matches('/'),
+                ctx.repo
+            ))
+        } else {
+            let base = ctx.download_base.clone().unwrap_or_else(|| {
+                format!("https://github.com/{}/releases/download/{tag}", ctx.repo)
+            });
+            Source::Base(base.trim_end_matches('/').to_string())
+        };
+        Self {
+            version: tag.strip_prefix('v').unwrap_or(&tag).to_string(),
+            tag,
+            source,
+            listed,
+        }
+    }
+
+    fn from_raw(ctx: &GhContext, raw: &RawRelease) -> Self {
+        Self::at(ctx, raw.tag_name.clone(), Some(raw.clone()))
+    }
+
+    /// Where to fetch `name`, or an error when the release is known not to have
+    /// it. A manifest can only promise a file; this is what says it is there.
+    pub fn asset(&self, name: &str) -> Result<AssetRef> {
+        let listed = self.listed.as_ref().map(|release| release.asset(name));
+        if let Some(None) = listed {
+            anyhow::bail!("release {} is incomplete: it has no {name}", self.tag);
+        }
+        Ok(match (&self.source, listed.flatten()) {
+            (Source::Base(base), _) => AssetRef::Url(format!("{base}/{name}")),
+            (Source::Api(prefix), Some(a)) => AssetRef::ApiAsset {
+                url: format!("{prefix}/{}", a.id),
+            },
+            (Source::Api(_), None) => {
+                anyhow::bail!("release {} was resolved without its file list", self.tag)
+            }
+        })
     }
 }
 
-/// `pub(crate)`: `dira cloud init` (WP-G, digest pinning) reuses this to name
-/// the two musl `.sha256` assets it fetches at generation time, without
-/// duplicating the naming rule.
-pub(crate) fn asset_names(version: &str, target: &str) -> (String, String) {
-    (
-        format!("dira-{version}-{target}.{}", archive_extension(target)),
-        format!("dira-{version}-{target}.sha256"),
-    )
+/// An exact version, checked before it becomes part of a URL.
+fn pinned_tag(pin: &str) -> Result<String> {
+    let version = pin.strip_prefix('v').unwrap_or(pin);
+    semver::Version::parse(version).with_context(|| format!("`{pin}` is not a version"))?;
+    Ok(format!("v{version}"))
 }
 
-fn find_asset_id(release: &RawRelease, name: &str) -> Result<u64> {
-    release
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case(name))
-        .map(|a| a.id)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "release {} has no asset named {name} — was it built for this target?",
-                release.tag_name
-            )
-        })
+/// A pinned release, by constructed URL and with no API call. For a caller that
+/// already knows the version (`dira cloud init` pins its own).
+pub(crate) fn pinned_release(ctx: &GhContext, version: &str) -> Result<Release> {
+    let anonymous = GhContext {
+        token: None,
+        ..ctx.clone()
+    };
+    Ok(Release::at(&anonymous, pinned_tag(version)?, None))
 }
 
-/// Resolve the release + assets to install: an exact `version_pin`, or the
-/// newest release on `channel`.
+/// Find the release to install: an exact `version_pin`, or the newest complete one
+/// on `channel`, within `major` when one is given. `None` when the channel has no
+/// complete release yet.
 pub async fn resolve(
     http: &reqwest::Client,
-    target: &str,
     version_pin: Option<&str>,
     channel: Channel,
-) -> Result<Resolved> {
+    major: Option<u64>,
+) -> Result<Option<Release>> {
     let ctx = GhContext::from_env();
-
-    if ctx.token.is_none() {
-        return resolve_unauthenticated(http, &ctx, target, version_pin, channel).await;
-    }
-
-    match resolve_authenticated(http, &ctx, target, version_pin, channel).await {
-        Err(e) if is_unauthorized(&e) => {
+    match resolve_with(http, &ctx, version_pin, channel, major).await {
+        Err(e) if ctx.token.is_some() && is_unauthorized(&e) => {
             // A token is an optimization on a public repo, never a requirement:
             // it only lifts GitHub's 60 req/hr anonymous per-IP limit. So a
             // token GitHub rejects must not be terminal — drop it and resolve
@@ -360,53 +424,77 @@ pub async fn resolve(
                 token: None,
                 ..ctx.clone()
             };
-            resolve_unauthenticated(http, &anonymous, target, version_pin, channel).await
+            resolve_with(http, &anonymous, version_pin, channel, major).await
         }
         other => other,
     }
 }
 
-/// The path every real end user takes: no token, so asset URLs are
-/// constructed directly (never id-looked-up) and, for a version pin, no API
-/// call happens at all.
-async fn resolve_unauthenticated(
+/// The newest releases, where the prerelease channel nearly always finds its own.
+const NEWEST: usize = 30;
+/// How far back to look for a complete release: `develop` publishes a prerelease per
+/// merge, so the newest stable one can be a long way down. GitHub's largest page,
+/// because anonymous callers share 60 calls an hour, by address.
+const PAGE: usize = 100;
+const MAX_PAGES: usize = 3;
+
+async fn list_releases(
     http: &reqwest::Client,
     ctx: &GhContext,
-    target: &str,
+    per_page: usize,
+    page: usize,
+) -> Result<Vec<RawRelease>> {
+    let path = format!(
+        "/repos/{}/releases?per_page={per_page}&page={page}",
+        ctx.repo
+    );
+    let body = gh_get(http, ctx, &path, retry::Policy::release_list())
+        .await
+        .with_context(|| {
+            format!(
+                "failed to list releases for {} (network error, or the repo is private \
+                 — set GITHUB_TOKEN/GH_TOKEN)",
+                ctx.repo
+            )
+        })?;
+    parse_releases(&body)
+}
+
+async fn resolve_with(
+    http: &reqwest::Client,
+    ctx: &GhContext,
     version_pin: Option<&str>,
     channel: Channel,
-) -> Result<Resolved> {
-    let (version, tag) = match version_pin {
-        Some(v) => {
-            let version = v.strip_prefix('v').unwrap_or(v).to_string();
-            (version.clone(), format!("v{version}"))
+    major: Option<u64>,
+) -> Result<Option<Release>> {
+    if let Some(pin) = version_pin {
+        let tag = pinned_tag(pin)?;
+        // Anonymous: no API call at all, the manifest URL answers for itself.
+        if ctx.token.is_none() {
+            return Ok(Some(Release::at(ctx, tag, None)));
         }
-        None if channel == Channel::Prerelease => {
-            let body = gh_get(
-                http,
-                ctx,
-                &format!("/repos/{}/releases?per_page=30", ctx.repo),
+        let body = gh_get(
+            http,
+            ctx,
+            &format!("/repos/{}/releases/tags/{tag}", ctx.repo),
+            retry::Policy::api(),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "failed to resolve release {tag} for {} (authenticated) — does that tag \
+                     have a published release?",
+                ctx.repo
             )
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to list releases for {} (network error, or the repo is private \
-                         — set GITHUB_TOKEN/GH_TOKEN)",
-                    ctx.repo
-                )
-            })?;
-            let releases = parse_releases(&body)?;
-            let picked = pick_latest(&releases, Channel::Prerelease)
-                .ok_or_else(|| anyhow::anyhow!("no releases found for {}", ctx.repo))?;
-            let version = picked
-                .tag_name
-                .strip_prefix('v')
-                .unwrap_or(&picked.tag_name)
-                .to_string();
-            (version, picked.tag_name.clone())
-        }
-        None => {
-            let body = gh_get(http, ctx, &format!("/repos/{}/releases/latest", ctx.repo))
+        })?;
+        return Ok(Some(Release::from_raw(ctx, &parse_release(&body)?)));
+    }
+
+    // One call is enough almost every time.
+    let newest = match channel {
+        Channel::Stable => {
+            let path = format!("/repos/{}/releases/latest", ctx.repo);
+            let body = gh_get(http, ctx, &path, retry::Policy::api())
                 .await
                 .with_context(|| {
                     format!(
@@ -416,118 +504,26 @@ async fn resolve_unauthenticated(
                         ctx.repo
                     )
                 })?;
-            let release = parse_release(&body)?;
-            let version = release
-                .tag_name
-                .strip_prefix('v')
-                .unwrap_or(&release.tag_name)
-                .to_string();
-            (version, release.tag_name.clone())
+            vec![parse_release(&body)?]
         }
+        Channel::Prerelease => list_releases(http, ctx, NEWEST, 1).await?,
     };
+    if let Some(raw) = pick_latest(&newest, channel, major) {
+        return Ok(Some(Release::from_raw(ctx, raw)));
+    }
 
-    let (archive_name, sha_name) = asset_names(&version, target);
-    let base = ctx
-        .download_base
-        .clone()
-        .unwrap_or_else(|| format!("https://github.com/{}/releases/download/{tag}", ctx.repo));
-    let base = base.trim_end_matches('/');
-
-    Ok(Resolved {
-        version,
-        tag,
-        archive: AssetRef::Url(format!("{base}/{archive_name}")),
-        sha: AssetRef::Url(format!("{base}/{sha_name}")),
-        archive_name,
-        sha_name,
-    })
-}
-
-/// The private-repo (or maintainer/CI) path: resolve asset **ids** and
-/// download them via `Accept: application/octet-stream`, since
-/// `browser_download_url` is not bearer-fetchable on a private repo.
-async fn resolve_authenticated(
-    http: &reqwest::Client,
-    ctx: &GhContext,
-    target: &str,
-    version_pin: Option<&str>,
-    channel: Channel,
-) -> Result<Resolved> {
-    let release = match version_pin {
-        Some(v) => {
-            let version = v.strip_prefix('v').unwrap_or(v).to_string();
-            let tag = format!("v{version}");
-            let body = gh_get(
-                http,
-                ctx,
-                &format!("/repos/{}/releases/tags/{tag}", ctx.repo),
-            )
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to resolve release {tag} for {} (authenticated) — does that tag \
-                         have a published release?",
-                    ctx.repo
-                )
-            })?;
-            parse_release(&body)?
+    // Still being built, or another major. Pages go by date, and a backport can be
+    // newer by date than a higher version, so look at all of them.
+    let mut seen = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let releases = list_releases(http, ctx, PAGE, page).await?;
+        let last = releases.len() < PAGE;
+        seen.extend(releases);
+        if last {
+            break;
         }
-        None if channel == Channel::Prerelease => {
-            let body = gh_get(
-                http,
-                ctx,
-                &format!("/repos/{}/releases?per_page=30", ctx.repo),
-            )
-            .await
-            .with_context(|| format!("failed to list releases for {} (authenticated)", ctx.repo))?;
-            let releases = parse_releases(&body)?;
-            pick_latest(&releases, Channel::Prerelease)
-                .ok_or_else(|| anyhow::anyhow!("no releases found for {}", ctx.repo))?
-                .clone()
-        }
-        None => {
-            let body = gh_get(http, ctx, &format!("/repos/{}/releases/latest", ctx.repo))
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to resolve the latest stable release for {} (authenticated) — \
-                         does a stable release exist yet? try --channel prerelease",
-                        ctx.repo
-                    )
-                })?;
-            parse_release(&body)?
-        }
-    };
-
-    let version = release
-        .tag_name
-        .strip_prefix('v')
-        .unwrap_or(&release.tag_name)
-        .to_string();
-    let (archive_name, sha_name) = asset_names(&version, target);
-    let archive_id = find_asset_id(&release, &archive_name)?;
-    let sha_id = find_asset_id(&release, &sha_name)?;
-
-    let asset_url = |id: u64| {
-        format!(
-            "{}/repos/{}/releases/assets/{id}",
-            ctx.api_url.trim_end_matches('/'),
-            ctx.repo
-        )
-    };
-
-    Ok(Resolved {
-        version,
-        tag: release.tag_name.clone(),
-        archive: AssetRef::ApiAsset {
-            url: asset_url(archive_id),
-        },
-        sha: AssetRef::ApiAsset {
-            url: asset_url(sha_id),
-        },
-        archive_name,
-        sha_name,
-    })
+    }
+    Ok(pick_latest(&seen, channel, major).map(|raw| Release::from_raw(ctx, raw)))
 }
 
 #[cfg(test)]
@@ -539,7 +535,20 @@ mod tests {
             tag_name: tag.to_string(),
             prerelease,
             draft,
-            assets: vec![],
+            assets: [dira_release::SIGNATURES_NAME, dira_release::MANIFEST_NAME]
+                .iter()
+                .enumerate()
+                .map(|(id, name)| asset(id as u64, name))
+                .collect(),
+        }
+    }
+
+    fn asset(id: u64, name: &str) -> RawAsset {
+        RawAsset {
+            id,
+            name: name.to_string(),
+            browser_download_url: String::new(),
+            state: uploaded(),
         }
     }
 
@@ -589,7 +598,7 @@ mod tests {
             release("v0.2.0-develop.10", true, false),
             release("v0.2.0-develop.9", true, false),
         ];
-        let picked = pick_latest(&releases, Channel::Prerelease).unwrap();
+        let picked = pick_latest(&releases, Channel::Prerelease, None).unwrap();
         assert_eq!(
             picked.tag_name, "v0.2.0-develop.10",
             "0.2.0-develop.9 < 0.2.0-develop.10 must hold under numeric SemVer prerelease \
@@ -603,7 +612,7 @@ mod tests {
             release("v0.2.0-develop.10", true, false),
             release("v0.2.0", false, false),
         ];
-        let picked = pick_latest(&releases, Channel::Prerelease).unwrap();
+        let picked = pick_latest(&releases, Channel::Prerelease, None).unwrap();
         assert_eq!(picked.tag_name, "v0.2.0");
     }
 
@@ -613,7 +622,7 @@ mod tests {
             release("v0.2.0-develop.99", true, false),
             release("v0.1.0", false, false),
         ];
-        let picked = pick_latest(&releases, Channel::Stable).unwrap();
+        let picked = pick_latest(&releases, Channel::Stable, None).unwrap();
         assert_eq!(picked.tag_name, "v0.1.0");
     }
 
@@ -623,13 +632,13 @@ mod tests {
             release("v0.3.0", false, true),
             release("v0.2.0", false, false),
         ];
-        let picked = pick_latest(&releases, Channel::Stable).unwrap();
+        let picked = pick_latest(&releases, Channel::Stable, None).unwrap();
         assert_eq!(picked.tag_name, "v0.2.0");
     }
 
     #[test]
     fn pick_latest_empty_input_is_none() {
-        assert!(pick_latest(&[], Channel::Stable).is_none());
+        assert!(pick_latest(&[], Channel::Stable, None).is_none());
     }
 
     #[test]
@@ -638,7 +647,7 @@ mod tests {
             release("not-a-version", false, false),
             release("v0.1.0", false, false),
         ];
-        let picked = pick_latest(&releases, Channel::Stable).unwrap();
+        let picked = pick_latest(&releases, Channel::Stable, None).unwrap();
         assert_eq!(picked.tag_name, "v0.1.0");
     }
 
@@ -698,28 +707,131 @@ mod tests {
         assert!(compare_versions("1.2.3", "not-a-version").is_none());
     }
 
-    // --- asset_names / archive_extension (D-0010) --------------------------
+    // --- completeness and the major limit (DIRASH-0073) -------------------
 
+    /// #271: a release is public minutes before its binaries. Until the manifest
+    /// is there, the previous release stays the newest.
     #[test]
-    fn asset_names_uses_zip_for_windows_targets() {
-        let (archive, sha) = asset_names("0.3.0", "x86_64-pc-windows-msvc");
-        assert_eq!(archive, "dira-0.3.0-x86_64-pc-windows-msvc.zip");
-        assert_eq!(sha, "dira-0.3.0-x86_64-pc-windows-msvc.sha256");
-
-        let (archive, sha) = asset_names("0.3.0", "aarch64-pc-windows-msvc");
-        assert_eq!(archive, "dira-0.3.0-aarch64-pc-windows-msvc.zip");
-        assert_eq!(sha, "dira-0.3.0-aarch64-pc-windows-msvc.sha256");
+    fn a_release_still_being_built_is_not_offered() {
+        let mut building = release("v1.1.0", false, false);
+        building.assets.pop();
+        let mut uploading = release("v1.2.0", false, false);
+        uploading.assets[1].state = "open".into();
+        let releases = vec![uploading, building, release("v1.0.0", false, false)];
+        let picked = pick_latest(&releases, Channel::Stable, None).unwrap();
+        assert_eq!(picked.tag_name, "v1.0.0");
     }
 
     #[test]
-    fn asset_names_uses_tar_gz_for_unix_targets() {
-        let (archive, sha) = asset_names("0.3.0", "x86_64-unknown-linux-musl");
-        assert_eq!(archive, "dira-0.3.0-x86_64-unknown-linux-musl.tar.gz");
-        assert_eq!(sha, "dira-0.3.0-x86_64-unknown-linux-musl.sha256");
+    fn a_major_limit_picks_the_newest_release_inside_it() {
+        let releases = vec![
+            release("v2.0.0", false, false),
+            release("v1.9.0", false, false),
+            release("v1.10.0", false, false),
+        ];
+        let pick = |major| {
+            pick_latest(&releases, Channel::Stable, major)
+                .unwrap()
+                .tag_name
+                .clone()
+        };
+        assert_eq!(pick(Some(1)), "v1.10.0");
+        assert_eq!(pick(None), "v2.0.0");
+    }
 
-        let (archive, sha) = asset_names("0.3.0", "universal-apple-darwin");
-        assert_eq!(archive, "dira-0.3.0-universal-apple-darwin.tar.gz");
-        assert_eq!(sha, "dira-0.3.0-universal-apple-darwin.sha256");
+    fn ctx(token: Option<&str>) -> GhContext {
+        GhContext {
+            api_url: "https://api".into(),
+            repo: "o/r".into(),
+            download_base: None,
+            token: token.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_file_the_release_does_not_have_is_an_error_not_a_404() {
+        let raw = release("v1.0.0", false, false);
+        for token in [None, Some("t")] {
+            let r = Release::from_raw(&ctx(token), &raw);
+            assert!(r.asset(dira_release::MANIFEST_NAME).is_ok());
+            let e = r.asset("dira-v1.0.0-x.tar.gz").unwrap_err().to_string();
+            assert!(e.contains("incomplete"), "{e}");
+        }
+        let url = Release::from_raw(&ctx(Some("t")), &raw)
+            .asset(dira_release::MANIFEST_NAME)
+            .unwrap();
+        assert_eq!(url.url(), "https://api/repos/o/r/releases/assets/1");
+    }
+
+    /// A page of the release list, each release with `files`.
+    fn page(tags: &[String], files: &[&str]) -> Reply {
+        let assets: Vec<_> = files
+            .iter()
+            .map(|n| serde_json::json!({"id": 1, "name": n, "browser_download_url": ""}))
+            .collect();
+        let list: Vec<_> = tags
+            .iter()
+            .map(|t| serde_json::json!({"tag_name": t, "assets": assets}))
+            .collect();
+        Reply::Body(serde_json::Value::from(list).to_string().leak())
+    }
+
+    const COMPLETE: &[&str] = &[dira_release::SIGNATURES_NAME, dira_release::MANIFEST_NAME];
+
+    /// Anonymous callers share 60 calls an hour, by address. With nothing to offer in
+    /// 300 releases, each check has to walk them all.
+    #[tokio::test]
+    async fn a_check_that_finds_nothing_makes_at_most_four_calls() {
+        let tags: Vec<String> = (0..100).map(|n| format!("v2.0.{n}")).collect();
+        let latest = Reply::Body(r#"{"tag_name":"v2.0.0","assets":[]}"#);
+        for (channel, first) in [
+            (Channel::Stable, latest),
+            (Channel::Prerelease, page(&tags[..30], &[])),
+        ] {
+            let mut script = vec![first];
+            script.extend((0..11).map(|_| page(&tags, &[])));
+            let (base, hits) = scripted_server(script).await;
+            let ctx = GhContext {
+                api_url: base,
+                ..ctx(None)
+            };
+            let http = dira_core::httpclient::builder().build().unwrap();
+            let got = resolve_with(&http, &ctx, None, channel, None)
+                .await
+                .unwrap();
+            assert!(got.is_none());
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+        }
+    }
+
+    /// A later backport must not hide a higher version on an older page.
+    #[tokio::test]
+    async fn the_highest_version_wins_across_pages() {
+        let latest = r#"{"tag_name":"v2.0.0","assets":[]}"#;
+        let mut first: Vec<String> = (1..PAGE).map(|n| format!("v2.0.{n}")).collect();
+        first.push("v1.9.1".into());
+        let (base, _) = scripted_server(vec![
+            Reply::Body(latest),
+            page(&first, COMPLETE),
+            page(&["v1.10.0".into()], COMPLETE),
+        ])
+        .await;
+        let ctx = GhContext {
+            api_url: base,
+            ..ctx(None)
+        };
+        let http = dira_core::httpclient::builder().build().unwrap();
+        let got = resolve_with(&http, &ctx, None, Channel::Stable, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.version, "1.10.0");
+    }
+
+    #[test]
+    fn a_pin_must_be_a_version() {
+        assert_eq!(pinned_tag("v1.2.3").unwrap(), "v1.2.3");
+        assert!(pinned_tag("../../evil").is_err());
     }
 
     // --- default_channel --------------------------------------------------
@@ -786,8 +898,8 @@ mod tests {
             download_base: None,
             token: token.map(str::to_string),
         };
-        let http = reqwest::Client::builder().build().unwrap();
-        let out = gh_get(&http, &ctx, "/releases").await;
+        let http = dira_core::httpclient::builder().build().unwrap();
+        let out = gh_get(&http, &ctx, "/releases", retry::Policy::api()).await;
         (out, hits.load(Ordering::SeqCst))
     }
 

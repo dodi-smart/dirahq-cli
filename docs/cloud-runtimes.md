@@ -68,7 +68,8 @@ already wiring the project and adds nothing there — it prints a note instead
 — while `dira init --global` still wires your own machine as usual.
 
 `dira cloud init` also fetches and embeds a sha256 digest for each release
-target from the generating binary's own version, so the bootstrap verifies
+target from the generating binary's own version, taken from that release's
+signed manifest, so the bootstrap verifies
 the download against a pin baked in at commit time rather than a second
 network fetch at install time; pass `--no-pin` to skip that and let the
 bootstrap fall back to the release's own `.sha256` asset instead. A failed

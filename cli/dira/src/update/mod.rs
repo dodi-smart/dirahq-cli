@@ -1,9 +1,9 @@
 //! `dira update` — the built-in self-updater.
 //!
-//! Resolves the current (or a requested) release, downloads the platform
-//! artifact, verifies its sha256 against the published checksum, and
-//! atomically swaps both `dira` and `dirad` in place, then restarts the
-//! daemon (unless told not to). See the production-distribution plan's
+//! Resolves the current (or a requested) release, verifies its signed manifest
+//! (DIRASH-0073), downloads the platform artifact, checks its sha256 against
+//! that manifest, and atomically swaps both `dira` and `dirad` in place, then
+//! restarts the daemon (unless told not to). See the production-distribution plan's
 //! §A3 "`dira update`" for the full resolve → download → verify →
 //! atomic-swap → restart design and the `ETXTBSY` rename-not-create trap
 //! (see [`replace::swap_binaries`]'s doc comment for that trap in detail).
@@ -128,6 +128,8 @@ pub struct UpdateArgs {
     pub auto: bool,
     /// Swap back to the binaries the last successful update replaced.
     pub rollback: bool,
+    /// Install a release with a different major version without asking.
+    pub allow_major: bool,
 }
 
 /// A post-update step [`run`]'s success arm can take, as a value —
@@ -299,6 +301,155 @@ pub async fn run(config: &Config, args: UpdateArgs) -> Result<()> {
     outcome
 }
 
+/// The keys releases must be signed with: the ones compiled in.
+///
+/// A debug build can be given others, so the end-to-end tests can sign releases of
+/// their own. The variable is not read in a release build at all.
+pub(crate) fn trusted_keys() -> dira_release::TrustedKeys {
+    #[cfg(debug_assertions)]
+    if let Some(json) = test_keys() {
+        return dira_release::TrustedKeys::from_json(&json).expect("test release keys");
+    }
+    dira_release::TrustedKeys::pinned()
+}
+
+#[cfg(debug_assertions)]
+fn test_keys() -> Option<String> {
+    dira_core::env::non_blank("DIRA_TEST_RELEASE_KEYS")
+}
+
+/// Whether this binary may replace an install. A development build may not,
+/// wherever it was built (D-0004). The end-to-end tests run a debug build, which
+/// counts as installed only while it trusts nothing but their keys.
+fn may_replace_installs() -> bool {
+    #[cfg(debug_assertions)]
+    if test_keys().is_some() {
+        return true;
+    }
+    dira_core::RELEASE_BUILD
+}
+
+/// A release that can be installed here: its manifest is signed by a trusted key
+/// and names an archive for this platform, and that archive is there.
+struct Offer {
+    release: resolve::Release,
+    archive_name: String,
+    archive: resolve::AssetRef,
+    sha256: String,
+}
+
+/// The release's verified manifest.
+pub(crate) async fn verified_manifest(
+    http: &reqwest::Client,
+    release: &resolve::Release,
+) -> Result<dira_release::Manifest> {
+    let fetch = |name: &'static str| async move {
+        artifact::download_small(http, &release.asset(name)?)
+            .await
+            .with_context(|| {
+                format!(
+                    "could not get the signed manifest of release {} — it may still be being \
+                     built, and 0.x releases have none",
+                    release.version
+                )
+            })
+    };
+    let manifest = fetch(dira_release::MANIFEST_NAME).await?;
+    let signatures = fetch(dira_release::SIGNATURES_NAME).await?;
+    dira_release::verify(&manifest, &signatures, &trusted_keys(), &release.version)
+        .with_context(|| format!("refusing release {}", release.version))
+}
+
+/// Resolve and verify. Both `--check` and the update go through here, so nothing
+/// is ever announced that could not be installed. `None`: the channel has no
+/// complete release (within `major`).
+async fn offer(
+    http: &reqwest::Client,
+    version_pin: Option<&str>,
+    channel: Channel,
+    major: Option<u64>,
+) -> Result<Option<Offer>> {
+    let target = artifact::detect_target()?;
+    let Some(release) = resolve::resolve(http, version_pin, channel, major)
+        .await
+        .context("resolve release")?
+    else {
+        return Ok(None);
+    };
+    let manifest = verified_manifest(http, &release).await?;
+    let artifact = manifest.artifact(&target)?;
+    Ok(Some(Offer {
+        archive: release.asset(&artifact.name)?,
+        archive_name: artifact.name.clone(),
+        sha256: artifact.sha256.clone(),
+        release,
+    }))
+}
+
+/// Whether moving between two versions changes the major. Unparseable versions
+/// count as crossing: this decides whether to ask, and asking is the safe side.
+fn crosses_major(from: &str, to: &str) -> bool {
+    match (resolve::major_of(from), resolve::major_of(to)) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    }
+}
+
+/// What to do about a major version change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MajorGate {
+    Proceed,
+    Ask,
+    Refuse,
+}
+
+/// Pure, so the whole table is tested without a terminal. Background mode is
+/// refused before `--allow-major` is looked at: nothing lets it cross.
+fn major_gate(crosses: bool, args: &UpdateArgs, interactive: bool) -> MajorGate {
+    if !crosses {
+        MajorGate::Proceed
+    } else if args.auto {
+        MajorGate::Refuse
+    } else if args.allow_major {
+        MajorGate::Proceed
+    } else if interactive {
+        MajorGate::Ask
+    } else {
+        MajorGate::Refuse
+    }
+}
+
+/// Say that `version` is another major version and ask, or refuse.
+fn confirm_major(version: &str, args: &UpdateArgs) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    let current = env!("CARGO_PKG_VERSION");
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let what = format!(
+        "dira {version} is a different major version (you have {current}). It may not read \
+         this version's data, settings or device link."
+    );
+    let yes = match major_gate(crosses_major(current, version), args, interactive) {
+        MajorGate::Proceed => return Ok(()),
+        MajorGate::Refuse => {
+            return Err(refusal(format!(
+                "{what}\n  to install it anyway: `dira update --version {version} --allow-major`"
+            )))
+        }
+        MajorGate::Ask => {
+            eprint!("{what}\nInstall it? [y/N] ");
+            std::io::stderr().flush().ok();
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer).ok();
+            matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+        }
+    };
+    if yes {
+        Ok(())
+    } else {
+        Err(refusal("nothing was changed".to_string()))
+    }
+}
+
 /// The update proper — everything past the `--check` fork, factored out so
 /// [`run`] has exactly one success and one failure edge to record.
 async fn run_update(
@@ -307,24 +458,36 @@ async fn run_update(
     http: &reqwest::Client,
     channel: Channel,
 ) -> Result<()> {
-    let target = artifact::detect_target()?;
+    // Before any network: a development build has nothing to update.
+    let guard = replace::discover_install(args.bin_dir.as_deref())?;
+    let bin_dir = guard_to_bin_dir(guard, args.force)?;
 
-    let resolved = resolve::resolve(http, &target, args.version.as_deref(), channel)
-        .await
-        .context("resolve release")?;
+    // Background mode looks only inside the installed major, so a 1.x keeps
+    // getting 1.x releases after 2.0 is out.
+    let major = args
+        .auto
+        .then(|| resolve::major_of(env!("CARGO_PKG_VERSION")))
+        .flatten();
+    let Some(offer) = offer(http, args.version.as_deref(), channel, major).await? else {
+        if args.auto {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "the {} channel has no complete signed release yet — try again in a few minutes",
+            channel.label()
+        );
+    };
+    let version = offer.release.version.as_str();
 
     // Background mode acts only on a strictly newer release, and never on one
     // a rollback put on the skip list. A plain `dira update` reinstalls the
     // same version on purpose (it repairs a damaged install); this must not.
     if args.auto {
-        if check_verdict(&resolved.version, env!("CARGO_PKG_VERSION")) != CheckVerdict::Available {
+        if check_verdict(version, env!("CARGO_PKG_VERSION")) != CheckVerdict::Available {
             return Ok(());
         }
-        if config.update.skip_version.as_deref() == Some(resolved.version.as_str()) {
-            println!(
-                "dira update --auto: {} is on the skip list",
-                resolved.version
-            );
+        if config.update.skip_version.as_deref() == Some(version) {
+            println!("dira update --auto: {version} is on the skip list");
             return Ok(());
         }
     }
@@ -335,22 +498,19 @@ async fn run_update(
     // matching guard on the command they point at: a prerelease user on the
     // default stable channel would otherwise be moved silently backwards.
     if let Some(msg) = downgrade_refusal(
-        &resolved.version,
+        version,
         env!("CARGO_PKG_VERSION"),
         channel,
         args.version.is_some(),
     ) {
         return Err(refusal(msg));
     }
-
-    let guard = replace::discover_install(args.bin_dir.as_deref())?;
-    let bin_dir = guard_to_bin_dir(guard, args.force)?;
+    confirm_major(version, &args)?;
 
     println!(
-        "dira update: {} -> {} ({}, {target}, {} channel)",
+        "dira update: {} -> {version} ({}, {} channel)",
         env!("CARGO_PKG_VERSION"),
-        resolved.version,
-        resolved.tag,
+        offer.archive_name,
         channel.label()
     );
 
@@ -361,21 +521,12 @@ async fn run_update(
     replace::cleanup_stale_old_files(&bin_dir);
 
     let workdir = Workdir::new()?;
-    let archive_path = workdir.path().join(&resolved.archive_name);
-    let sha_path = workdir.path().join(&resolved.sha_name);
-
-    artifact::download(http, &resolved.archive, &archive_path)
+    let archive_path = workdir.path().join(&offer.archive_name);
+    artifact::download(http, &offer.archive, &archive_path)
         .await
-        .with_context(|| format!("download {}", resolved.archive_name))?;
-    artifact::download_checksum(http, &resolved.sha, &sha_path)
-        .await
-        .with_context(|| format!("download {}", resolved.sha_name))?;
-
-    let sha_contents =
-        std::fs::read_to_string(&sha_path).context("read the downloaded checksum file")?;
-    let expected = artifact::parse_sha256_file(&sha_contents, &resolved.archive_name)?;
-    artifact::verify_sha256(&archive_path, &expected)?;
-    println!("checksum OK for {}", resolved.archive_name);
+        .with_context(|| format!("download {}", offer.archive_name))?;
+    artifact::verify_sha256(&archive_path, &offer.sha256)?;
+    println!("signature and checksum OK for {}", offer.archive_name);
 
     let extract_dir = workdir.path().join("extract");
     artifact::extract(&archive_path, &extract_dir)?;
@@ -385,14 +536,14 @@ async fn run_update(
     // Verify the swap landed the right thing *before* we ever touch the
     // daemon — catches a wrong-target download or a corrupt swap while it's
     // still cheap (and reversible) to back out.
-    if let Err(e) = replace::verify_installed_version(&bin_dir, &resolved.version) {
+    if let Err(e) = replace::verify_installed_version(&bin_dir, version) {
         replace::rollback(&bin_dir);
         return Err(e.context("rolled back dira + dirad to their previous versions"));
     }
 
     if args.no_restart {
         replace::keep_previous(&bin_dir);
-        println!("{}", no_restart_notice(&resolved.version, &bin_dir));
+        println!("{}", no_restart_notice(version, &bin_dir));
         return Ok(());
     }
 
@@ -402,10 +553,7 @@ async fn run_update(
     match daemon::restart(config).await {
         Ok(()) => {
             replace::keep_previous(&bin_dir);
-            println!(
-                "dira + dirad updated to {} and the daemon restarted",
-                resolved.version
-            );
+            println!("dira + dirad updated to {version} and the daemon restarted");
             // Only after a genuinely successful swap-and-restart: a rolled-back
             // machine (the `Err` arm below) must never come out of this with a
             // bumped plugin or a refreshed cloud pin, and `--no-restart`/
@@ -443,9 +591,8 @@ async fn run_update(
             // version rather than stranded mid-update.
             replace::rollback(&bin_dir);
             Err(e.context(format!(
-                "the daemon did not come back up healthy after updating to {} — rolled back to \
-                 the previous binaries; run `dira daemon status` to check on it",
-                resolved.version
+                "the daemon did not come back up healthy after updating to {version} — rolled \
+                 back to the previous binaries; run `dira daemon status` to check on it"
             )))
         }
     }
@@ -639,9 +786,9 @@ fn guard_to_bin_dir(guard: replace::Guard, force: bool) -> Result<PathBuf> {
             Ok(bin_dir)
         }
         replace::Guard::DevBuild { current_exe } => Err(refusal(format!(
-            "this `dira` ({}) is itself an unlinked target/{{release,debug}} build, not an \
-             installed copy — `dira update` refuses to touch it (not overridable by \
-             --force). Use `just install` for a dev setup.",
+            "this `dira` ({}) is a development build, not a released one — `dira update` \
+             refuses to replace an install from it (not overridable by --force). Use \
+             `just install` for a dev setup.",
             current_exe.display()
         ))),
     }
@@ -721,6 +868,9 @@ fn downgrade_refusal(
 /// the cache.
 fn check_message(resolved: &str, current: &str, channel: Channel) -> String {
     match check_verdict(resolved, current) {
+        CheckVerdict::Available if crosses_major(current, resolved) => {
+            major_notice(resolved, current)
+        }
         CheckVerdict::Available => {
             format!("dira {resolved} is available (you have {current}) — run `dira update`")
         }
@@ -730,6 +880,15 @@ fn check_message(resolved: &str, current: &str, channel: Channel) -> String {
             channel.label()
         ),
     }
+}
+
+/// The one wording for "the newest release is another major version", shared by
+/// `--check` and the passive notice.
+fn major_notice(resolved: &str, current: &str) -> String {
+    format!(
+        "dira {resolved} is available (you have {current}). It is a new major version, so it \
+         is never installed in the background — `dira update` asks first"
+    )
 }
 
 /// `--check`'s three-way verdict on a successful resolve. The single source
@@ -792,6 +951,8 @@ fn check_json(
         "resolved_version": latest,
         "status": status,
         "update_available": status == "available",
+        "major_update": status == "available"
+            && latest.is_some_and(|v| crosses_major(current, v)),
         "error": error,
     })
 }
@@ -832,29 +993,28 @@ async fn run_check(
         }
     };
 
-    let target = match artifact::detect_target() {
-        Ok(t) => t,
-        Err(e) => {
-            report_error(&e);
-            return;
-        }
+    let found = offer(http, version_pin, channel, None).await;
+    let resolved = match &found {
+        Ok(Some(offer)) => Ok(offer.release.version.as_str()),
+        // Nothing newer is installable, which is what "up to date" means here.
+        Ok(None) => Ok(current),
+        Err(e) => Err(e),
     };
-
-    match resolve::resolve(http, &target, version_pin, channel).await {
-        Ok(resolved) => {
+    match resolved {
+        Ok(version) => {
             if json {
-                emit_json(Ok(&resolved.version));
+                emit_json(Ok(version));
             } else {
-                println!("{}", check_message(&resolved.version, current, channel));
+                println!("{}", check_message(version, current, channel));
             }
             // A pinned `--version` check isn't "the latest" — don't let it
             // clobber the passive notice's idea of what's current.
             if version_pin.is_none() {
-                notice::record_check(now, Some(&resolved.version), channel.label(), None);
+                notice::record_check(now, Some(version), channel.label(), None);
             }
         }
         Err(e) => {
-            report_error(&e);
+            report_error(e);
             if version_pin.is_none() {
                 notice::record_check(now, None, channel.label(), Some(&e.to_string()));
             }
@@ -1080,6 +1240,44 @@ mod tests {
             msg,
             "dira 0.3.0 is available (you have 0.2.0) — run `dira update`"
         );
+    }
+
+    /// `--auto` never crosses a major version, whatever else it is told. A
+    /// hand-run update asks, or refuses when there is nobody to ask.
+    #[test]
+    fn a_major_version_is_never_crossed_without_a_yes() {
+        let args = |auto, allow_major| UpdateArgs {
+            auto,
+            allow_major,
+            ..Default::default()
+        };
+        assert!(crosses_major("1.9.0", "2.0.0"));
+        assert!(crosses_major("1.0.0", "0.15.0"));
+        assert!(!crosses_major("1.0.0-develop.3", "1.4.0"));
+        for interactive in [true, false] {
+            for allow in [true, false] {
+                let auto = args(true, allow);
+                assert_eq!(major_gate(true, &auto, interactive), MajorGate::Refuse);
+                assert_eq!(major_gate(false, &auto, interactive), MajorGate::Proceed);
+            }
+            let allowed = args(false, true);
+            assert_eq!(major_gate(true, &allowed, interactive), MajorGate::Proceed);
+        }
+        assert_eq!(major_gate(true, &args(false, false), true), MajorGate::Ask);
+        assert_eq!(
+            major_gate(true, &args(false, false), false),
+            MajorGate::Refuse
+        );
+    }
+
+    #[test]
+    fn check_says_when_the_newest_release_is_another_major() {
+        let msg = check_message("2.0.0", "1.4.0", Channel::Stable);
+        assert!(msg.contains("new major version"), "{msg}");
+        let v = check_json("1.4.0", Channel::Stable, None, Ok("2.0.0"));
+        assert_eq!(v["major_update"], true);
+        let v = check_json("1.4.0", Channel::Stable, None, Ok("1.5.0"));
+        assert_eq!(v["major_update"], false);
     }
 
     #[test]

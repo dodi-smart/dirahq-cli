@@ -50,69 +50,29 @@
 #![cfg(unix)]
 
 mod common;
-use common::{isolate_user_dirs, lock_staging, output_staged, status_staged, MockGitHub};
+use common::{
+    build_fixture_archive, isolate_user_dirs, lock_staging, output_staged, signed_manifest,
+    trust_release_key, MockGitHub, TARGET,
+};
+use dira_release::{MANIFEST_NAME, SIGNATURES_NAME};
 
-use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
 // ---------------------------------------------------------------------------
-// fixture archive construction
+// fixture release
 // ---------------------------------------------------------------------------
 
-const TARGET: &str = "e2e-test-target";
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
-/// Build `dira-<version>-<TARGET>.tar.gz` with two trivial scripts at its
-/// root — `dira` echoes `dira <version>` (what `verify_installed_version`'s
-/// `--version` check looks for) and `dirad` is an inert placeholder that is
-/// never executed by this test. Returns `(tarball_bytes, tarball_name,
-/// sha_file_contents, sha_name)`.
-fn build_fixture_archive(workdir: &Path, version: &str) -> (Vec<u8>, String, Vec<u8>, String) {
-    let root = workdir.join(format!("root-{version}"));
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(
-        root.join("dira"),
-        format!("#!/bin/sh\necho \"dira {version}\"\n"),
-    )
-    .unwrap();
-    std::fs::write(
-        root.join("dirad"),
-        format!("#!/bin/sh\necho \"dirad {version}\"\n"),
-    )
-    .unwrap();
-    for name in ["dira", "dirad"] {
-        std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    let tarball_name = format!("dira-{version}-{TARGET}.tar.gz");
-    let tarball_path = workdir.join(&tarball_name);
-    // `tar` forks like any other subprocess, so its child can inherit a write fd
-    // to a binary another thread is staging. Same lock, same reason.
-    let mut tar = Command::new("tar");
-    tar.arg("-czf")
-        .arg(&tarball_path)
-        .arg("-C")
-        .arg(&root)
-        .args(["dira", "dirad"]);
-    let status = status_staged(&mut tar).expect("spawn tar to build the fixture archive");
-    assert!(
-        status.success(),
-        "building the fixture archive with tar failed"
-    );
-
-    let tarball_bytes = std::fs::read(&tarball_path).unwrap();
-    let digest = sha256_hex(&tarball_bytes);
-    let sha_name = format!("dira-{version}-{TARGET}.sha256");
-    let sha_contents = format!("{digest}  {tarball_name}\n").into_bytes();
-
-    (tarball_bytes, tarball_name, sha_contents, sha_name)
+/// Upload a complete, signed release to the mock. Returns its asset names, for
+/// [`MockGitHub::set_releases`].
+fn publish(mock: &MockGitHub, workdir: &Path, version: &str) -> Vec<String> {
+    let archive = build_fixture_archive(workdir, version, &format!("echo \"dira {version}\""));
+    let (manifest, signatures) = signed_manifest(workdir, version, &[TARGET]);
+    mock.put_asset(&archive, std::fs::read(workdir.join(&archive)).unwrap());
+    mock.put_asset(SIGNATURES_NAME, signatures);
+    mock.put_asset(MANIFEST_NAME, manifest);
+    vec![archive, SIGNATURES_NAME.into(), MANIFEST_NAME.into()]
 }
 
 // ---------------------------------------------------------------------------
@@ -142,7 +102,7 @@ fn seed_install(bin_dir: &Path) -> (Vec<u8>, Vec<u8>) {
     (dira_src, dirad_src)
 }
 
-fn run_update(bin_dir: &Path, download_base: &str, extra_args: &[&str]) -> Output {
+fn run_update(bin_dir: &Path, mock: &MockGitHub, extra_args: &[&str]) -> Output {
     let mut cmd = Command::new(bin_dir.join("dira"));
     cmd.arg("update")
         .arg("--bin-dir")
@@ -158,10 +118,17 @@ fn run_update(bin_dir: &Path, download_base: &str, extra_args: &[&str]) -> Outpu
         // refactor away from this test suite shelling out to it for real.
         .arg("--no-zavet")
         .args(extra_args)
-        .env("DIRA_DOWNLOAD_URL", download_base)
+        .env("DIRA_API_URL", mock.api_base())
+        .env("DIRA_DOWNLOAD_URL", mock.download_base())
+        // The mock's `/repos/{repo}/releases/latest` route captures a single
+        // path segment; the real default (`dodi-smart/dirahq-cli`) is two.
+        .env("DIRA_REPO", "test-repo")
         .env("DIRA_TARGET", TARGET)
+        .env_remove("CI")
+        .env_remove("DIRA_DISABLE_AUTOUPDATE")
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN");
+    trust_release_key(&mut cmd);
     // `bin_dir` is `<tempdir>/bin`, so its parent is the per-test tempdir.
     isolate_user_dirs(
         &mut cmd,
@@ -185,11 +152,9 @@ async fn successful_update_replaces_both_binaries_mode_0755_and_cleans_up_backup
     seed_install(&bin_dir);
 
     let mock = MockGitHub::start().await;
-    let (tarball, tarball_name, sha, sha_name) = build_fixture_archive(tmp.path(), "9.9.9");
-    mock.put_asset(&tarball_name, tarball);
-    mock.put_asset(&sha_name, sha);
+    publish(&mock, tmp.path(), "9.9.9");
 
-    let out = run_update(&bin_dir, &mock.download_base(), &["--version", "9.9.9"]);
+    let out = run_update(&bin_dir, &mock, &["--version", "9.9.9", "--allow-major"]);
     assert!(
         out.status.success(),
         "update failed: stdout={}\nstderr={}",
@@ -231,11 +196,9 @@ async fn successful_update_with_no_zavet_prints_no_plugin_refresh_line() {
     seed_install(&bin_dir);
 
     let mock = MockGitHub::start().await;
-    let (tarball, tarball_name, sha, sha_name) = build_fixture_archive(tmp.path(), "9.9.8");
-    mock.put_asset(&tarball_name, tarball);
-    mock.put_asset(&sha_name, sha);
+    publish(&mock, tmp.path(), "9.9.8");
 
-    let out = run_update(&bin_dir, &mock.download_base(), &["--version", "9.9.8"]);
+    let out = run_update(&bin_dir, &mock, &["--version", "9.9.8", "--allow-major"]);
     assert!(
         out.status.success(),
         "update failed: stdout={}\nstderr={}",
@@ -263,7 +226,8 @@ async fn a_rejected_token_falls_back_to_anonymous_resolution() {
     seed_install(&bin_dir);
 
     let mock = MockGitHub::start().await;
-    mock.set_latest_tag("v42.0.0");
+    let assets = publish(&mock, tmp.path(), "42.0.0");
+    mock.set_releases(&[("v42.0.0", &assets)]);
     mock.reject_authorized_requests();
 
     let mut cmd = Command::new(bin_dir.join("dira"));
@@ -280,6 +244,7 @@ async fn a_rejected_token_falls_back_to_anonymous_resolution() {
         .env("GITHUB_TOKEN", "ghp_expiredAndNoLongerValid")
         .env_remove("GH_TOKEN")
         .stdin(std::process::Stdio::null());
+    trust_release_key(&mut cmd);
     isolate_user_dirs(
         &mut cmd,
         bin_dir.parent().expect("bin_dir has a tempdir parent"),
@@ -309,29 +274,10 @@ async fn check_resolves_against_the_latest_endpoint_and_mutates_nothing() {
     let (orig_dira, orig_dirad) = seed_install(&bin_dir);
 
     let mock = MockGitHub::start().await;
-    mock.set_latest_tag("v42.0.0");
-    // Deliberately never register any asset — `--check` must never download.
+    let assets = publish(&mock, tmp.path(), "42.0.0");
+    mock.set_releases(&[("v42.0.0", &assets)]);
 
-    let mut cmd = Command::new(bin_dir.join("dira"));
-    cmd.arg("update")
-        .arg("--bin-dir")
-        .arg(&bin_dir)
-        .arg("--no-restart")
-        .arg("--check")
-        .env("DIRA_API_URL", mock.api_base())
-        .env("DIRA_DOWNLOAD_URL", mock.download_base())
-        // The mock's `/repos/{repo}/releases/latest` route captures a single
-        // path segment; the real default (`dodi-smart/dirahq-cli`) is two.
-        .env("DIRA_REPO", "test-repo")
-        .env("DIRA_TARGET", TARGET)
-        .env_remove("GH_TOKEN")
-        .env_remove("GITHUB_TOKEN")
-        .stdin(std::process::Stdio::null());
-    isolate_user_dirs(
-        &mut cmd,
-        bin_dir.parent().expect("bin_dir has a tempdir parent"),
-    );
-    let out = output_staged(&mut cmd).expect("spawn the copied dira binary");
+    let out = run_update(&bin_dir, &mock, &["--check"]);
     assert!(
         out.status.success(),
         "--check must exit 0: stdout={}\nstderr={}",
@@ -378,6 +324,7 @@ async fn check_exits_zero_even_when_the_asset_host_is_unreachable() {
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN")
         .stdin(std::process::Stdio::null());
+    trust_release_key(&mut cmd);
     isolate_user_dirs(
         &mut cmd,
         bin_dir.parent().expect("bin_dir has a tempdir parent"),
@@ -392,67 +339,196 @@ async fn check_exits_zero_even_when_the_asset_host_is_unreachable() {
     );
 }
 
+/// Every way a release can be wrong is refused before a binary is touched, by a
+/// hand-run update and by `--auto` alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_wrong_sha256_aborts_leaving_originals_byte_identical() {
-    let tmp = tempfile::tempdir().unwrap();
-    let bin_dir = tmp.path().join("bin");
-    let (orig_dira, orig_dirad) = seed_install(&bin_dir);
+async fn a_bad_release_is_refused_and_leaves_the_install_alone() {
+    type Spoil = fn(&MockGitHub, &Path);
+    let cases: [(&str, Spoil, &str); 6] = [
+        (
+            "tampered archive",
+            |m, _| m.put_asset(&dira_release::archive_name("9.9.9", TARGET), b"evil".into()),
+            "checksum mismatch",
+        ),
+        (
+            "tampered manifest",
+            |m, dir| {
+                let (manifest, _) = signed_manifest(dir, "9.9.9", &[TARGET]);
+                let text = String::from_utf8(manifest).unwrap();
+                m.put_asset(MANIFEST_NAME, text.replace("sha256", "sha256 ").into())
+            },
+            "not valid",
+        ),
+        (
+            "signed by someone else",
+            |m, dir| {
+                let manifest = dira_release::sign::build_manifest(dir, "9.9.9", &[TARGET]).unwrap();
+                let other = dira_release::sign::SecretKey::generate();
+                let sig = dira_release::sign::sign_manifest(&manifest, &[&other]);
+                m.put_asset(SIGNATURES_NAME, sig)
+            },
+            "not signed by a key this dira trusts",
+        ),
+        (
+            "unsigned",
+            |m, _| m.remove_asset(SIGNATURES_NAME),
+            "could not get the signed manifest",
+        ),
+        (
+            "still uploading",
+            |m, _| m.remove_asset(MANIFEST_NAME),
+            "could not get the signed manifest",
+        ),
+        (
+            "an older release's files under a newer tag",
+            |m, dir| {
+                build_fixture_archive(dir, "0.0.1", "echo \"dira 0.0.1\"");
+                let (manifest, signatures) = signed_manifest(dir, "0.0.1", &[TARGET]);
+                m.put_asset(MANIFEST_NAME, manifest);
+                m.put_asset(SIGNATURES_NAME, signatures);
+            },
+            "is for 0.0.1, not 9.9.9",
+        ),
+    ];
 
-    let mock = MockGitHub::start().await;
-    let (tarball, tarball_name, _sha, sha_name) = build_fixture_archive(tmp.path(), "1.2.3");
-    mock.put_asset(&tarball_name, tarball);
-    // A deliberately wrong checksum -- well-formed, just not the tarball's.
-    let wrong_sha =
-        format!("0000000000000000000000000000000000000000000000000000000000000  {tarball_name}\n");
-    mock.put_asset(&sha_name, wrong_sha.into_bytes());
+    for (what, spoil, expected) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let (orig_dira, orig_dirad) = seed_install(&bin_dir);
+        let mock = MockGitHub::start().await;
+        publish(&mock, tmp.path(), "9.9.9");
+        spoil(&mock, tmp.path());
 
-    let out = run_update(&bin_dir, &mock.download_base(), &["--version", "1.2.3"]);
-    assert!(
-        !out.status.success(),
-        "a checksum mismatch must abort the update"
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.to_lowercase().contains("checksum"),
-        "expected a checksum-mismatch error, got: {stderr}"
-    );
-
-    assert_eq!(
-        std::fs::read(bin_dir.join("dira")).unwrap(),
-        orig_dira,
-        "dira must be byte-identical to before the aborted update"
-    );
-    assert_eq!(
-        std::fs::read(bin_dir.join("dirad")).unwrap(),
-        orig_dirad,
-        "dirad must be byte-identical to before the aborted update"
-    );
-    assert!(
-        !bin_dir.join(".dira.bak").exists(),
-        "no swap ever started, so no backup either"
-    );
-    assert!(!bin_dir.join(".dirad.bak").exists());
+        let args = ["--version", "9.9.9", "--allow-major"];
+        let out = run_update(&bin_dir, &mock, &args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{what} must be refused");
+        assert!(stderr.contains(expected), "{what}: {stderr}");
+        assert_eq!(std::fs::read(bin_dir.join("dira")).unwrap(), orig_dira);
+        assert_eq!(std::fs::read(bin_dir.join("dirad")).unwrap(), orig_dirad);
+        assert!(!bin_dir.join(".dira-update").exists(), "{what}: no swap");
+    }
 }
 
+/// `MAJOR.MINOR.PATCH` of this build, bumped so it is newer in the same major.
+fn next_minor() -> String {
+    let v = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    format!("{}.{}.0", v.major, v.minor + 1)
+}
+
+fn next_major() -> String {
+    let v = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    format!("{}.0.0", v.major + 1)
+}
+
+/// #271: the newest release is public but still building. Nothing offers it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_404_on_the_tarball_asset_gives_a_clear_error_and_touches_nothing() {
+async fn a_release_without_its_binaries_is_never_offered() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let (orig_dira, _) = seed_install(&bin_dir);
+    let mock = MockGitHub::start().await;
+    let building = format!("v{}", next_minor());
+    let half = [dira_release::archive_name(&next_minor(), TARGET)];
+    mock.set_releases(&[(&building, &half)]);
+
+    let out = run_update(&bin_dir, &mock, &["--check", "--json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["update_available"], false, "{v}");
+    assert!(v["error"].is_null(), "{v}");
+
+    let out = run_update(&bin_dir, &mock, &["--auto"]);
+    assert!(out.status.success(), "background mode just waits");
+    let out = run_update(&bin_dir, &mock, &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no complete signed release"));
+    assert_eq!(std::fs::read(bin_dir.join("dira")).unwrap(), orig_dira);
+}
+
+/// With a new major out, `--auto` installs the newest release of the installed
+/// major, a hand-run update refuses without a terminal, and `--allow-major` is
+/// the way to say yes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_major_is_never_installed_without_a_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let (orig_dira, _) = seed_install(&bin_dir);
+    let mock = MockGitHub::start().await;
+    let major = publish(&mock, tmp.path(), &next_major());
+    let (major_tag, minor_tag) = (format!("v{}", next_major()), format!("v{}", next_minor()));
+    let only_major: &[(&str, &[String])] = &[(&major_tag, &major)];
+    mock.set_releases(only_major);
+
+    let out = run_update(&bin_dir, &mock, &["--auto"]);
+    assert!(out.status.success());
+    let out = run_update(&bin_dir, &mock, &["--auto", "--allow-major"]);
+    assert!(out.status.success());
+    let out = run_update(&bin_dir, &mock, &[]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("different major version"), "{stderr}");
+    assert!(stderr.contains("--allow-major"), "{stderr}");
+    assert_eq!(std::fs::read(bin_dir.join("dira")).unwrap(), orig_dira);
+
+    let out = run_update(&bin_dir, &mock, &["--allow-major"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dira = std::fs::read_to_string(bin_dir.join("dira")).unwrap();
+    assert!(dira.contains(&next_major()));
+
+    // The same channel with a release inside the installed major as well.
+    seed_install(&bin_dir);
+    let minor = publish(&mock, tmp.path(), &next_minor());
+    mock.set_releases(&[(&major_tag, &major), (&minor_tag, &minor)]);
+    let out = run_update(&bin_dir, &mock, &["--auto"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dira = std::fs::read_to_string(bin_dir.join("dira")).unwrap();
+    assert!(dira.contains(&next_minor()), "{dira}");
+}
+
+/// A build the release workflow did not make never replaces an install, however
+/// it is run: copied out of its build directory, from a custom target directory,
+/// with `--force`, in the background or as a rollback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_development_build_never_replaces_an_install() {
     let tmp = tempfile::tempdir().unwrap();
     let bin_dir = tmp.path().join("bin");
     let (orig_dira, orig_dirad) = seed_install(&bin_dir);
-
     let mock = MockGitHub::start().await;
-    // Nothing registered for "9.0.0" -- every asset GET 404s.
+    publish(&mock, tmp.path(), "9.9.9");
 
-    let out = run_update(&bin_dir, &mock.download_base(), &["--version", "9.0.0"]);
-    assert!(!out.status.success(), "a 404'd asset must abort the update");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("404"),
-        "expected a clear 404 error, got: {stderr}"
-    );
-
-    assert_eq!(std::fs::read(bin_dir.join("dira")).unwrap(), orig_dira);
-    assert_eq!(std::fs::read(bin_dir.join("dirad")).unwrap(), orig_dirad);
+    for args in [
+        &["--version", "9.9.9", "--force", "--allow-major"][..],
+        &["--auto"],
+        &["--rollback"],
+    ] {
+        let mut cmd = Command::new(bin_dir.join("dira"));
+        cmd.arg("update")
+            .arg("--bin-dir")
+            .arg(&bin_dir)
+            .arg("--no-restart")
+            .args(args)
+            .env("DIRA_DOWNLOAD_URL", mock.download_base())
+            .env("DIRA_TARGET", TARGET)
+            .env_remove("CI")
+            .env_remove("DIRA_DISABLE_AUTOUPDATE")
+            // What the other tests set to stand in for an installed binary.
+            .env_remove("DIRA_TEST_RELEASE_KEYS");
+        isolate_user_dirs(&mut cmd, tmp.path());
+        let out = output_staged(&mut cmd).unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr.contains("development build"), "{args:?}: {stderr}");
+        assert_eq!(std::fs::read(bin_dir.join("dira")).unwrap(), orig_dira);
+        assert_eq!(std::fs::read(bin_dir.join("dirad")).unwrap(), orig_dirad);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -466,11 +542,9 @@ async fn version_pin_downgrades_without_resistance() {
     // version via --version); the requested pin is numerically far lower,
     // and there must be no guard rejecting that -- `dira update --version`
     // is documented to allow downgrades.
-    let (tarball, tarball_name, sha, sha_name) = build_fixture_archive(tmp.path(), "0.0.1");
-    mock.put_asset(&tarball_name, tarball);
-    mock.put_asset(&sha_name, sha);
+    publish(&mock, tmp.path(), "0.0.1");
 
-    let out = run_update(&bin_dir, &mock.download_base(), &["--version", "0.0.1"]);
+    let out = run_update(&bin_dir, &mock, &["--version", "0.0.1"]);
     assert!(
         out.status.success(),
         "downgrade must succeed: stdout={}\nstderr={}",
@@ -522,7 +596,7 @@ async fn a_dev_build_refusal_does_not_bump_the_update_failure_counter() {
     let mock = MockGitHub::start().await;
     // Ahead of any plausible running dev version, so the (unrelated)
     // downgrade guard never intervenes before the DevBuild guard is reached.
-    mock.set_latest_tag("v999.0.0");
+    mock.set_releases(&[("v999.0.0", &[])]);
 
     let home = tmp.path().join("home");
     let mut cmd = Command::new(&dira_copy);
@@ -536,6 +610,7 @@ async fn a_dev_build_refusal_does_not_bump_the_update_failure_counter() {
         .env("DIRA_TARGET", TARGET)
         .env_remove("GH_TOKEN")
         .env_remove("GITHUB_TOKEN");
+    trust_release_key(&mut cmd);
     isolate_user_dirs(&mut cmd, &home);
     let out = output_staged(&mut cmd).expect("spawn the target/debug copy");
 
@@ -547,7 +622,7 @@ async fn a_dev_build_refusal_does_not_bump_the_update_failure_counter() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("target/{release,debug}"),
+        stderr.contains("development build"),
         "expected the DevBuild refusal text, got: {stderr}"
     );
 
@@ -564,7 +639,7 @@ async fn a_dev_build_refusal_does_not_bump_the_update_failure_counter() {
 
 /// Recursively find `update-check.json` under `home` -- the update-check
 /// cache resolves via `project_dirs()` (platform-specific: e.g.
-/// `Library/Caches/sh.dirahq.dira` on macOS, `$XDG_CACHE_HOME/dira` on
+/// `Library/Caches/sh.dirahq.dira-v1` on macOS, `$XDG_CACHE_HOME/dira-v1` on
 /// Linux), so this walks rather than hard-coding one shape.
 fn find_cache_file(home: &Path) -> Option<std::path::PathBuf> {
     let entries = std::fs::read_dir(home).ok()?;

@@ -49,7 +49,8 @@ outside the store, or a crash of the resident daemon.
 ### Install and self-update
 
 `install.sh` / `install.ps1` are `curl | sh`-class installers, and `dira update` replaces
-binaries in place. Both verify sha256 and replace by atomic rename. Report signature/digest
+binaries in place. Both verify sha256 and replace by atomic rename. `dira update` also requires
+a manifest signed with Ed25519 and SLH-DSA by a key pinned in the binary. Report signature/digest
 checks that can be skipped or downgraded, redirects to a non-release host, TOCTOU windows
 around the rename, anything that writes outside the install prefix, or any path that lets an
 update overwrite a development install (it is meant to refuse).

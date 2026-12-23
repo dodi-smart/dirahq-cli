@@ -21,7 +21,7 @@ name: PR Checks
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [develop, main]
+    branches: [develop, main, v1, 'feat/v1-**']
   push:
     branches: [develop, main]
   workflow_dispatch:

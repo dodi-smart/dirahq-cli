@@ -7,7 +7,7 @@ name: PR Review
 on:
   pull_request:
     types: [ready_for_review, reopened, labeled]
-    branches: [develop, main]
+    branches: [develop, main, v1, 'feat/v1-**']
     paths-ignore: ['**.md', 'docs/**']
 jobs:
   review:

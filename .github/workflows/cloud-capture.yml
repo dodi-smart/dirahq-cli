@@ -15,7 +15,7 @@ name: Cloud capture
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [develop, main]
+    branches: [develop, main, v1, 'feat/v1-**']
     paths:
       - "cli/dira/src/cloud_init.rs"
       - "cli/dira/templates/**"

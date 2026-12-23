@@ -8,7 +8,7 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
-    branches: [develop, main]
+    branches: [develop, main, v1, 'feat/v1-**']
   # Compiles on develop so the Swatinem/rust-cache entry PRs restore from is
   # ever warm — a PR run can only read a base-branch cache, never write one
   # another PR can use. Rust (windows) below, and the `changes` job that gates

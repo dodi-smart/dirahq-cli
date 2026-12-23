@@ -853,11 +853,14 @@ pub(crate) const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
 /// [`ENV_CLAUDE_CONFIG_DIR`] so writer and reader both follow Claude Code
 /// when it has been relocated, and fall back to `~/.claude/settings.json`.
 pub(crate) fn claude_user_settings_path() -> Result<PathBuf> {
-    let home = dira_core::config::home_dir().context("resolve home directory")?;
-    Ok(claude_user_settings_path_from(
-        dira_core::env::non_blank(ENV_CLAUDE_CONFIG_DIR).as_deref(),
-        &home,
-    ))
+    let config_dir = dira_core::env::non_blank(ENV_CLAUDE_CONFIG_DIR);
+    // Looking the home directory up can fail, and a relocated config does not
+    // depend on it.
+    let home = match &config_dir {
+        Some(_) => PathBuf::new(),
+        None => dira_core::config::home_dir().context("resolve home directory")?,
+    };
+    Ok(claude_user_settings_path_from(config_dir.as_deref(), &home))
 }
 
 /// Pure core of [`claude_user_settings_path`], so the precedence is testable

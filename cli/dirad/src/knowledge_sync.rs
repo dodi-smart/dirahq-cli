@@ -419,7 +419,7 @@ async fn source_text_overlay(
     let repos: Vec<_> = by_repo.into_iter().collect();
     let mut out = std::collections::HashMap::new();
     for group in repos.chunks(SOURCE_RESOLVE_CONCURRENCY) {
-        let resolved = futures::future::join_all(
+        let resolved = futures_util::future::join_all(
             group
                 .iter()
                 .map(|(repo, rows)| resolve_repo_text(state, repo, rows)),
@@ -892,8 +892,8 @@ async fn record_health(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{MockCloud, MockResp};
     use dira_core::store::{ZavetDecisionCapture, ZavetTrailer};
+    use dira_testkit::{MockCloud, MockResp};
 
     fn at(rfc3339: &str) -> time::OffsetDateTime {
         time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339)

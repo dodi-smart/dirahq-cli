@@ -14,7 +14,7 @@ use dira_contract::Harness;
 use dira_core::model::{EventKind, Lineage, RawEvent};
 use dira_core::orchestration;
 use dira_core::project::{self, Resolved};
-use futures::FutureExt as _;
+use futures_util::FutureExt as _;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::time::{Duration as StdDuration, Instant};

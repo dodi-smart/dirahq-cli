@@ -291,7 +291,7 @@ async fn fetch_once(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{keychain_lock, use_mock_keychain, MockCloud, MockResp};
+    use dira_testkit::{keychain_lock, use_mock_keychain, MockCloud, MockResp};
 
     /// A linked `AppState` **and** the keychain lock guard that must outlive it.
     ///

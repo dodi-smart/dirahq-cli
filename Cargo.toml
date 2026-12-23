@@ -7,6 +7,7 @@ members = [
     "cli/meetings",
     "cli/ipc",
     "cli/release",
+    "cli/testkit",
     "cli/dirad",
     "cli/dira",
 ]
@@ -61,12 +62,9 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 # ratatui dependency, so this adds no crate.
 unicode-width = "0.2"
 # `StreamExt::next` for crossterm's async `EventStream`; no executor pulled in.
+# dirad adds the "std" feature for `FutureExt::catch_unwind`, the writer's
+# per-message panic isolation.
 futures-util = { version = "0.3", default-features = false }
-# `FutureExt::catch_unwind` for the writer's per-message panic isolation
-# (dirad only, WP-B7). Needs the "std" feature that the minimal `futures-util`
-# above deliberately doesn't enable, so it's a separate full `futures` dep
-# rather than widening the crossterm-only entry.
-futures = "0.3"
 
 # Storage
 # `macros` provides `migrate!` + `query!`; we use runtime queries only, so builds
@@ -154,6 +152,8 @@ dira-meetings = { path = "cli/meetings" }
 # the only framing implementation in the workspace — both dira and dirad go through it.
 dira-ipc = { path = "cli/ipc" }
 dira-release = { path = "cli/release" }
+# Dev-dependency only: the mock cloud and mock keychain the tests share.
+dira-testkit = { path = "cli/testkit" }
 
 # windows-sys: only `ClientOptions::open`'s `ERROR_PIPE_BUSY` retry-loop (cli/ipc) needs
 # it directly. Pinned to "0.61" to match the version already dominant in the tree

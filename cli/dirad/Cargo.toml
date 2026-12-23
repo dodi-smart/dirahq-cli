@@ -32,7 +32,7 @@ ulid.workspace = true
 time.workspace = true
 anyhow.workspace = true
 fastrand.workspace = true
-futures.workspace = true
+futures-util = { workspace = true, features = ["std"] }
 libc.workspace = true
 # Contract 2.0 batch hash chain: SHA-256 over the JCS payload (DIRASH-0052).
 sha2.workspace = true
@@ -49,11 +49,5 @@ windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 tempfile.workspace = true
 # `zavet::parse_guard_event` must never panic on arbitrary plugin input.
 proptest.workspace = true
-# `try_pending_key_flush`'s self-heal path calls
-# `dira_core::identity::{load_pending_key,promote_pending_key}`, which now
-# resolve the pending key's secret through the SAME keychain-or-meta-fallback
-# ladder the active key uses. Mirrors `dira_core::identity::tests::use_mock_keychain`
-# / `dira::test_support::use_mock_keychain` so these tests never touch the real
-# OS keychain either.
-keyring.workspace = true
-keyring-core.workspace = true
+# The mock cloud and mock keychain shared with `dira`'s tests.
+dira-testkit.workspace = true

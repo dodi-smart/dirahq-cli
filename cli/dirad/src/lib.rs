@@ -37,8 +37,6 @@ pub mod spool;
 pub mod state;
 pub mod supervisor;
 pub mod sync;
-#[cfg(test)]
-pub(crate) mod test_support;
 pub mod writer;
 pub mod zavet;
 pub mod zavet_sources;

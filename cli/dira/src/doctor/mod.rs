@@ -135,6 +135,7 @@ pub(crate) const CHECK_IDS: &[&str] = &[
     "daemon.version_skew",
     "daemon.ingress",
     "daemon.control_channel",
+    "daemon.device_key",
     "store.writable",
     "store.divergence",
     "store.wal_size",
@@ -440,7 +441,7 @@ async fn gather(config: &Config, args: &Args) -> Facts {
     }
 }
 
-/// One bounded, read-only GET against `{base}/api/v1/meta` — the same
+/// One bounded, read-only GET against `{base}/api/device/v1/meta` — the same
 /// anonymous handshake the daemon makes. `Ok(status)` means the wire worked
 /// (any HTTP status: even a 404 proves DNS, the proxy, and TLS are fine);
 /// `Err` carries the transport error, which is what `cloud.reachability`
@@ -452,7 +453,11 @@ async fn gather(config: &Config, args: &Args) -> Facts {
 /// cloud.reachability`), so a slow, doomed connection should fail fast rather
 /// than hold up the rest of the report.
 async fn probe_cloud_meta(base: &str) -> Result<u16, String> {
-    let url = format!("{}/api/v1/meta", base.trim_end_matches('/'));
+    let url = format!(
+        "{}{}",
+        base.trim_end_matches('/'),
+        dira_contract::routes::META
+    );
     let client = dira_core::httpclient::builder()
         .connect_timeout(std::time::Duration::from_millis(1500))
         .build()
@@ -510,6 +515,10 @@ pub(crate) fn run_checks(f: &Facts, args: &Args) -> Vec<Check> {
         Some(i) => checks::control_channel(i),
         None => Check::skip("daemon.control_channel", no_daemon),
     });
+    push(match info {
+        Some(i) => checks::device_key(i),
+        None => Check::skip("daemon.device_key", no_daemon),
+    });
 
     push(checks::store_writable(f));
     push(match info {
@@ -530,7 +539,7 @@ pub(crate) fn run_checks(f: &Facts, args: &Args) -> Vec<Check> {
     push(checks::project_resolves(f));
 
     push(match &f.device {
-        Some(d) => checks::sync_health(d),
+        Some(d) => checks::sync_health(d, time::OffsetDateTime::now_utc()),
         None => Check::skip("sync.health", "the local store could not be read"),
     });
     push(match &f.device {
@@ -623,6 +632,7 @@ mod tests {
             "daemon.version_skew",
             "daemon.ingress",
             "daemon.control_channel",
+            "daemon.device_key",
             "store.divergence",
         ] {
             let c = out.iter().find(|c| c.id == id).expect(id);

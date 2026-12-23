@@ -45,7 +45,7 @@ struct BillingSummaryResponse {
 
 /// Parse a 2xx billing-summary response body. Returns `Some` only for a
 /// well-formed `status: "ok"` body carrying a summary; anything else (empty
-/// body, old cloud, unexpected shape) is `None` — the caller keeps its cache.
+/// body, unexpected shape) is `None` — the caller keeps its cache.
 pub fn parse_billing_summary_response(body: &str) -> Option<BillingSummary> {
     let resp: BillingSummaryResponse = serde_json::from_str(body).ok()?;
     if resp.status == "ok" {
@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn tolerates_missing_fields_in_summary() {
-        // A newer/older cloud may omit fields — they default instead of erroring.
+        // The cloud may omit fields — they default instead of erroring.
         let s = parse_billing_summary_response(r#"{"status":"ok","summary":{}}"#)
             .expect("empty summary still parses");
         assert_eq!(s.billable_hours, 0.0);

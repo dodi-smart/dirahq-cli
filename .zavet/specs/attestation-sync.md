@@ -1,10 +1,10 @@
 ---
 title: Attestation sync and session rollups
-version: 14
+version: 15
 origin: session
 verified: false
 confidence: high
-date: 2026-12-23
+date: 2026-12-24
 paths:
   - cli/core/src/sync/batch.rs
   - cli/core/src/store.rs
@@ -15,7 +15,10 @@ paths:
   - cli/dirad/src/writer.rs
   - cli/dirad/src/chain.rs
   - cli/core/src/tokens.rs
-decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0041, DIRASH-0042, DIRASH-0043, DIRASH-0045, DIRASH-0046, DIRASH-0049, DIRASH-0052, DIRASH-0062, DIRASH-0063, DIRASH-0067, DIRASH-0081, DIRASH-0082, DIRASH-0083, DIRASH-0084]
+  - cli/dirad/src/cloud.rs
+  - cli/core/src/sync/meta.rs
+  - cli/core/src/sync/handshake.rs
+decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0041, DIRASH-0042, DIRASH-0043, DIRASH-0045, DIRASH-0046, DIRASH-0049, DIRASH-0052, DIRASH-0062, DIRASH-0063, DIRASH-0067, DIRASH-0081, DIRASH-0082, DIRASH-0083, DIRASH-0084, DIRASH-0076, DIRASH-0077, DIRASH-0079, DIRASH-0086]
 ---
 
 ## Overview
@@ -28,23 +31,43 @@ single flush window (issue #40).
 
 ## Behavior
 
-- **Contract 2.0 hash chain (DIRASH-0052).**
+- **Which cloud is sent to (DIRASH-0079).** Every sender opens
+  `dirad::cloud::Gate` first. It needs a configured URL, a linked device, and a
+  `GET /api/device/v1/meta` read in the last ten minutes that names the
+  generation the device was linked to.
+
+  | What answers | Health kind | Then |
+  |---|---|---|
+  | 404, 410, or a meta that is not one | `cloud_missing` | pause on the backoff ladder |
+  | another generation | `wrong_generation` | pause; every tick reads the meta again |
+  | a 2xx without a `SyncAck` for this batch | `transient` | the batch stays owed |
+  | `recordsMissing` above 0 | `records_missing` | the batch stays owed |
+
+  Nothing is lost in any of them. Linking to another generation blanks every
+  cursor and starts a new chain epoch (`identity::bind_device`).
+- **The signing key (DIRASH-0077, DIRASH-0086).** Batches are signed with the
+  RFC 10073 composite under the context `dira/v1/batch`. While the keychain has
+  not handed the key over, the tick records `waiting_for_key` and sends nothing.
+- **The hash chain (DIRASH-0052).**
   - **Fields.** Every attestation batch, including lineage re-sends, carries
     `seq`, `prevBatchHash` (SHA-256 of the previous acknowledged batch's JCS
     payload, `""` at seq 0) and `chainEpoch`, plus `client`.
-  - **When.** The chain is stamped before signing and advances only on a 2xx,
-    so a retry is byte-identical and a quarantined chunk does not advance it.
-  - **Reset.** `nuke` and a cloud data-epoch reset start a new epoch at seq 0.
+  - **When.** The chain is stamped before signing and advances only on an
+    acknowledgement. A retry takes the same `seq` again, with the same `batchId`
+    unless new activity joined the window. A quarantined chunk does not advance it.
+  - **Reset.** `nuke`, a changed `dataEpoch` and a new link start a new epoch at
+    seq 0.
   - **State.** Kept in `meta` as `batch_seq`, `batch_prev_hash` and
     `chain_epoch`.
-- **Contract 2.0 producer fields.**
+- **Producer fields.**
   - **`captureHealth`.** The first chunk of each flush carries spool and
     quarantine deltas since the last acknowledged report.
   - **`stats`.** Session rollups carry `stats` derived from the event log:
     tool calls by category (`dira_core::stats::tool_category`, MCP server
-    names never sent), subagents, permission prompts, and the approval wait
+    names never sent), subagents (by their start signals where the harness
+    sends them, else by the calls), permission prompts, and the approval wait
     capped at 30 min. Manual sessions carry none.
-  - **zstd.** Ingest bodies are zstd only when the last `/api/v1/meta` listed
+  - **zstd.** Ingest bodies are zstd only when the last meta listed
     it in `acceptEncodings`.
   - **Claude Code session facts.** The writer records lines added/removed,
     compactions (once each, though announced twice, DIRASH-0083) and
@@ -191,34 +214,19 @@ single flush window (issue #40).
   `idx_events_session_at`; no cross-session ordering guarantee.
 - History merging dedups by event id (ULID, the events PK) against the chunk
   slice, which also includes same-window events sitting in other chunks.
-- The flush's summary log reads the cloud's ack through
-  `dira_core::sync::parse_ingest_response`, the same parser the epoch/watermark
-  handshake uses. It is response-only and unsigned, so its fields never touch
-  the signing vector. Its `accepted`/`duplicates` are `Option`, and an absent
-  count renders `-`. The contract's `IngestAck` is NOT used here: every field
-  is `#[serde(default)]`, so it cannot tell "absent" from "zero" and turned
-  the live cloud's counter-free 202 into `accepted=0 duplicates=0` on every
-  healthy flush (issue #72).
-- Every `parse_*_response` is tolerant but never silent. An empty body is
-  `Ok(default)` (back-compat with a cloud that acks with no payload); a
-  non-empty body that won't parse returns its `serde_json::Error`. Callers on a
-  2xx report it via `dira_core::sync::warn_unreadable_body` and continue on
-  defaults; callers parsing an *error* body fall back quietly, since a proxy's
-  HTML 502 is not contract drift. Before #104 all of these were
-  `unwrap_or_default()`, so an unreadable ack dropped `dataEpoch`. A cloud
-  that had reset its durable log was indistinguishable from one that never
-  mentioned an epoch, and the re-send never fired.
-- Contract 1.6 adds four optional `SessionRollup` fields: `role`
+- `dira_core::sync::parse_ack(body, batch_id)` reads every acknowledgement and
+  refuses anything that is not one for that batch. `accepted`/`duplicates` are
+  `Option`: an absent count renders `-` in the flush log, never `0` (issue #72).
+- `SessionRollup` lineage fields, all optional: `role`
   (`orchestrator`), `parentSession`, `repos` and `workspaceRef`. They come
   from `orchestration::SessionLineage`, the one fold both `build_sessions` and
   the live registry use for partials. An orchestrator's `repoCanonical` is
-  always absent. An ordinary session omits all four, so its rollup stays
-  byte-identical to 1.5 (DIRASH-0041).
-- Contract 1.7 changes no shape. A spawner (a session that spawned from its
+  always absent. An ordinary session omits all four (DIRASH-0041).
+- A spawner (a session that spawned from its
   own repo) keeps `repoCanonical` and also sends `repos`. `role`, `repos` and
-  `workspaceRef` become authoritative: a 1.7 rollup that omits one tells the
+  `workspaceRef` are authoritative: a rollup that omits one tells the
   cloud to clear it (DIRASH-0042).
-- Contract 1.8 adds two optional `SessionRollup` fields: `trigger`
+- `SessionRollup` also has the optional `trigger`
   (`scheduled`) and `triggerName`, the slug of the Claude Desktop scheduled task
   (`[a-z0-9][a-z0-9_-]*`, at most 64 chars). The slug is sent only when it
   names an existing `~/.claude/scheduled-tasks/<slug>/` directory, never prompt
@@ -229,7 +237,7 @@ single flush window (issue #40).
   omits them clears nothing. A trigger seen by the live registry counts as a
   lineage change, so a partial ships it. `LINEAGE_RULES_VERSION` is unchanged:
   past events carry no trigger, so there is nothing to re-send.
-- Contract 2.1 (meetings) adds `AttestationBatch.meetings[]` and an
+- Meetings ride `AttestationBatch.meetings[]` and an
   optional `Interval.meetingId`. A `Meeting` is content-free (closed enums,
   times, buckets, booleans, ids, workspace refs, an HMAC series key) and is
   upserted by `(deviceId, id)` with a monotonic `version`; a retraction is a
@@ -238,15 +246,14 @@ single flush window (issue #40).
   reader still sums `humanSeconds` once. Flushes clip their work around the
   counted meetings and send no meeting slice; every meeting change is sent as a
   restatement (`dirad/src/meeting_sync.rs`) once its padded read has settled
-  (meeting end plus `2 × idle_seconds`). 2.1 also adds
-  `AttestationBatch.windows[]`: ranges the batch restates in full for its
+  (meeting end plus `2 × idle_seconds`).
+  `AttestationBatch.windows[]` are ranges the batch restates in full for its
   device. The cloud clips the device's claims in the region (windows plus the
   batch's intervals) in every workspace (cloud D-0087), and the acked-batch
   ledger (`day_intervals`) clips the same way (`clip_outside`), so signed day
   rollups keep matching the claims. A change whose read reaches a compacted
   day sends its records alone, with no window (DIRASH-0067). Sync is on
-  when meetings exist and the cloud's meta lists the `restatement-windows`
-  capability; there is no env gate.
+  when meetings exist. Every 1.x cloud applies windows, so nothing gates it.
 
 ## Invariants
 
@@ -267,9 +274,10 @@ single flush window (issue #40).
   last write. Full-history aggregation is what keeps the terminal write
   monotonic (≥ the last partial's rolling counters).
 - A retried chunk after compaction may carry slightly different rollup
-  content under the same `batch_id`; the cloud's batch-id dedup keeps the
-  first accepted version. Every version is a superset of the old
-  tail-only rollup.
+  content under the same `batch_id`. Either version is right: records are
+  upserts.
+- The batch id covers events, artifacts, intervals, and token rows with their
+  counts. A token row that grew is therefore a new batch, not a duplicate.
 - Exactly one chunk per flush carries `is_last`, and it is the final one.
   Both the artifact cursor and the partial-sent watermark hang off it, so a
   second `is_last` would advance them mid-drain.
@@ -277,11 +285,12 @@ single flush window (issue #40).
   therefore evidence of one pathological record, not of backlog size, and
   gets its own `SyncError` + `payload_too_large` health kind so it is never
   mistaken for a retryable failure.
-- A chunk the cloud rejects for its content (413, or a 4xx other than
-  401/403) five times in a row is quarantined (DIRASH-0049). The event,
+- A chunk that this device's own cloud rejects for its content (413, or 400/422
+  with a typed error) five times in a row is quarantined (DIRASH-0049). The meta
+  is read again before each rejection counts (DIRASH-0079). The event,
   artifact and token cursors advance to that chunk's high-water marks, and its
   bounds and reason are appended to the `sync_quarantine` meta list (newest
-  100 kept). Auth, schema skew, 429, 5xx and network errors never count.
+  100 kept). Nothing else ever counts, least of all a 404 or another cloud.
   Before this, one malformed row stopped the event cursor for good.
 - Event ids come from one process-wide monotonic ULID generator
   (`dira_core::model::new_event_id`), so id order is mint order. A random

@@ -14,9 +14,9 @@ The wire schema that crosses the daemon↔cloud boundary is authored **once** in
 `/contract` (because the daemon is the producer). This repo owns two derived artifacts, and
 CI fails if either is stale:
 
-1. `contract/attestation.schema.json` — emitted from the Rust types.
-2. `contract/testdata/signing-vector.json` — a deterministic Ed25519 signing fixture the
-   cloud's TS verifier must accept (byte-for-byte JCS parity).
+1. `contract/*.schema.json` — emitted from the Rust types.
+2. `contract/testdata/signing-vector.json` — the deterministic signing vectors, good and
+   bad cases, that another verifier must agree with (DIRASH-0077).
 
 The cloud lives in a **separate repo** (`dodi-smart/dirahq-cloud`) and vendors both files,
 then generates its own TS types + Zod from the schema. Never hand-edit either artifact.

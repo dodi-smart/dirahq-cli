@@ -31,8 +31,8 @@ pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// What the last acknowledged batch reported, so the next one sends deltas.
 static REPORTED: std::sync::Mutex<Option<(Counters, u64)>> = std::sync::Mutex::new(None);
 
-/// Capture health since the last acknowledged report (contract 2.0
-/// `captureHealth`), plus the snapshot to pass to [`mark_reported`] once the
+/// Capture health since the last acknowledged report
+/// (`captureHealth`), plus the snapshot to pass to [`mark_reported`] once the
 /// batch carrying it is acknowledged. Counters are per daemon process, so a
 /// restart starts the deltas over; quarantined chunks are read from `meta`.
 pub async fn pending_health(

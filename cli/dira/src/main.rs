@@ -2116,6 +2116,9 @@ async fn print_version(config: &Config) -> Result<()> {
             if let Some(reason) = &info.storage_warning {
                 println!("warning: {reason}");
             }
+            if let Some(since) = &info.device_key_waiting_since {
+                println!("note: {}", render::waiting_for_key(Some(since)));
+            }
             // Only the comparison can see this — see `store_divergence_line`.
             if let Some(line) =
                 daemon::store_divergence_line(&config.db_path, info.db_path.as_deref())

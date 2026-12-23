@@ -62,12 +62,11 @@ pub struct AppState {
     /// `Ping`/`Status` long before this resolves. Access via
     /// [`AppState::device_key`].
     ///
-    /// An `RwLock<Option<..>>` rather than the former `OnceCell` (WP-B1b): a
-    /// completed key rotation must invalidate the cache so the very next
-    /// sync/heartbeat/billing tick signs with the newly-promoted key instead
-    /// of the dead old one — a `OnceCell` can only ever be set once. See
-    /// [`AppState::invalidate_device_key`].
-    pub device_key: Arc<tokio::sync::RwLock<Option<DeviceKey>>>,
+    /// A completed key rotation invalidates it, so the next tick signs with the
+    /// new key ([`AppState::invalidate_device_key`]).
+    pub device_key: Arc<KeySlot>,
+    /// Which cloud every sender may talk to (DIRASH-0079).
+    pub cloud: crate::cloud::Gate,
     /// Writer/ticker liveness, for the watchdog supervisor (Commit 1).
     pub progress: Arc<ProgressTracker>,
     /// `false` until the background hydrate finishes replaying the recent log into
@@ -134,66 +133,129 @@ pub struct AppState {
     pub probe: Arc<Mutex<Option<crate::probe::ProbeSlot>>>,
 }
 
+/// The cached signing key, and whether it is being loaded.
+///
+/// The lock is only ever held for a field read or a swap. The keychain is asked
+/// with it free, because the answer can take until a person clicks (issue #270).
+#[derive(Default)]
+pub struct KeySlot {
+    slot: Mutex<Slot>,
+    /// Fired when a load ends, either way.
+    loaded: Notify,
+}
+
+#[derive(Default)]
+struct Slot {
+    key: Option<DeviceKey>,
+    /// The load in flight. A load that finds another number here was
+    /// invalidated and drops its result.
+    loading: Option<u64>,
+    loads: u64,
+    /// After a failed load: when to ask again. Each attempt can raise a dialog.
+    retry_at: Option<std::time::Instant>,
+}
+
+/// How long a caller waits for a load. Normally one takes milliseconds.
+const KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a refused or failed load is left alone.
+const KEY_RETRY: std::time::Duration = std::time::Duration::from_secs(300);
+/// A keychain call shorter than this is not worth telling anyone about.
+const KEY_NOTICE: Duration = Duration::seconds(3);
+
+impl KeySlot {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub fn set(&self, key: DeviceKey) {
+        self.lock().key = Some(key);
+    }
+
+    #[cfg(test)]
+    pub fn cached(&self) -> Option<DeviceKey> {
+        self.lock().key.clone()
+    }
+}
+
+/// Since when dirad has been waiting for the device key, once that is long
+/// enough to mean that a person has to answer a dialog. RFC 3339.
+pub fn device_key_waiting_since(now: OffsetDateTime) -> Option<String> {
+    dira_core::identity::keychain_waiting_since()
+        .filter(|since| now - *since >= KEY_NOTICE)
+        .map(crate::heartbeat::fmt_rfc3339)
+}
+
 impl AppState {
-    /// The device signing key, loaded on first use and cached. Returns `None`
-    /// only if loading the key fails (a logged, non-fatal condition — the device
-    /// simply can't sign/sync yet). Kept off the startup critical path so a
-    /// keychain prompt never delays control-socket readiness (Commit 2).
-    ///
-    /// Returns an owned clone (WP-B1b; `DeviceKey` is cheap to clone — see its
-    /// doc comment) rather than a borrow tied to the lock guard, so callers
-    /// don't hold the `RwLock` across their own signing/HTTP awaits.
+    /// The device signing key, loaded on first use and cached. `None` when it is
+    /// not there within a second: the keychain is waiting for the person, or
+    /// refused. The caller skips its tick; the load goes on by itself and wakes
+    /// the senders when it succeeds.
     pub async fn device_key(&self) -> Option<DeviceKey> {
-        // Fast path: already loaded.
+        let deadline = tokio::time::Instant::now() + KEY_WAIT;
+        let loaded = self.device_key.loaded.notified();
+        tokio::pin!(loaded);
+        // Registered before the slot is read, so a load that ends in between is
+        // not missed.
+        loaded.as_mut().enable();
+        let start = {
+            let mut slot = self.device_key.lock();
+            if let Some(key) = &slot.key {
+                return Some(key.clone());
+            }
+            if slot.loading.is_some() {
+                None
+            } else if slot.retry_at.is_some_and(|t| std::time::Instant::now() < t) {
+                return None;
+            } else {
+                slot.loads += 1;
+                slot.loading = Some(slot.loads);
+                Some(slot.loads)
+            }
+        };
+        if let Some(load) = start {
+            tokio::spawn(self.clone().load_device_key(load));
+        }
+        let _ = tokio::time::timeout_at(deadline, loaded).await;
+        self.device_key.lock().key.clone()
+    }
+
+    async fn load_device_key(self, load: u64) {
+        let began = std::time::Instant::now();
+        let result = dira_core::identity::load_or_create_unlinked(&self.store).await;
+        let found = result.is_ok();
         {
-            let guard = self.device_key.read().await;
-            if let Some(k) = guard.as_ref() {
-                return Some(k.clone());
+            let mut slot = self.device_key.lock();
+            if slot.loading != Some(load) {
+                return; // invalidated meanwhile
+            }
+            slot.loading = None;
+            match result {
+                Ok(key) => slot.key = Some(key),
+                Err(e) => {
+                    slot.retry_at = Some(std::time::Instant::now() + KEY_RETRY);
+                    tracing::warn!("device key: {e}. Asking again in {KEY_RETRY:?}");
+                }
             }
         }
-        // Not loaded (or just invalidated by a promoted rotation) — load under
-        // the write lock, double-checking in case another caller raced us here.
-        let mut guard = self.device_key.write().await;
-        if let Some(k) = guard.as_ref() {
-            return Some(k.clone());
-        }
-        match dira_core::identity::load_or_create_unlinked(&self.store).await {
-            Ok(k) => {
-                let out = k.clone();
-                *guard = Some(k);
-                Some(out)
-            }
-            Err(e) => {
-                tracing::warn!("device identity load failed: {e}");
-                None
-            }
+        self.device_key.loaded.notify_waiters();
+        if found && began.elapsed() >= KEY_WAIT {
+            // Every sender skipped its tick meanwhile.
+            tracing::info!("device key: available after {:?}", began.elapsed());
+            let _ = self.sync.trigger.try_send(());
+            let _ = self.knowledge_sync.trigger.try_send(());
+            self.presence_wake.notify_waiters();
         }
     }
 
-    /// Discard the cached device key so the NEXT [`AppState::device_key`] call
-    /// reloads it from the store (WP-B1b). Call this immediately after
-    /// promoting a pending rotation key (`dira_core::identity::promote_pending_key`)
-    /// so every subsequent sync/heartbeat/billing tick picks up the newly-active
-    /// key without requiring a daemon restart.
-    pub async fn invalidate_device_key(&self) {
-        *self.device_key.write().await = None;
-    }
-
-    /// The cloud-link gate every device→cloud task re-checks per tick:
-    /// `Some((cloud_url, device_id))` only when a cloud URL is configured AND
-    /// the device is linked. Re-reading both each call is the point — `dira
-    /// device link` / a config change takes effect without a daemon restart.
-    /// `task` names the caller in the read-failure log line.
-    pub async fn cloud_link(&self, task: &str) -> Option<(String, String)> {
-        let cloud_url = self.config.cloud_url.clone()?;
-        match dira_core::identity::device_id(&self.store).await {
-            Ok(Some(id)) => Some((cloud_url, id)),
-            Ok(None) => None, // not linked yet
-            Err(e) => {
-                tracing::warn!("{task}: read device_id failed: {e}");
-                None
-            }
-        }
+    /// Discard the cached device key so the next [`AppState::device_key`] call
+    /// reloads it. Call this after promoting a pending rotation key
+    /// (`dira_core::identity::promote_pending_key`).
+    pub fn invalidate_device_key(&self) {
+        let mut slot = self.device_key.lock();
+        slot.key = None;
+        slot.loading = None;
+        slot.retry_at = None;
     }
 }
 
@@ -1050,13 +1112,78 @@ mod tests {
             dira_core::identity::ENV_DEVICE_SECRET,
             second.secret_base64(),
         );
-        state.invalidate_device_key().await;
+        state.invalidate_device_key();
 
         let reloaded = state
             .device_key()
             .await
             .expect("reloads after invalidation");
         assert_eq!(reloaded.public_base64(), second.public_base64());
+    }
+
+    /// Issue #270: nobody has answered the keychain dialog. Callers get their
+    /// answer anyway, nothing holds the slot, and the key arrives by itself.
+    #[tokio::test]
+    async fn a_blocked_keychain_holds_no_lock_and_is_reported() {
+        let _lock = dira_testkit::keychain_lock().await;
+        dira_testkit::use_mock_keychain();
+        let store = dira_core::Store::open_in_memory().await.unwrap();
+        let (state, _rx, mut sync_rx, _k) = crate::build_state(store, dira_core::Config::default())
+            .await
+            .unwrap();
+        let dialog = dira_testkit::block_keychain();
+
+        let began = std::time::Instant::now();
+        let (a, b) = tokio::join!(state.device_key(), state.device_key());
+        assert!(a.is_none() && b.is_none());
+        assert!(began.elapsed() < KEY_WAIT * 3, "{:?}", began.elapsed());
+        assert_eq!(state.device_key.lock().loads, 1, "one dialog, not two");
+
+        let now = OffsetDateTime::now_utc();
+        assert_eq!(device_key_waiting_since(now), None, "too soon to bother");
+        let since = device_key_waiting_since(now + KEY_NOTICE).expect("reported");
+        assert!(since.starts_with(&now.year().to_string()));
+
+        dialog.answer();
+        tokio::time::timeout(std::time::Duration::from_secs(5), sync_rx.recv())
+            .await
+            .expect("the late key wakes the sync task");
+        assert!(state.device_key().await.is_some());
+        assert_eq!(device_key_waiting_since(now + KEY_NOTICE), None);
+    }
+
+    /// A person who clicks "Deny" must not cost the device its identity.
+    #[tokio::test]
+    async fn a_refused_keychain_never_replaces_the_key_of_a_linked_device() {
+        let _lock = dira_testkit::keychain_lock().await;
+        dira_testkit::use_mock_keychain();
+        let store = dira_core::Store::open_in_memory().await.unwrap();
+        dira_core::identity::load_or_create_unlinked(&store)
+            .await
+            .unwrap();
+        dira_core::identity::bind_device(&store, "d", dira_testkit::GENERATION)
+            .await
+            .unwrap();
+        let known = store
+            .meta_get(dira_core::identity::META_PUBKEY)
+            .await
+            .unwrap();
+        // The entry is there and cannot be read: the same as an empty one here.
+        dira_testkit::use_mock_keychain();
+        let (state, _rx, _s, _k) = crate::build_state(store.clone(), dira_core::Config::default())
+            .await
+            .unwrap();
+        assert!(state.device_key().await.is_none());
+        assert_eq!(
+            store
+                .meta_get(dira_core::identity::META_PUBKEY)
+                .await
+                .unwrap(),
+            known
+        );
+        // And it does not ask again on every tick.
+        assert!(state.device_key().await.is_none());
+        assert_eq!(state.device_key.lock().loads, 1);
     }
 
     const IDLE: Duration = Duration::minutes(5);

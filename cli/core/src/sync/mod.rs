@@ -9,6 +9,7 @@ pub mod handshake;
 pub mod health;
 pub mod knowledge;
 pub mod meetings;
+pub mod meta;
 pub mod ratelimit;
 
 pub use batch::{
@@ -20,9 +21,63 @@ pub use billing::{
     parse_billing_summary_response, BillingSummary, CachedBillingSummary, META_BILLING_SUMMARY,
 };
 pub use drift::{body_head, warn_unreadable_body};
-pub use handshake::{parse_ingest_response, IngestResponse, SyncBlock};
+pub use handshake::parse_ack;
 pub use health::{parse_sync_health, SyncHealth, META_SYNC_HEALTH};
 pub use ratelimit::{parse_retry_after_body, parse_retry_after_secs, Backoff};
+
+/// `meta` key: how far meeting changes are acknowledged.
+pub const META_MEETING_CURSOR: &str = "meeting_cursor";
+
+/// This build and platform, read once per process. The channel comes from the
+/// config at first use; a later `update.channel` change shows from the next start.
+pub fn client_info() -> dira_contract::ClientInfo {
+    static CLIENT: std::sync::OnceLock<dira_contract::ClientInfo> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let channel = crate::Config::load()
+                .ok()
+                .and_then(|c| c.update.channel)
+                .or_else(|| {
+                    let pre = env!("CARGO_PKG_VERSION").contains('-');
+                    Some(if pre { "prerelease" } else { "stable" }.to_string())
+                });
+            dira_contract::ClientInfo {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                channel,
+                os: std::env::consts::OS.to_string(),
+                arch: std::env::consts::ARCH.to_string(),
+            }
+        })
+        .clone()
+}
+
+/// Forget everything a cloud acknowledged, so all this device holds goes out
+/// again: to another cloud after a new link, or to the same one after it lost
+/// data ([`dira_contract::SyncAck::data_epoch`]). Receivers upsert, so it never
+/// counts twice. The batch chain is the caller's.
+pub async fn forget_acknowledgements(store: &crate::Store) -> Result<(), crate::Error> {
+    use knowledge::*;
+    store
+        .meta_set_many(&[
+            (META_SYNC_CURSOR, ""),
+            (META_ARTIFACTS_CURSOR, ""),
+            (META_TOKEN_CURSOR, ""),
+            (META_MEETING_CURSOR, "0"),
+            (META_CLOUD_WATERMARK, ""),
+            (META_LAST_EPOCH, ""),
+            (META_KNOWLEDGE_DECISION_CURSOR, ""),
+            (META_KNOWLEDGE_SPEC_CURSOR, ""),
+            (META_KNOWLEDGE_TRAILER_CURSOR, ""),
+            (META_KNOWLEDGE_GUARD_CURSOR, ""),
+        ])
+        .await?;
+    // Per-repo snapshots: acknowledged loop lints (DIRASH-0070), and when the
+    // coverage counts were last sent.
+    for prefix in [META_KNOWLEDGE_LOOP_LINT_PREFIX, META_KNOWLEDGE_STATS_PREFIX] {
+        store.meta_delete_prefix(prefix).await?;
+    }
+    Ok(())
+}
 
 /// `meta` key: the last event id confirmed-synced to the cloud. The window for a
 /// flush is `(cursor, max_event_id]`. Lives here (rather than in the daemon) so
@@ -51,7 +106,7 @@ pub const META_TOKEN_CURSOR: &str = "sync_cursor_token_rowid";
 /// `meta` key: JSON list of ingest chunks the cloud kept rejecting, which the
 /// daemon stepped past (DIRASH-0049). Read by `dira doctor`.
 pub const META_SYNC_QUARANTINE: &str = "sync_quarantine";
-/// `meta` keys for the contract 2.0 batch hash chain (DIRASH-0052): the next
+/// `meta` keys for the batch hash chain (DIRASH-0052): the next
 /// batch's `seq`, the previous acknowledged batch's hash, and the epoch.
 pub const META_BATCH_SEQ: &str = "batch_seq";
 pub const META_BATCH_PREV_HASH: &str = "batch_prev_hash";

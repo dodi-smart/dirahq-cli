@@ -278,8 +278,7 @@ impl SessionLineage {
 
     /// Sorted repos, for an orchestrator and for a spawner (a run head that
     /// keeps its own repo but may reach into others). A session that spawned
-    /// nothing leaves it absent, so its rollup stays byte-identical to a
-    /// pre-1.6 one.
+    /// nothing leaves it absent.
     pub fn repos_touched(&self) -> Option<Vec<String>> {
         ((self.orchestrator || self.spawned) && !self.repos.is_empty())
             .then(|| self.repos.iter().cloned().collect())

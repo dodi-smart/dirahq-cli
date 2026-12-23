@@ -17,7 +17,6 @@ use dira_contract::{
     KnowledgeBatch, KnowledgeCheck, KnowledgeDecision, KnowledgeGuardEvent, KnowledgeLink,
     KnowledgeLoopLint, KnowledgeRepoStats, KnowledgeSpec, KnowledgeTrailerRef,
 };
-use serde::Deserialize;
 
 /// `meta` key: highest `zavet_decisions.touched_seq` confirmed-synced.
 pub const META_KNOWLEDGE_DECISION_CURSOR: &str = "knowledge_cursor_decision_seq";
@@ -388,54 +387,6 @@ pub fn build_knowledge_batches(
     chunks
 }
 
-/// The knowledge endpoint's response `sync` block (unsigned, response-only,
-/// tolerant — mirrors [`super::handshake::SyncBlock`] with the channel's own
-/// watermark name).
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KnowledgeSyncBlock {
-    /// Cloud's persisted knowledge watermark for this device. Advisory.
-    #[serde(default)]
-    pub knowledge_synced_id: Option<String>,
-    /// Opaque token that changes when the cloud's data was reset.
-    #[serde(default)]
-    pub data_epoch: Option<String>,
-}
-
-/// Tolerantly-parsed `POST /api/v1/knowledge` response body (2xx or 4xx).
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct KnowledgeResponse {
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
-    pub batch_id: String,
-    /// Stable machine code on errors, e.g. `knowledge_disabled`,
-    /// `content_not_allowed`, `unknown_device`, `bad_signature`.
-    #[serde(default)]
-    pub error: String,
-    #[serde(default)]
-    pub accepted: u64,
-    #[serde(default)]
-    pub duplicates: u64,
-    #[serde(default)]
-    pub sync: KnowledgeSyncBlock,
-}
-
-/// Parse a knowledge response body.
-///
-/// An empty body stays `Ok(default)`; a non-empty one that won't parse returns
-/// its error so the caller can decide. On a 2xx that is drift worth warning
-/// about — an all-default response drops the `dataEpoch` the reset handshake
-/// rides on. On an error body it usually isn't, and the caller falls back
-/// quietly. See [`super::drift`] (#104).
-pub fn parse_knowledge_response(body: &str) -> Result<KnowledgeResponse, serde_json::Error> {
-    if body.trim().is_empty() {
-        return Ok(KnowledgeResponse::default());
-    }
-    serde_json::from_str(body)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,38 +606,6 @@ mod tests {
         .unwrap();
         let json = serde_json::to_string(&chunk.batch).unwrap();
         assert!(json.contains("secret prose"));
-    }
-
-    #[test]
-    fn knowledge_response_parses_tolerantly() {
-        let r = parse_knowledge_response(
-            r#"{"status":"accepted","batchId":"01K","accepted":3,"duplicates":1,
-                "sync":{"knowledgeSyncedId":"01X","dataEpoch":"ep-2"}}"#,
-        )
-        .unwrap();
-        assert_eq!(r.status, "accepted");
-        assert_eq!(r.accepted, 3);
-        assert_eq!(r.sync.data_epoch.as_deref(), Some("ep-2"));
-        let empty = parse_knowledge_response("").expect("an empty body stays OK");
-        assert!(empty.error.is_empty());
-        let err = parse_knowledge_response(r#"{"error":"content_not_allowed"}"#).unwrap();
-        assert_eq!(err.error, "content_not_allowed");
-    }
-
-    /// #104: a non-empty body the contract can't read reports its error rather
-    /// than collapsing to all-default. The 2xx caller warns on it; the error-body
-    /// caller deliberately falls back quietly (a proxy's HTML is not drift).
-    #[test]
-    fn a_drifted_knowledge_body_reports_an_error() {
-        assert!(parse_knowledge_response(r#"{"accepted":"three"}"#).is_err());
-        assert!(parse_knowledge_response("<html>502 Bad Gateway</html>").is_err());
-        assert!(
-            parse_knowledge_response("<html>502</html>")
-                .unwrap_or_default()
-                .error
-                .is_empty(),
-            "the error-body caller's quiet fallback still yields a usable default"
-        );
     }
 
     // -- source-backed specs ---------------------------------------------------

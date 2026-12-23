@@ -211,7 +211,11 @@ async fn resync_cursor(state: &AppState, from: Option<String>) -> Response {
     // rowid cursors, so rewinding the event cursor alone would leave them put),
     // and meetings: the re-sent work is clipped around them, so they must follow.
     if from.is_none() {
-        if let Err(e) = state.store.meta_set("meeting_cursor", "0").await {
+        if let Err(e) = state
+            .store
+            .meta_set(dira_core::sync::META_MEETING_CURSOR, "0")
+            .await
+        {
             return Response::Error {
                 message: format!("resync failed (reset meeting cursor): {e}"),
             };
@@ -297,6 +301,9 @@ fn daemon_info(state: &AppState) -> Response {
         storage_warning: dira_core::config::unanchored_store_warning(
             &state.config.db_path,
             dira_core::config::project_dirs().is_some(),
+        ),
+        device_key_waiting_since: crate::state::device_key_waiting_since(
+            time::OffsetDateTime::now_utc(),
         ),
     }
 }
@@ -739,6 +746,9 @@ async fn status(state: &AppState) -> Response {
             .and_then(|j| dira_core::sync::parse_sync_health(&j))
             .unwrap_or_default();
         Some(SyncHealthView {
+            device_key_waiting_since: crate::state::device_key_waiting_since(
+                time::OffsetDateTime::now_utc(),
+            ),
             last_attempt_at: persisted.last_attempt_at,
             last_success_at: persisted.last_success_at,
             last_error_kind: persisted.last_error_kind,

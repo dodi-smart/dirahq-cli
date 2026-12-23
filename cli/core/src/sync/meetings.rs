@@ -1,4 +1,4 @@
-//! Meetings on the wire (contract 2.1, DIRASH-0062, DIRASH-0063).
+//! Meetings on the wire (DIRASH-0062, DIRASH-0063).
 //!
 //! A meeting is a span with no events, so its time cannot ride the event-id
 //! flush chunks. Two paths carry it:
@@ -166,8 +166,7 @@ pub fn dominant_identity(events: &[RawEvent]) -> String {
         .unwrap_or_default()
 }
 
-/// Build one restatement batch for `window` (DIRASH-0063, contract 2.1
-/// `windows`). `events` must be EVERY stored event with `at` in
+/// Build one restatement batch for `window` (DIRASH-0063). `events` must be EVERY stored event with `at` in
 /// `[window.start - idle, window.end + idle)`, read by time; `counted` the
 /// recorded or confirmed meetings overlapping that padded range; `records` the
 /// changed meeting records this batch reports. A meeting slice takes the

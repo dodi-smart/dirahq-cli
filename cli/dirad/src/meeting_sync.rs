@@ -1,17 +1,9 @@
-//! Send meeting changes as restatement batches (contract 2.1, DIRASH-0063,
-//! DIRASH-0067).
+//! Send meeting changes as restatement batches (DIRASH-0063, DIRASH-0067).
 //!
-//! On whenever there are meetings AND the cloud advertises
-//! [`dira_contract::CAPABILITY_RESTATEMENT_WINDOWS`] in `GET /api/v1/meta`:
-//! it applies `windows` to the device's claims in EVERY workspace
-//! (dodi-smart/dirahq-cloud#310, cloud D-0087), so a restatement whose meeting
-//! and surrounding work route to different workspaces leaves no stale claim
-//! behind (accounting review H1). An older cloud replaces claims per workspace
-//! and would bill a restated minute twice, so against one nothing here runs:
-//! flushes are not clipped, no restatement is sent, and changes wait. While the
-//! capability is missing, the step re-reads the meta at most hourly, so a cloud
-//! deploy turns sync on without a daemon restart. The capability is also the
-//! kill switch: a cloud that drops it turns sync off.
+//! On whenever there are meetings. Every 1.x cloud applies `windows` to the
+//! device's claims in every workspace (DIRASH-0076), so a restatement whose
+//! meeting and surrounding work route to different workspaces leaves no stale
+//! claim behind.
 //!
 //! Meetings only exist once `modules.meetings` has been on. Turning the module
 //! off stops detection, not sync: a meeting already on the cloud keeps flushes
@@ -52,6 +44,7 @@
 //! prefix of changes. Rejections keep their own streak, and the step runs on
 //! its own backoff: it never fails or delays a flush.
 
+use crate::cloud::{self, Link};
 use crate::state::AppState;
 use crate::sync::{post_chained, SyncError, SYNC_BACKOFF};
 use dira_contract::{
@@ -64,29 +57,8 @@ use std::sync::Mutex;
 use std::time::{Duration as StdDuration, Instant};
 use time::{Duration, OffsetDateTime};
 
-const META_MEETING_CURSOR: &str = "meeting_cursor";
+use dira_core::sync::META_MEETING_CURSOR;
 const META_MEETING_STREAK: &str = "meeting_poison";
-
-/// Whether the cloud advertised [`dira_contract::CAPABILITY_RESTATEMENT_WINDOWS`]
-/// at the last meta handshake. False until one says so.
-static CLOUD_RESTATES_WINDOWS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// When the step last re-read the cloud's meta while the capability was missing.
-static LAST_CAPABILITY_CHECK: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// How often a step re-reads the meta while the capability is missing.
-const CAPABILITY_RECHECK: StdDuration = StdDuration::from_secs(3600);
-
-/// Record the handshake's answer (`sync::check_schema_handshake`).
-pub(crate) fn set_cloud_restates_windows(on: bool) {
-    CLOUD_RESTATES_WINDOWS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether meetings ride the wire: the cloud applies windows everywhere.
-pub(crate) fn cloud_restates_windows() -> bool {
-    CLOUD_RESTATES_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
-}
 
 /// Raw events this far back may no longer be summed into the device's day
 /// ledger (`Store::prune_day_rollups` keeps 40 days); a restatement that far
@@ -94,13 +66,8 @@ pub(crate) fn cloud_restates_windows() -> bool {
 const LEDGER_DAYS: i64 = 39;
 
 /// The earliest instant compaction must keep raw events for: the padded read
-/// start of the oldest meeting change not yet sent. `None` when nothing waits,
-/// or when the cloud cannot take restatements (holding compaction for a cloud
-/// that may never advertise would grow the event log without bound).
+/// start of the oldest meeting change not yet sent. `None` when nothing waits.
 pub(crate) async fn compaction_floor(state: &AppState, idle: Duration) -> Option<OffsetDateTime> {
-    if !cloud_restates_windows() {
-        return None;
-    }
     let after = cursor(state).await;
     let changed = state.store.meetings_changed_after(after).await.ok()?;
     changed
@@ -122,8 +89,6 @@ async fn cursor(state: &AppState) -> i64 {
 }
 
 /// How many meeting changes are waiting: the flush gate's cheap check.
-/// Counted whatever the cloud can take, so an idle flush still reaches
-/// [`step_paced`], which re-reads the meta while the capability is missing.
 pub(crate) async fn pending(state: &AppState) -> i64 {
     let after = cursor(state).await;
     state
@@ -166,9 +131,6 @@ pub(crate) async fn counted_for_flush(
     events: &[dira_core::model::RawEvent],
     idle: Duration,
 ) -> Result<Vec<CountedMeeting>, SyncError> {
-    if !cloud_restates_windows() {
-        return Ok(Vec::new());
-    }
     let (Some(lo), Some(hi)) = (
         events.iter().map(|e| e.at).min(),
         events.iter().map(|e| e.at).max(),
@@ -237,15 +199,6 @@ fn groups(changed: &[StoredMeeting], idle: Duration) -> Vec<Vec<&StoredMeeting>>
     gs
 }
 
-/// Whether `err` (with `status`) is about the batch's bytes, so repeating it
-/// cannot help: the same test the flush applies (DIRASH-0049).
-fn content_rejection(err: &SyncError, status: Option<reqwest::StatusCode>) -> bool {
-    matches!(err, SyncError::PayloadTooLarge(_))
-        || (matches!(err, SyncError::Fatal(_))
-            && status
-                .is_some_and(|s| s.is_client_error() && s.as_u16() != 401 && s.as_u16() != 403))
-}
-
 /// The step's own backoff: a failing restatement slows only itself.
 static NOT_BEFORE: Mutex<Option<(Instant, StdDuration)>> = Mutex::new(None);
 
@@ -255,28 +208,8 @@ pub(crate) async fn step_paced(
     state: &AppState,
     device_key: &DeviceKey,
     client: &reqwest::Client,
-    cloud_url: &str,
-    device_id: &str,
+    link: &Link,
 ) {
-    if !cloud_restates_windows() {
-        let due = LAST_CAPABILITY_CHECK
-            .lock()
-            .ok()
-            .map(|mut g| {
-                let due = g.is_none_or(|t| t.elapsed() >= CAPABILITY_RECHECK);
-                if due {
-                    *g = Some(Instant::now());
-                }
-                due
-            })
-            .unwrap_or(false);
-        if due {
-            crate::sync::check_schema_handshake(client, Some(cloud_url)).await;
-        }
-        if !cloud_restates_windows() {
-            return;
-        }
-    }
     let backing_off = NOT_BEFORE
         .lock()
         .ok()
@@ -285,7 +218,7 @@ pub(crate) async fn step_paced(
     if backing_off {
         return;
     }
-    match step(state, device_key, client, cloud_url, device_id).await {
+    match step(state, device_key, client, link).await {
         Ok(_) => {
             if let Ok(mut g) = NOT_BEFORE.lock() {
                 *g = None;
@@ -306,10 +239,7 @@ pub(crate) async fn step_paced(
             if let Ok(mut g) = NOT_BEFORE.lock() {
                 *g = Some((Instant::now() + wait, wait));
             }
-            tracing::warn!(
-                "meetings: restatement failed, retrying in {wait:?}: {}",
-                crate::sync::describe(&e)
-            );
+            tracing::warn!("meetings: restatement failed, retrying in {wait:?}: {e}");
         }
     }
 }
@@ -320,8 +250,7 @@ async fn step(
     state: &AppState,
     device_key: &DeviceKey,
     client: &reqwest::Client,
-    cloud_url: &str,
-    device_id: &str,
+    link: &Link,
 ) -> Result<usize, SyncError> {
     let after = cursor(state).await;
     let changed = state
@@ -334,7 +263,6 @@ async fn step(
     }
     let idle = state.config.idle();
     let now = OffsetDateTime::now_utc();
-    let url = format!("{}/api/v1/ingest", cloud_url.trim_end_matches('/'));
     let mut chain = crate::chain::Chain::load(&state.store).await;
     let mut done: std::collections::BTreeSet<i64> = Default::default();
     let mut sent = 0usize;
@@ -366,7 +294,7 @@ async fn step(
         let batch = if compacted || lo - idle < now - Duration::days(LEDGER_DAYS) {
             // The raw events are gone: restating would delete what the cloud
             // rightly holds (see the module doc). Report the records only.
-            build_meeting_records(records, device_id, hi, now)
+            build_meeting_records(records, &link.device_id, hi, now)
         } else {
             let events = state
                 .store
@@ -385,44 +313,35 @@ async fn step(
                 (lo, hi),
                 &counted_meetings,
                 records,
-                device_id,
+                &link.device_id,
                 &fallback,
                 idle,
                 now,
             )
         };
-        match post_chained(
-            state, device_key, client, &url, device_id, &mut chain, batch,
-        )
-        .await
-        {
+        match post_chained(state, device_key, client, link, &mut chain, batch).await {
             Ok(_) => {
                 let _ = state.store.meta_set(META_MEETING_STREAK, "").await;
                 done.extend(seqs);
                 sent += 1;
             }
-            Err((err, status)) => {
+            Err(err) => {
                 let bounds = crate::quarantine::ChunkBounds {
                     event_cursor: Some(format!("meetings@{}", seqs.iter().max().unwrap_or(&0))),
                     artifact_rowid: None,
                     token_rowid: None,
                 };
-                if content_rejection(&err, status)
-                    && crate::quarantine::note_rejection_on(
-                        &state.store,
-                        META_MEETING_STREAK,
-                        &bounds,
-                        &crate::sync::describe(&err),
-                    )
-                    .await
-                    .is_some()
-                {
-                    tracing::warn!(
-                        "meetings: the cloud kept rejecting a restatement; quarantined it (see `dira doctor`)"
-                    );
-                    done.extend(seqs);
-                    continue;
-                }
+                let err = match cloud::set_aside(state, META_MEETING_STREAK, &bounds, &err).await {
+                    Ok(true) => {
+                        tracing::warn!(
+                            "meetings: the cloud kept rejecting a restatement; quarantined it (see `dira doctor`)"
+                        );
+                        done.extend(seqs);
+                        continue;
+                    }
+                    Ok(false) => err,
+                    Err(doubt) => doubt,
+                };
                 failure = Some(err);
                 break;
             }
@@ -541,23 +460,5 @@ mod tests {
                 .state,
             WireState::Retracted
         );
-    }
-
-    #[test]
-    fn content_rejections_match_the_flush_rule() {
-        let fatal = || SyncError::Fatal("x".into());
-        assert!(content_rejection(
-            &fatal(),
-            Some(reqwest::StatusCode::UNPROCESSABLE_ENTITY)
-        ));
-        assert!(!content_rejection(
-            &fatal(),
-            Some(reqwest::StatusCode::UNAUTHORIZED)
-        ));
-        assert!(!content_rejection(
-            &fatal(),
-            Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR)
-        ));
-        assert!(!content_rejection(&fatal(), None));
     }
 }

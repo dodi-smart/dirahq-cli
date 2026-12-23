@@ -2255,11 +2255,33 @@ fn writer_health_line(h: &dira_core::protocol::WriterHealthView, detailed: bool)
 /// skipped-with-zero-failures case; any OTHER combination (a real failure
 /// kind, or `consecutive_failures > 0`) still renders as before.
 fn sync_health_line(h: &dira_core::protocol::SyncHealthView) -> Option<String> {
+    if let Some(since) = &h.device_key_waiting_since {
+        return Some(format!("sync: {}", waiting_for_key(Some(since))));
+    }
     health_line(
         h.consecutive_failures,
         h.last_error_kind.as_deref(),
         h.backoff_secs,
     )
+}
+
+/// What to say while dirad waits for the OS keychain (issue #270): since when,
+/// what to click, and that it costs nothing to be late.
+pub(crate) fn waiting_for_key(since: Option<&str>) -> String {
+    let since = since
+        .and_then(|s| OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok())
+        .map(|t| {
+            let t = t.to_offset(time::UtcOffset::current_local_offset().unwrap_or(t.offset()));
+            format!(" since {:02}:{:02}", t.hour(), t.minute())
+        })
+        .unwrap_or_default();
+    let click = if cfg!(target_os = "macos") {
+        "Find the dialog that says dirad wants to use the keychain, enter your login password and \
+         click \"Always Allow\". It can be behind other windows"
+    } else {
+        "Unlock your keyring if your desktop asks for it. The dialog can be behind other windows"
+    };
+    format!("waiting for the device key{since}. {click}. Nothing is lost meanwhile")
 }
 
 /// One human-readable line about sync health, or `None` when there is nothing
@@ -2283,6 +2305,32 @@ pub(crate) fn health_line(
 ) -> Option<String> {
     if consecutive_failures == 0 && matches!(last_error_kind, None | Some("skipped")) {
         return None;
+    }
+    match last_error_kind {
+        Some("waiting_for_key") => return Some(format!("sync: {}", waiting_for_key(None))),
+        Some("key_unreadable") => {
+            return Some(
+                "sync: paused, the device key could not be read from the keychain. Nothing is \
+                 lost. Unlock it and allow dirad to read the key; dirad asks again within 5 minutes"
+                    .into(),
+            )
+        }
+        Some("cloud_missing") => {
+            return Some(
+                "sync: paused, nothing at the cloud address answers as a dira 1.x cloud. Nothing \
+                 is lost, and sync resumes by itself when it is back"
+                    .into(),
+            )
+        }
+        Some("wrong_generation") => {
+            return Some(
+                "sync: paused, the cloud address now belongs to another dira cloud than the one \
+                 this device is linked to. Nothing is lost. Sync resumes when the right one is \
+                 back; `dira device link` links to this one instead"
+                    .into(),
+            )
+        }
+        _ => {}
     }
     let mut line = format!("sync: {consecutive_failures} consecutive failure(s)");
     if let Some(kind) = last_error_kind {
@@ -3065,6 +3113,7 @@ mod tests {
 
     fn sync_health(kind: Option<&str>, consecutive_failures: u32) -> SyncHealthView {
         SyncHealthView {
+            device_key_waiting_since: None,
             last_attempt_at: Some("2026-07-09T10:00:00Z".into()),
             last_error_kind: kind.map(str::to_string),
             consecutive_failures,
@@ -3083,6 +3132,33 @@ mod tests {
     #[test]
     fn sync_health_line_is_quiet_when_fully_healthy() {
         assert_eq!(sync_health_line(&sync_health(None, 0)), None);
+    }
+
+    #[test]
+    fn a_paused_sync_says_why_and_that_nothing_is_lost() {
+        for (kind, says) in [
+            ("cloud_missing", "resumes by itself"),
+            ("wrong_generation", "dira device link"),
+            ("waiting_for_key", "waiting for the device key"),
+            ("key_unreadable", "allow dirad"),
+        ] {
+            let line = sync_health_line(&sync_health(Some(kind), 2)).unwrap();
+            assert!(line.contains(says), "{line}");
+            assert!(line.contains("Nothing is lost"), "{line}");
+        }
+    }
+
+    /// Issue #270: the last recorded flush was fine, and dirad is stuck now.
+    #[test]
+    fn a_wait_for_the_keychain_shows_over_an_old_success() {
+        let mut h = sync_health(None, 0);
+        h.device_key_waiting_since = Some("2026-12-24T09:05:00Z".into());
+        let line = sync_health_line(&h).expect("not silent");
+        assert!(line.contains("waiting for the device key since "), "{line}");
+        assert!(line.contains(":05"), "{line}");
+        if cfg!(target_os = "macos") {
+            assert!(line.contains("Always Allow"), "{line}");
+        }
     }
 
     #[test]

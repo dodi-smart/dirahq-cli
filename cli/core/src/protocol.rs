@@ -402,6 +402,11 @@ pub enum Response {
         /// plainly healthy.
         #[serde(default)]
         storage_warning: Option<String>,
+        /// Since when the daemon has been waiting for the OS keychain to hand
+        /// over the device key (RFC 3339), or `None`. Until someone answers the
+        /// dialog nothing can be signed, so nothing syncs (issue #270).
+        #[serde(default)]
+        device_key_waiting_since: Option<String>,
     },
     /// `ZavetStatus`. Boxed like `Status` to keep small arms small.
     ZavetStatus(Box<ZavetStatusView>),
@@ -737,6 +742,9 @@ pub struct WriterHealthView {
 /// daemon that has never yet attempted a flush) still renders sensibly.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SyncHealthView {
+    /// As `DaemonInfo`'s field of the same name.
+    #[serde(default)]
+    pub device_key_waiting_since: Option<String>,
     /// RFC 3339 timestamp of the most recent flush attempt, or `None` before
     /// the first one.
     pub last_attempt_at: Option<String>,
@@ -1442,6 +1450,7 @@ mod tests {
                 unattributed_token_rows: 142,
             }),
             sync_health: Some(SyncHealthView {
+                device_key_waiting_since: None,
                 last_attempt_at: Some("2026-07-09T10:00:00Z".into()),
                 last_success_at: Some("2026-07-09T09:55:00Z".into()),
                 last_error_kind: None,

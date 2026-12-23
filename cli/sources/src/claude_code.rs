@@ -130,7 +130,7 @@ pub fn normalize(hook: &ClaudeHook) -> Option<Normalized> {
     })
 }
 
-/// Contract 2.0 counts for one hook (DIRASH-0052), read from the tool input
+/// Counts for one hook (DIRASH-0052), read from the tool input
 /// that is then dropped. Only `PreToolUse` is counted, so a call is never
 /// counted twice: lines a file tool adds and removes (an `Edit` replaces
 /// `old_string`'s lines with `new_string`'s), and a hash of the file it names.

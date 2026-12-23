@@ -7,8 +7,9 @@ pub use old_store::{create_old_store, store_files, StoreFiles};
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::Router;
+use dira_contract::routes;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -43,18 +44,51 @@ impl MockResp {
     }
 }
 
+/// The generation [`MockCloud`] has, and the one tests link their device to.
+pub const GENERATION: &str = "g1";
+
+/// The answer to an accepted batch. `$BATCH` becomes the batch id of the request
+/// it answers, as the contract asks.
+pub const ACK: &str = r#"{"batchId":"$BATCH","recordsMissing":0}"#;
+
+/// What `GET /api/device/v1/meta` answers for a cloud of this `generation`.
+pub fn meta(generation: &str) -> MockResp {
+    MockResp::ok(format!(
+        r#"{{"generation":"{generation}","schemaVersion":"1.0.0","minSchemaVersion":"1.0.0"}}"#
+    ))
+}
+
 type Queue = Arc<Mutex<VecDeque<MockResp>>>;
 
 /// A minimal mock cloud bound to an OS-assigned loopback port. Recorded
 /// request bodies are kept per-path so a test can assert on what was sent
 /// (e.g. that a retry reused the identical rotation envelope). Each registered
-/// path serves a FIFO queue of canned responses; once a queue drains it falls
-/// back to `200 {}`, harmless for the rare extra call a background task makes
-/// beyond what a test scripted.
+/// path serves a FIFO queue of canned responses. Once a queue drains it falls
+/// back to a well-behaved cloud: [`ACK`] for a batch, `200 {}` for the rest.
+///
+/// The meta route is always there. It answers [`GENERATION`] until
+/// [`MockCloud::set_meta`] says otherwise. A path nobody registered is a 404.
 pub struct MockCloud {
     base_url: String,
     routes: HashMap<&'static str, Queue>,
     recorded: HashMap<&'static str, Arc<Mutex<Vec<String>>>>,
+    meta: Arc<Mutex<MockResp>>,
+    meta_reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// The `payload.batchId` of a request body, if it has one.
+fn batch_id(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    Some(v["payload"]["batchId"].as_str()?.to_string())
+}
+
+fn respond(resp: MockResp, batch: Option<String>) -> Response {
+    let mut builder = Response::builder().status(StatusCode::from_u16(resp.status).unwrap());
+    for (k, v) in &resp.headers {
+        builder = builder.header(k.as_str(), v.as_str());
+    }
+    let body = resp.body.replace("$BATCH", &batch.unwrap_or_default());
+    builder.body(axum::body::Body::from(body)).unwrap()
 }
 
 impl MockCloud {
@@ -62,7 +96,16 @@ impl MockCloud {
     pub async fn start(paths: &[&'static str]) -> Self {
         let mut routes = HashMap::new();
         let mut recorded = HashMap::new();
-        let mut router = Router::new();
+        let meta = Arc::new(Mutex::new(meta(GENERATION)));
+        let meta_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (m, reads) = (meta.clone(), meta_reads.clone());
+        let mut router = Router::new().route(
+            routes::META,
+            get(move || async move {
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                respond(m.lock().unwrap().clone(), None)
+            }),
+        );
         for &path in paths {
             let q: Queue = Arc::new(Mutex::new(VecDeque::new()));
             let rec: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -77,17 +120,11 @@ impl MockCloud {
                         rec.lock()
                             .unwrap()
                             .push(String::from_utf8_lossy(&body).to_string());
-                        let resp = q
-                            .lock()
-                            .unwrap()
-                            .pop_front()
-                            .unwrap_or_else(|| MockResp::ok("{}"));
-                        let mut builder =
-                            Response::builder().status(StatusCode::from_u16(resp.status).unwrap());
-                        for (k, v) in &resp.headers {
-                            builder = builder.header(k.as_str(), v.as_str());
-                        }
-                        builder.body(axum::body::Body::from(resp.body)).unwrap()
+                        let batch = batch_id(&body);
+                        let resp = q.lock().unwrap().pop_front().unwrap_or_else(|| {
+                            MockResp::ok(if batch.is_some() { ACK } else { "{}" })
+                        });
+                        respond(resp, batch)
                     }
                 }),
             );
@@ -103,7 +140,19 @@ impl MockCloud {
             base_url: format!("http://{addr}"),
             routes,
             recorded,
+            meta,
+            meta_reads,
         }
+    }
+
+    /// Change what the meta route answers from now on: another cloud, or none.
+    pub fn set_meta(&self, resp: MockResp) {
+        *self.meta.lock().unwrap() = resp;
+    }
+
+    /// How often the meta was read.
+    pub fn meta_reads(&self) -> usize {
+        self.meta_reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn base_url(&self) -> &str {
@@ -146,6 +195,71 @@ pub fn use_mock_keychain() {
         let _ = keyring::Entry::store_status();
     });
     keyring_core::set_default_store(keyring_core::mock::Store::new().unwrap());
+}
+
+/// A keychain that does not answer until [`BlockedKeychain::answer`]: the system
+/// dialog nobody has clicked. Install it with [`block_keychain`].
+#[derive(Debug)]
+pub struct BlockedKeychain {
+    open: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl BlockedKeychain {
+    /// The person clicks "Always Allow".
+    pub fn answer(&self) {
+        *self.open.0.lock().unwrap() = true;
+        self.open.1.notify_all();
+    }
+}
+
+/// Dropped by a test that ends early: let the waiting threads go.
+impl Drop for BlockedKeychain {
+    fn drop(&mut self) {
+        self.answer();
+    }
+}
+
+struct Gated {
+    inner: Arc<keyring_core::CredentialStore>,
+    open: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl keyring_core::api::CredentialStoreApi for Gated {
+    fn vendor(&self) -> String {
+        "dira-testkit".into()
+    }
+    fn id(&self) -> String {
+        "gated".into()
+    }
+    /// Every operation builds its entry first, so waiting here blocks them all.
+    fn build(
+        &self,
+        service: &str,
+        user: &str,
+        modifiers: Option<&HashMap<&str, &str>>,
+    ) -> keyring_core::Result<keyring_core::Entry> {
+        let (open, changed) = &*self.open;
+        let mut open = open.lock().unwrap();
+        while !*open {
+            open = changed.wait(open).unwrap();
+        }
+        self.inner.build(service, user, modifiers)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Make the current mock keychain wait for a person. Call it after
+/// [`use_mock_keychain`] and with [`keychain_lock`] held.
+pub fn block_keychain() -> BlockedKeychain {
+    let inner = keyring_core::get_default_store().expect("use_mock_keychain first");
+    let open = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    keyring_core::set_default_store(Arc::new(Gated {
+        inner,
+        open: open.clone(),
+    }));
+    BlockedKeychain { open }
 }
 
 /// Serializes every test that touches the shared mock keychain (see

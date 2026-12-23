@@ -4,11 +4,13 @@
 //! runs `dira device link --code <code>`, and this command claims it. We:
 //!
 //! 1. resolve the cloud base URL (config / `DIRA_CLOUD_URL`);
-//! 2. load-or-create the device keypair via [`dira_core::identity`] (the secret
-//!    lives in the OS keychain; only the pubkey + a client nonce leave the
+//! 2. read which cloud answers there (`GET /api/device/v1/meta`), so nothing is
+//!    ever claimed from one that does not speak this contract;
+//! 3. load-or-create the device keypair via [`dira_core::identity`] (the secret
+//!    lives in the OS keychain; only the public key + a client nonce leave the
 //!    machine — never a client-chosen device id);
-//! 3. `POST /api/v1/devices/claim` with `{ code, ed25519Pubkey, label,
-//!    clientNonce }` and persist **only** the `deviceId` the cloud returns.
+//! 4. `POST /api/device/v1/claim` a [`ClaimEnvelope`] signed by that key, and
+//!    persist **only** the `deviceId` and `generation` the cloud returns.
 //!
 //! Headless runtimes use `dira device link --runner-token` (or the
 //! `DIRA_RUNNER_TOKEN` env) instead of a one-time code: same endpoint, same
@@ -38,13 +40,17 @@
 
 use crate::client;
 use anyhow::{anyhow, Context, Result};
+use dira_contract::device::{ClaimCredential, ClaimEnvelope, ClaimRequest, DeviceBinding};
 use dira_contract::{
-    BillingSummaryEnvelope, BillingSummaryRequest, RotateKeyEnvelope, RotateKeyRequest,
-    SCHEMA_VERSION,
+    error_codes, routes, BillingSummaryEnvelope, BillingSummaryRequest, ErrorResponse,
+    RotateKeyAck, RotateKeyEnvelope, RotateKeyRequest, ServerMeta, SCHEMA_VERSION,
 };
 use dira_core::protocol::{Request, Response};
-use dira_core::signing::DeviceKey;
-use dira_core::sync::{META_CLOUD_WATERMARK, META_SYNC_CURSOR, META_TOKEN_CURSOR};
+use dira_core::signing::{DeviceKey, SigningPurpose};
+use dira_core::sync::meta::{read_meta, too_old_for};
+use dira_core::sync::{
+    META_CLOUD_WATERMARK, META_SYNC_CURSOR, META_SYNC_HEALTH, META_TOKEN_CURSOR,
+};
 use dira_core::{identity, Config, Store};
 use std::io::Write;
 use time::format_description::well_known::Rfc3339;
@@ -100,7 +106,7 @@ async fn pending_claim_nonce(store: &Store) -> Result<String> {
 }
 
 /// Best-effort clear-and-log for the pending claim nonce, called only AFTER
-/// `identity::set_device_id` has already returned `Ok` — the device is
+/// `identity::bind_device` has already returned `Ok` — the device is
 /// durably linked the instant that call succeeds, so a failure clearing the
 /// nonce afterward must NEVER be mistaken for the link itself failing: a
 /// headless caller would see a false "link failed" for an already-successful
@@ -123,14 +129,42 @@ fn handle_nonce_clear_result(result: std::result::Result<(), dira_core::Error>) 
     }
 }
 
-/// Resolve the cloud base URL or fail with an actionable message.
+/// Resolve the cloud base URL, without a trailing slash, or fail with an
+/// actionable message.
 fn cloud_url(config: &Config) -> Result<String> {
-    config.cloud_url.clone().ok_or_else(|| {
+    let url = config.cloud_url.as_deref().ok_or_else(|| {
         anyhow!(
             "no cloud URL configured — run `dira config set cloud_url https://app.dirahq.sh` \
              (or set DIRA_CLOUD_URL)"
         )
-    })
+    })?;
+    Ok(url.trim_end_matches('/').to_string())
+}
+
+/// Read which cloud answers at `base`, and refuse one this dira cannot use.
+async fn usable_cloud(client: &reqwest::Client, base: &str) -> Result<ServerMeta> {
+    let meta = read_meta(client, base).await?;
+    if too_old_for(&meta) {
+        return Err(anyhow!(
+            "{base} no longer accepts this version of dira. Run `dira update` and try again"
+        ));
+    }
+    Ok(meta)
+}
+
+/// Why an already linked device may link again: its cloud was replaced, or no
+/// longer knows it. Read from the daemon's last sync, so an ordinary repeated
+/// `link` (every headless session start runs one) stays offline.
+async fn link_is_dead(store: &Store) -> Result<bool> {
+    let health = store
+        .meta_get(META_SYNC_HEALTH)
+        .await?
+        .as_deref()
+        .and_then(dira_core::sync::parse_sync_health);
+    Ok(matches!(
+        health.and_then(|h| h.last_error_kind).as_deref(),
+        Some("wrong_generation" | error_codes::UNKNOWN_DEVICE)
+    ))
 }
 
 /// `dira device link`: claim a link code (or a runner token) and bind this
@@ -156,12 +190,15 @@ pub async fn link(
 
     // Already linked? Tell the user rather than minting a second device.
     if let Some(existing) = identity::device_id(&store).await? {
-        println!("device already linked as {existing}");
-        println!("(to re-link, clear the device_id in the store and run link again)");
-        return Ok(());
+        if !link_is_dead(&store).await? {
+            println!("device already linked as {existing}");
+            println!("(to link again, run `dira device unlink` first)");
+            return Ok(());
+        }
+        println!("the cloud no longer accepts this device as {existing}; linking it again");
     }
 
-    let key = identity::load_or_create_unlinked(&store)
+    let mut key = identity::load_or_create_unlinked(&store)
         .await
         .context("load or create device key")?;
 
@@ -195,41 +232,64 @@ pub async fn link(
     }
     .validated()?;
     let label = label.or_else(|| auth.default_label());
-    let body = claim_request_body(&auth, &key.public_base64(), label.as_deref(), &client_nonce);
-
-    let url = format!("{}/api/v1/devices/claim", base.trim_end_matches('/'));
 
     let client = http_client()?;
-    let resp = client
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .with_context(|| format!("POST {url}"))?;
-
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
+    let meta = usable_cloud(&client, &base).await?;
+    let url = format!("{base}{}", routes::CLAIM);
+    let mut replaced = false;
+    let binding = loop {
+        let claim = claim_envelope(&key, &auth, label.as_deref(), &client_nonce)?;
+        let resp = client
+            .post(&url)
+            .json(&claim)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}"))?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if status.is_success() {
+            break serde_json::from_str::<DeviceBinding>(&text)
+                .ok()
+                .filter(|b| !b.device_id.is_empty())
+                .ok_or_else(|| anyhow!("link succeeded but the cloud returned no device"))?;
+        }
+        // The keychain outlives the store: after a reinstall this key can still
+        // belong to the device it once was. That device is not this one, so this
+        // one gets its own key. Not for a key from the environment, which is the
+        // operator's.
+        if is_error_code(&text, error_codes::KEY_IN_USE) && !replaced && !identity::env_identity() {
+            println!("the key on this machine belongs to another device; making a new one");
+            key = DeviceKey::generate();
+            identity::install_rotated_key(&store, &key)
+                .await
+                .context("store the new device key")?;
+            replaced = true;
+            continue;
+        }
         // The device id itself stays unpersisted, so a failed claim leaves us
         // cleanly unlinked — but the nonce we just sent stays in `meta` so the
         // next `dira device link` retries with the SAME `clientNonce`, which is
         // what makes that retry idempotent on the cloud side.
         return Err(anyhow!("link failed ({status}): {}", message_of(&text)));
+    };
+    if binding.generation != meta.generation {
+        return Err(anyhow!(
+            "{base} changed while linking. Nothing was saved; run `dira device link` again"
+        ));
     }
 
     // The cloud is the sole authority on the device id — persist exactly what it
-    // returns. We never fall back to a client-chosen id; if the response carries
-    // no `deviceId`, the claim is unusable and we stay unlinked.
-    let returned = device_id_from_response(&text)
-        .ok_or_else(|| anyhow!("link succeeded but the cloud returned no deviceId"))?;
-    identity::set_device_id(&store, &returned).await?;
-    // The claim resolved — clear the pending nonce so a FUTURE re-link (after
-    // an operator clears `device_id`) starts a fresh attempt with a fresh one.
-    // Best-effort — see `handle_nonce_clear_result`'s doc comment for why a
-    // failed clear must never surface as "link failed".
+    // returns.
+    identity::bind_device(&store, &binding.device_id, &binding.generation).await?;
+    // The claim resolved — clear the pending nonce so a FUTURE re-link starts a
+    // fresh attempt with a fresh one. Best-effort — see
+    // `handle_nonce_clear_result`'s doc comment for why a failed clear must never
+    // surface as "link failed".
     handle_nonce_clear_result(store.meta_set(META_PENDING_CLAIM_NONCE, "").await);
+    // What went wrong with the old link is not this one's.
+    let _ = store.meta_set(META_SYNC_HEALTH, "").await;
 
-    println!("linked as {returned}");
+    println!("linked as {}", binding.device_id);
     println!("sync will start on the next event or backstop (no daemon restart needed)");
     Ok(())
 }
@@ -239,6 +299,7 @@ pub async fn link(
 /// environment-scoped `runnerToken` so a headless VM can claim with nobody at
 /// a keyboard. The endpoint contract lives in `.zavet/specs/cloud-runtime.md`;
 /// the cloud repo implements it.
+#[derive(Clone)]
 enum ClaimAuth {
     Code(String),
     RunnerToken(String),
@@ -262,11 +323,10 @@ impl ClaimAuth {
         }
     }
 
-    /// The single claim-body key this variant contributes, and its value.
-    fn wire_entry(&self) -> (&'static str, &str) {
-        match self {
-            ClaimAuth::Code(c) => ("code", c),
-            ClaimAuth::RunnerToken(t) => ("runnerToken", t),
+    fn credential(&self) -> ClaimCredential {
+        match self.clone() {
+            ClaimAuth::Code(value) => ClaimCredential::LinkCode { value },
+            ClaimAuth::RunnerToken(value) => ClaimCredential::RunnerToken { value },
         }
     }
 
@@ -281,27 +341,31 @@ impl ClaimAuth {
     }
 }
 
-/// Build the `POST /api/v1/devices/claim` request body.
-///
-/// Pure + deterministic given its inputs, so the wire shape is unit-testable
-/// without a network or store. Carries the [`ClaimAuth`] credential under its
-/// variant's key, our `ed25519Pubkey`, an optional `label`, and a
-/// `clientNonce` for idempotency — but **never** a client-chosen `deviceId`:
-/// the cloud assigns the identity (see the module docs).
-fn claim_request_body(
+/// The signed claim. It carries the credential, the key it registers and a nonce
+/// for idempotency — but **never** a client-chosen `deviceId`: the cloud assigns
+/// the identity (see the module docs).
+fn claim_envelope(
+    key: &DeviceKey,
     auth: &ClaimAuth,
-    pubkey_b64: &str,
     label: Option<&str>,
     client_nonce: &str,
-) -> serde_json::Value {
-    let mut body = serde_json::json!({
-        "ed25519Pubkey": pubkey_b64,
-        "label": label,
-        "clientNonce": client_nonce,
-    });
-    let (key, value) = auth.wire_entry();
-    body[key] = serde_json::Value::String(value.to_string());
-    body
+) -> Result<ClaimEnvelope> {
+    let payload = ClaimRequest {
+        credential: auth.credential(),
+        public_key: key.public_key(),
+        client_nonce: client_nonce.to_string(),
+        sent_at: OffsetDateTime::now_utc().format(&Rfc3339)?,
+        label: label.map(str::to_string),
+        client: Some(dira_core::sync::client_info()),
+    };
+    let sig = key
+        .sign_payload(SigningPurpose::Claim, &payload)
+        .map_err(|e| anyhow!("sign the claim: {e}"))?;
+    Ok(ClaimEnvelope {
+        schema_version: SCHEMA_VERSION.to_string(),
+        payload,
+        sig,
+    })
 }
 
 /// Default label for a runner-claimed device, from the ambient runtime.
@@ -328,24 +392,11 @@ fn runner_label(
     }
 }
 
-/// Extract the cloud-assigned `deviceId` from a successful claim response body.
-/// `None` when the body is missing/blank the field — the caller treats that as a
-/// failed link rather than inventing an id.
-fn device_id_from_response(body: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| {
-            v.get("deviceId")
-                .and_then(|d| d.as_str())
-                .map(str::to_string)
-        })
-        .filter(|s| !s.is_empty())
-}
-
-/// Build a [`RotateKeyEnvelope`] for `device_id` rotating to `new_key`, signed by
-/// `old_key` over `JCS(payload)`. Pure + deterministic given its inputs, so the
-/// signing/roundtrip is unit-testable without any network or store.
+/// Build a [`RotateKeyEnvelope`] for `device_id` rotating to `new_key`: signed by
+/// `old_key`, which authorizes the swap, and by `new_key`, which proves this
+/// device holds it. Same payload for the same inputs.
 fn build_rotate_envelope(
+    generation: &str,
     device_id: &str,
     old_key: &DeviceKey,
     new_key: &DeviceKey,
@@ -353,26 +404,27 @@ fn build_rotate_envelope(
 ) -> Result<RotateKeyEnvelope> {
     let payload = RotateKeyRequest {
         device_id: device_id.to_string(),
-        new_pubkey: new_key.public_base64(),
+        new_public_key: new_key.public_key(),
         rotated_at: rotated_at.to_string(),
     };
-    // Signed by the OLD key — proves the current key-holder authorized the swap.
-    let sig = old_key
-        .sign_payload(&payload)
-        .map_err(|e| anyhow!("sign rotation request: {e}"))?;
+    let sign = |key: &DeviceKey, purpose| {
+        key.sign_payload(purpose, &payload)
+            .map_err(|e| anyhow!("sign rotation request: {e}"))
+    };
     Ok(RotateKeyEnvelope {
         schema_version: SCHEMA_VERSION.to_string(),
+        generation: generation.to_string(),
         device_id: device_id.to_string(),
+        sig: sign(old_key, SigningPurpose::RotateKey)?,
+        new_key_sig: sign(new_key, SigningPurpose::RotateKeyNew)?,
         payload,
-        sig,
     })
 }
 
 /// `dira device rotate-key`: rotate this device's signing key.
 ///
 /// **Two-phase, crash-safe (WP-B1b).** The cloud's rotation is a single atomic
-/// CAS (`UPDATE devices SET ed25519Pubkey = new WHERE id = ? AND ed25519Pubkey
-/// = old`, see `cloud/app/api/v1/devices/rotate-key/route.ts`) — at every
+/// compare-and-set (install the new key where the old one is registered) — at every
 /// instant either the OLD key or the NEW key is the one the cloud accepts, and
 /// there's no window where both or neither work. Our job is to make the LOCAL
 /// bookkeeping survive a crash at any point without ever leaving the device
@@ -393,7 +445,7 @@ fn build_rotate_envelope(
 ///    with the SAME pending pubkey + `rotatedAt` every time (determinism is
 ///    what makes a retry idempotent against the cloud's strictly-increasing
 ///    replay guard):
-///    - **2xx** — the CAS just committed — promote.
+///    - **2xx naming the new key's fingerprint** — the CAS just committed — promote.
 ///    - **409 `stale_rotation`** or **401 `bad_signature`** — the OLD key no
 ///      longer verifies / our `rotatedAt` is no longer newer than the floor.
 ///      Re-probe once more (closes the tiny window between step 2 and this
@@ -409,7 +461,7 @@ fn build_rotate_envelope(
 ///        report the conflict; a fresh `rotate-key` starts over with a new
 ///        keypair.
 ///      - **`Ambiguous`** — anything else the probe returned (untyped 4xx,
-///        404 on an older cloud without this route, 429 from the shared
+///        404 without this route, 429 from the shared
 ///        billing-poller budget, 400 `stale_request` under clock skew — the
 ///        probe enforces a tighter freshness window than rotate-key does —
 ///        5xx, or a transport error). None of these PROVE the pending key
@@ -465,6 +517,19 @@ pub async fn rotate_key(config: &Config) -> Result<()> {
     let device_id = identity::device_id(&store)
         .await?
         .ok_or_else(|| anyhow!("device is not linked — run `dira device link` first"))?;
+    let client = http_client()?;
+    let meta = usable_cloud(&client, &base).await?;
+    if identity::generation(&store).await?.as_deref() != Some(&meta.generation) {
+        return Err(anyhow!(
+            "{base} is not the cloud this device is linked to, so its key was not changed. \
+             Run `dira device link` to link to this one"
+        ));
+    }
+    let cloud = Cloud {
+        client,
+        base,
+        generation: meta.generation,
+    };
 
     // Load the CURRENT (old) key; we sign with it and keep it until the cloud
     // confirms the swap.
@@ -490,10 +555,8 @@ pub async fn rotate_key(config: &Config) -> Result<()> {
         }
     };
 
-    let client = http_client()?;
     resume_rotation(
-        &client,
-        &base,
+        &cloud,
         &store,
         &device_id,
         &old_key,
@@ -503,7 +566,7 @@ pub async fn rotate_key(config: &Config) -> Result<()> {
     .await?;
 
     println!("rotated device key for {device_id}");
-    println!("new pubkey: {}", pending_key.public_base64());
+    println!("new key fingerprint: {}", pending_key.fingerprint());
     if env_seeded {
         // The only copy the operator can put into the env var — without this
         // the device is bricked (env seed wins every load, cloud already
@@ -519,12 +582,18 @@ pub async fn rotate_key(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// The linked cloud, checked.
+struct Cloud {
+    client: reqwest::Client,
+    base: String,
+    generation: String,
+}
+
 /// Drive (or resume) a two-phase key rotation to completion. See
 /// [`rotate_key`]'s doc comment for the full ladder + the crash-safety
 /// argument; this is its implementation.
 async fn resume_rotation(
-    client: &reqwest::Client,
-    base: &str,
+    cloud: &Cloud,
     store: &Store,
     device_id: &str,
     old_key: &DeviceKey,
@@ -537,7 +606,7 @@ async fn resume_rotation(
     // confirmed live yet" — either way we fall through to the POST path,
     // which produces its own, more informative outcome.
     if matches!(
-        probe_key(client, base, device_id, pending_key).await,
+        probe_key(cloud, device_id, pending_key).await,
         ProbeOutcome::Live
     ) {
         return identity::promote_pending_key(store)
@@ -547,9 +616,16 @@ async fn resume_rotation(
 
     // Step 2: (re-)send the rotation envelope, signed by the OLD key, over the
     // SAME pending pubkey + rotatedAt (determinism ⇒ idempotent retry).
-    let envelope = build_rotate_envelope(device_id, old_key, pending_key, rotated_at)?;
-    let url = format!("{}/api/v1/devices/rotate-key", base.trim_end_matches('/'));
-    let resp = client
+    let envelope = build_rotate_envelope(
+        &cloud.generation,
+        device_id,
+        old_key,
+        pending_key,
+        rotated_at,
+    )?;
+    let url = format!("{}{}", cloud.base, routes::ROTATE_KEY);
+    let resp = cloud
+        .client
         .post(&url)
         .json(&envelope)
         .send()
@@ -559,18 +635,28 @@ async fn resume_rotation(
     let text = resp.text().await.unwrap_or_default();
 
     if status.is_success() {
+        // Promoting retires the old key, so a success that does not name the new
+        // one (a proxy page, say) is not enough.
+        let installed = serde_json::from_str::<RotateKeyAck>(&text)
+            .is_ok_and(|ack| ack.fingerprint == pending_key.fingerprint());
+        if !installed {
+            return Err(anyhow!(
+                "the cloud did not confirm the new key. Both keys were kept; run `dira device \
+                 rotate-key` again to finish"
+            ));
+        }
         return identity::promote_pending_key(store)
             .await
             .context("promote pending key");
     }
 
-    if status.as_u16() == 409 || is_error_code(&text, "bad_signature") {
+    if status.as_u16() == 409 || is_error_code(&text, error_codes::BAD_SIGNATURE) {
         // The OLD key no longer verifies (or the cloud says our rotatedAt is
         // stale). Re-probe once more to close the tiny window between step 1
         // and this POST (e.g. a concurrent `rotate-key` run sharing this SAME
         // pending key just committed it in between) — and inspect what the
         // re-probe actually PROVES before deciding anything irreversible.
-        match probe_key(client, base, device_id, pending_key).await {
+        match probe_key(cloud, device_id, pending_key).await {
             ProbeOutcome::Live => {
                 return identity::promote_pending_key(store)
                     .await
@@ -596,7 +682,7 @@ async fn resume_rotation(
                 // The probe did NOT prove the pending key is dead — it could
                 // still be the cloud's live key (e.g. the rotate-key POST's
                 // CAS committed but its response was lost, and the re-probe
-                // itself hit clock skew, a rate limit, or an older cloud
+                // itself hit clock skew, a rate limit, or a cloud
                 // without this route). Clearing here could brick a device
                 // that's holding the actually-live key. Keep it and let the
                 // caller retry — identical to the plain-transient path below.
@@ -616,7 +702,7 @@ async fn resume_rotation(
         }
     }
 
-    if is_error_code(&text, "unknown_device") {
+    if is_error_code(&text, error_codes::UNKNOWN_DEVICE) {
         return Err(anyhow!(
             "key rotation failed ({status}): device is not linked cloud-side — run \
              `dira device link`"
@@ -635,18 +721,18 @@ async fn resume_rotation(
 
 /// What a [`probe_key`] call proved about whether `key` is currently the
 /// cloud's registered key for a device. Deliberately TRI-STATE rather than a
-/// bool: the probe endpoint (`POST /api/v1/billing/summary`) can return a
+/// bool: the probe endpoint (`POST /api/device/v1/billing/summary`) can return a
 /// non-2xx against a key that IS actually live for reasons that have nothing
 /// to do with the key itself — a tighter `sentAt` freshness window than
-/// rotate-key's under clock skew (`400 stale_request`), an older cloud
-/// without this route (`404`), the 6/min budget shared with the daemon's
+/// rotate-key's under clock skew (`400 stale_request`), a missing route
+/// (`404`), the 6/min budget shared with the daemon's
 /// billing poller (`429`), a plain `5xx`, or a transport error. Only a
 /// definitive, typed `bad_signature` 401 proves the key is NOT registered —
 /// everything else is [`Ambiguous`](ProbeOutcome::Ambiguous) and must never
 /// be treated as proof of death (see `resume_rotation`).
 #[derive(Debug, PartialEq, Eq)]
 enum ProbeOutcome {
-    /// 2xx — the key currently authenticates.
+    /// A summary came back — the key currently authenticates.
     Live,
     /// A definitive, typed `bad_signature` 401 — the key is provably not the
     /// cloud's registered key.
@@ -665,12 +751,7 @@ enum ProbeOutcome {
 /// tri-state rather than a bool — collapsing every non-2xx to "not live"
 /// would let a false negative (clock skew, a rate limit, ...) look identical
 /// to a definitive rejection, and callers must NOT treat them the same way.
-async fn probe_key(
-    client: &reqwest::Client,
-    base: &str,
-    device_id: &str,
-    key: &DeviceKey,
-) -> ProbeOutcome {
+async fn probe_key(cloud: &Cloud, device_id: &str, key: &DeviceKey) -> ProbeOutcome {
     let request = BillingSummaryRequest {
         device_id: device_id.to_string(),
         sent_at: OffsetDateTime::now_utc()
@@ -678,26 +759,31 @@ async fn probe_key(
             .unwrap_or_default(),
         period: "week".to_string(),
     };
-    let Ok(sig) = key.sign_payload(&request) else {
+    let Ok(sig) = key.sign_payload(SigningPurpose::BillingSummary, &request) else {
         return ProbeOutcome::Ambiguous("failed to sign the probe request locally".to_string());
     };
     let envelope = BillingSummaryEnvelope {
         schema_version: SCHEMA_VERSION.to_string(),
+        generation: cloud.generation.clone(),
         device_id: device_id.to_string(),
         payload: request,
         sig,
     };
-    let url = format!("{}/api/v1/billing/summary", base.trim_end_matches('/'));
-    let resp = match client.post(&url).json(&envelope).send().await {
+    let url = format!("{}{}", cloud.base, routes::BILLING_SUMMARY);
+    let resp = match cloud.client.post(&url).json(&envelope).send().await {
         Ok(resp) => resp,
         Err(e) => return ProbeOutcome::Ambiguous(format!("probe request failed: {e}")),
     };
     let status = resp.status();
-    if status.is_success() {
-        return ProbeOutcome::Live;
-    }
     let text = resp.text().await.unwrap_or_default();
-    if status.as_u16() == 401 && is_error_code(&text, "bad_signature") {
+    if status.is_success() {
+        // Promoting on this retires the old key, so any 200 is not enough.
+        return match dira_core::sync::parse_billing_summary_response(&text) {
+            Some(_) => ProbeOutcome::Live,
+            None => ProbeOutcome::Ambiguous("the probe's answer was not a summary".into()),
+        };
+    }
+    if status.as_u16() == 401 && is_error_code(&text, error_codes::BAD_SIGNATURE) {
         return ProbeOutcome::NotRegistered;
     }
     ProbeOutcome::Ambiguous(format!("probe returned {status}: {}", message_of(&text)))
@@ -706,10 +792,7 @@ async fn probe_key(
 /// Whether a JSON error body's `error` field equals `code`. Unparseable ⇒
 /// `false` (never misread a proxy's plain-text error as a typed signal).
 fn is_error_code(body: &str, code: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(|s| s == code))
-        .unwrap_or(false)
+    serde_json::from_str::<ErrorResponse>(body).is_ok_and(|e| e.error == code)
 }
 
 /// Everything `dira device status` reports, gathered without printing.
@@ -1118,46 +1201,35 @@ mod tests {
     use dira_core::signing::verify_payload;
 
     #[test]
-    fn claim_body_carries_the_auth_key_and_no_client_chosen_device_id() {
-        // Same shape and same red lines for both auth variants: the credential
-        // under its clearly-named key (and ONLY that key), never a
-        // client-chosen deviceId — identity is server-assigned; the nonce is
-        // idempotency only.
-        for (auth, key, value, absent) in [
-            (
-                ClaimAuth::Code("CODE-123".into()),
-                "code",
-                "CODE-123",
-                "runnerToken",
-            ),
+    fn a_claim_is_signed_by_the_key_it_registers_and_picks_no_device_id() {
+        let key = DeviceKey::generate();
+        for (auth, kind, value) in [
+            (ClaimAuth::Code("CODE-123".into()), "link_code", "CODE-123"),
             (
                 ClaimAuth::RunnerToken("tok_ENV1".into()),
-                "runnerToken",
+                "runner_token",
                 "tok_ENV1",
-                "code",
             ),
         ] {
-            let body = claim_request_body(&auth, "PUBKEYb64", Some("laptop"), "01NONCE");
-            assert_eq!(body[key], value);
-            assert_eq!(body["ed25519Pubkey"], "PUBKEYb64");
-            assert_eq!(body["label"], "laptop");
-            assert_eq!(body["clientNonce"], "01NONCE");
-            assert!(
-                body.get("deviceId").is_none(),
-                "claim body must not contain a client-chosen deviceId"
-            );
-            assert!(
-                body.get(absent).is_none(),
-                "each variant carries only its own credential key"
-            );
+            let env = claim_envelope(&key, &auth, Some("laptop"), "01NONCE").unwrap();
+            assert!(verify_payload(
+                SigningPurpose::Claim,
+                &env.payload.public_key.key,
+                &env.sig,
+                &env.payload
+            )
+            .unwrap());
+            let body = serde_json::to_value(&env).unwrap();
+            assert_eq!(body["schemaVersion"], "1.0.0");
+            let p = &body["payload"];
+            assert_eq!(p["credential"]["kind"], kind);
+            assert_eq!(p["credential"]["value"], value);
+            assert_eq!(p["publicKey"]["alg"], "mldsa65-ed25519");
+            assert_eq!(p["publicKey"]["key"], key.public_base64());
+            assert_eq!(p["label"], "laptop");
+            assert_eq!(p["clientNonce"], "01NONCE");
+            assert!(p.get("deviceId").is_none() && body.get("deviceId").is_none());
         }
-    }
-
-    #[test]
-    fn claim_body_omits_label_as_null_when_absent() {
-        let body = claim_request_body(&ClaimAuth::Code("CODE".into()), "PK", None, "01NONCE");
-        assert!(body["label"].is_null());
-        assert!(body.get("deviceId").is_none());
     }
 
     #[test]
@@ -1185,56 +1257,30 @@ mod tests {
     }
 
     #[test]
-    fn device_id_comes_only_from_the_cloud_response() {
-        // The server-assigned id is taken verbatim from the response.
-        assert_eq!(
-            device_id_from_response(r#"{"deviceId":"01CLOUDID"}"#).as_deref(),
-            Some("01CLOUDID")
-        );
-        // A response missing/blanking the id yields None — the caller must NOT
-        // invent or fall back to a client id, so the device stays unlinked.
-        assert_eq!(device_id_from_response(r#"{"ok":true}"#), None);
-        assert_eq!(device_id_from_response(r#"{"deviceId":""}"#), None);
-        assert_eq!(device_id_from_response("not json"), None);
-    }
-
-    #[test]
-    fn rotate_envelope_is_signed_by_the_old_key() {
+    fn a_rotation_is_authorized_by_the_old_key_and_proven_by_the_new_one() {
+        use SigningPurpose::{RotateKey, RotateKeyNew};
         let old = DeviceKey::generate();
         let new = DeviceKey::generate();
-        let env =
-            build_rotate_envelope("01DEVICEULID", &old, &new, "2026-06-29T10:00:00Z").unwrap();
-
-        // The envelope carries the NEW pubkey...
-        assert_eq!(env.payload.new_pubkey, new.public_base64());
+        let env = build_rotate_envelope("g1", "01DEVICEULID", &old, &new, "2026-06-29T10:00:00Z")
+            .unwrap();
+        let env: RotateKeyEnvelope =
+            serde_json::from_str(&serde_json::to_string(&env).unwrap()).unwrap();
+        assert_eq!(env.payload.new_public_key, new.public_key());
         assert_eq!(env.payload.device_id, "01DEVICEULID");
-        assert_eq!(env.device_id, "01DEVICEULID");
-
-        // ...but the signature verifies against the OLD pubkey (the cloud checks it
-        // against the device's currently-registered key before swapping).
-        assert!(
-            verify_payload(&old.public_base64(), &env.sig, &env.payload).unwrap(),
-            "signature must verify under the old key"
+        assert_eq!(
+            (env.device_id.as_str(), env.generation.as_str()),
+            ("01DEVICEULID", "g1")
         );
-        // And NOT against the new key.
-        assert!(
-            !verify_payload(&new.public_base64(), &env.sig, &env.payload).unwrap(),
-            "signature must not verify under the new key"
-        );
-    }
 
-    #[test]
-    fn rotate_envelope_roundtrips_through_json() {
-        let old = DeviceKey::generate();
-        let new = DeviceKey::generate();
-        let env =
-            build_rotate_envelope("01DEVICEULID", &old, &new, "2026-06-29T10:00:00Z").unwrap();
-
-        let json = serde_json::to_string(&env).unwrap();
-        let back: RotateKeyEnvelope = serde_json::from_str(&json).unwrap();
-        // The deserialized payload still verifies under the old key — JCS parity.
-        assert!(verify_payload(&old.public_base64(), &back.sig, &back.payload).unwrap());
-        assert_eq!(back.payload.new_pubkey, new.public_base64());
+        let ok = |purpose, key: &DeviceKey, sig: &str| {
+            verify_payload(purpose, &key.public_base64(), sig, &env.payload).unwrap()
+        };
+        assert!(ok(RotateKey, &old, &env.sig));
+        assert!(ok(RotateKeyNew, &new, &env.new_key_sig));
+        // Neither can stand in for the other.
+        assert!(!ok(RotateKey, &new, &env.sig));
+        assert!(!ok(RotateKey, &new, &env.new_key_sig));
+        assert!(!ok(RotateKeyNew, &old, &env.sig));
     }
 
     #[test]
@@ -1300,11 +1346,32 @@ mod tests {
 
     // --- WP-B1b: two-phase key rotation ------------------------------------
 
-    use dira_testkit::{keychain_lock, use_mock_keychain, MockCloud, MockResp};
+    use dira_testkit::{keychain_lock, use_mock_keychain, MockCloud, MockResp, GENERATION};
 
-    const ROTATE_PATH: &str = "/api/v1/devices/rotate-key";
-    const PROBE_PATH: &str = "/api/v1/billing/summary";
+    const ROTATE_PATH: &str = routes::ROTATE_KEY;
+    const PROBE_PATH: &str = routes::BILLING_SUMMARY;
     const DEVICE_ID: &str = "01TESTDEVICE";
+    /// What a live key gets from the probe.
+    const SUMMARY: &str = r#"{"status":"ok","summary":{}}"#;
+
+    /// The answer to an accepted claim.
+    fn binding(device_id: &str) -> MockResp {
+        MockResp::ok(format!(
+            r#"{{"deviceId":"{device_id}","generation":"{GENERATION}"}}"#
+        ))
+    }
+
+    fn rotated(key: &DeviceKey) -> MockResp {
+        MockResp::ok(format!(r#"{{"fingerprint":"{}"}}"#, key.fingerprint()))
+    }
+
+    fn at(cloud: &MockCloud) -> Cloud {
+        Cloud {
+            client: http_client().unwrap(),
+            base: cloud.base_url().to_string(),
+            generation: GENERATION.into(),
+        }
+    }
     const ROTATED_AT: &str = "2026-07-09T10:00:00Z";
 
     /// Issue #24: the operator had no way to see a rotation stuck mid-flight,
@@ -1424,11 +1491,8 @@ mod tests {
         let _keychain_lock = keychain_lock().await;
         use_mock_keychain();
 
-        let cloud = MockCloud::start(&["/api/v1/devices/claim"]).await;
-        cloud.push(
-            "/api/v1/devices/claim",
-            MockResp::ok(r#"{"deviceId":"01RUNNERDEV"}"#),
-        );
+        let cloud = MockCloud::start(&[routes::CLAIM]).await;
+        cloud.push(routes::CLAIM, binding("01RUNNERDEV"));
 
         let dir = tempfile::tempdir().unwrap();
         let config = dira_core::Config {
@@ -1441,17 +1505,22 @@ mod tests {
             .await
             .expect("runner claim must succeed non-interactively");
 
-        let reqs = cloud.requests("/api/v1/devices/claim");
+        let reqs = cloud.requests(routes::CLAIM);
         assert_eq!(reqs.len(), 1);
         let body: serde_json::Value = serde_json::from_str(&reqs[0]).unwrap();
-        assert_eq!(body["runnerToken"], "tok_123");
-        assert!(body.get("code").is_none(), "no link code on the wire");
-        assert!(body.get("deviceId").is_none(), "id stays server-assigned");
+        assert_eq!(
+            body["payload"]["credential"],
+            serde_json::json!({"kind": "runner_token", "value": "tok_123"})
+        );
 
         let store = Store::open(&config.db_path).await.unwrap();
         assert_eq!(
             identity::device_id(&store).await.unwrap().as_deref(),
             Some("01RUNNERDEV")
+        );
+        assert_eq!(
+            identity::generation(&store).await.unwrap().as_deref(),
+            Some(GENERATION)
         );
     }
 
@@ -1484,15 +1553,9 @@ mod tests {
         let _keychain_lock = keychain_lock().await;
         use_mock_keychain();
 
-        let cloud = MockCloud::start(&["/api/v1/devices/claim"]).await;
-        cloud.push(
-            "/api/v1/devices/claim",
-            MockResp::status(500, "upstream timeout"),
-        );
-        cloud.push(
-            "/api/v1/devices/claim",
-            MockResp::ok(r#"{"deviceId":"01RETRYDEV"}"#),
-        );
+        let cloud = MockCloud::start(&[routes::CLAIM]).await;
+        cloud.push(routes::CLAIM, MockResp::status(500, "upstream timeout"));
+        cloud.push(routes::CLAIM, binding("01RETRYDEV"));
 
         let dir = tempfile::tempdir().unwrap();
         let config = dira_core::Config {
@@ -1508,12 +1571,12 @@ mod tests {
             .await
             .expect("second attempt must succeed and reuse the pending nonce");
 
-        let reqs = cloud.requests("/api/v1/devices/claim");
+        let reqs = cloud.requests(routes::CLAIM);
         assert_eq!(reqs.len(), 2, "both attempts must have reached the cloud");
         let first: serde_json::Value = serde_json::from_str(&reqs[0]).unwrap();
         let second: serde_json::Value = serde_json::from_str(&reqs[1]).unwrap();
         assert_eq!(
-            first["clientNonce"], second["clientNonce"],
+            first["payload"]["clientNonce"], second["payload"]["clientNonce"],
             "a retried claim must send the SAME clientNonce as the failed attempt"
         );
 
@@ -1544,11 +1607,8 @@ mod tests {
         let _keychain_lock = keychain_lock().await;
         use_mock_keychain();
 
-        let cloud = MockCloud::start(&["/api/v1/devices/claim"]).await;
-        cloud.push(
-            "/api/v1/devices/claim",
-            MockResp::ok(r#"{"deviceId":"01BOTHDEV"}"#),
-        );
+        let cloud = MockCloud::start(&[routes::CLAIM]).await;
+        cloud.push(routes::CLAIM, binding("01BOTHDEV"));
 
         let dir = tempfile::tempdir().unwrap();
         let config = dira_core::Config {
@@ -1566,14 +1626,145 @@ mod tests {
         .await
         .expect("a code and a runner token together must not error — the token wins");
 
-        let reqs = cloud.requests("/api/v1/devices/claim");
+        let reqs = cloud.requests(routes::CLAIM);
         assert_eq!(reqs.len(), 1);
         let body: serde_json::Value = serde_json::from_str(&reqs[0]).unwrap();
-        assert_eq!(body["runnerToken"], "tok_wins");
-        assert!(
-            body.get("code").is_none(),
-            "the code must be ignored on the wire, not sent alongside the token"
+        assert_eq!(body["payload"]["credential"]["value"], "tok_wins");
+        assert!(!reqs[0].contains("CODE-IGNORED"));
+    }
+
+    fn config_for(cloud: &MockCloud, dir: &tempfile::TempDir) -> dira_core::Config {
+        dira_core::Config {
+            db_path: dir.path().join("dira.db"),
+            cloud_url: Some(cloud.base_url().to_string()),
+            ..dira_core::Config::default()
+        }
+    }
+
+    /// A 0.x cloud never sees the code: it is still good for the right one.
+    #[tokio::test]
+    async fn nothing_is_claimed_from_a_cloud_that_is_not_1x() {
+        let _keychain_lock = keychain_lock().await;
+        use_mock_keychain();
+        let cloud = MockCloud::start(&["/api/v1/devices/claim", routes::CLAIM]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_for(&cloud, &dir);
+        for (meta, says) in [
+            (MockResp::status(404, "Not Found"), "dira 1.x cloud"),
+            (MockResp::ok("<html></html>"), "dira 1.x cloud"),
+            (
+                MockResp::ok(
+                    r#"{"generation":"g","schemaVersion":"2.1.0","minSchemaVersion":"2.0.0"}"#,
+                ),
+                "dira update",
+            ),
+        ] {
+            cloud.set_meta(meta);
+            let err = link(&config, Some("CODE-1".into()), None, None)
+                .await
+                .expect_err(says);
+            assert!(format!("{err:#}").contains(says), "{err:#}");
+        }
+        assert!(cloud.requests("/api/v1/devices/claim").is_empty());
+        assert!(cloud.requests(routes::CLAIM).is_empty());
+        let store = Store::open(&config.db_path).await.unwrap();
+        assert_eq!(identity::device_id(&store).await.unwrap(), None);
+    }
+
+    /// `dira device link` does nothing on a linked device, until its cloud was
+    /// replaced: then it links to the new one, and everything is owed again.
+    #[tokio::test]
+    async fn a_replaced_cloud_can_be_linked_to_without_unlinking() {
+        let _keychain_lock = keychain_lock().await;
+        use_mock_keychain();
+        let cloud = MockCloud::start(&[routes::CLAIM]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_for(&cloud, &dir);
+        cloud.push(routes::CLAIM, binding("01FIRSTDEV"));
+        let again = || link(&config, Some("CODE-1".into()), None, None);
+        again().await.unwrap();
+        let reads = cloud.meta_reads();
+        again().await.unwrap();
+        assert_eq!(cloud.requests(routes::CLAIM).len(), 1);
+        assert_eq!(cloud.meta_reads(), reads, "and stays offline");
+
+        let store = Store::open(&config.db_path).await.unwrap();
+        store.meta_set(META_SYNC_CURSOR, "01EVENT").await.unwrap();
+        store
+            .meta_set(META_SYNC_HEALTH, r#"{"lastErrorKind":"wrong_generation"}"#)
+            .await
+            .unwrap();
+        cloud.set_meta(dira_testkit::meta("g2"));
+        cloud.push(
+            routes::CLAIM,
+            MockResp::ok(r#"{"deviceId":"01SECONDDEV","generation":"g2"}"#),
         );
+        again().await.unwrap();
+        assert_eq!(
+            identity::device_id(&store).await.unwrap().as_deref(),
+            Some("01SECONDDEV")
+        );
+        assert_eq!(
+            store.meta_get(META_SYNC_CURSOR).await.unwrap().as_deref(),
+            Some("")
+        );
+        again().await.unwrap();
+        assert_eq!(cloud.requests(routes::CLAIM).len(), 2, "linked for good");
+    }
+
+    /// The keychain kept the key of a device whose store is gone.
+    #[tokio::test]
+    async fn a_key_that_belongs_to_another_device_is_replaced_once() {
+        let _keychain_lock = keychain_lock().await;
+        use_mock_keychain();
+        let cloud = MockCloud::start(&[routes::CLAIM]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_for(&cloud, &dir);
+        let taken = || MockResp::status(409, r#"{"error":"key_in_use"}"#);
+        cloud.push(routes::CLAIM, taken());
+        cloud.push(routes::CLAIM, binding("01FRESHDEV"));
+        link(&config, Some("CODE-1".into()), None, None)
+            .await
+            .unwrap();
+        let sent: Vec<serde_json::Value> = cloud
+            .requests(routes::CLAIM)
+            .iter()
+            .map(|b| serde_json::from_str(b).unwrap())
+            .collect();
+        assert_eq!(sent.len(), 2);
+        let key = |i: usize| sent[i]["payload"]["publicKey"]["key"].clone();
+        assert_ne!(key(0), key(1));
+        let store = Store::open(&config.db_path).await.unwrap();
+        let kept = identity::load_key(&store).await.unwrap().unwrap();
+        assert_eq!(key(1), kept.public_base64(), "the one the cloud knows");
+    }
+
+    /// A 200 that does not name the new key must not retire the old one.
+    #[tokio::test]
+    async fn a_rotation_without_its_confirmation_keeps_both_keys() {
+        let _keychain_lock = keychain_lock().await;
+        use_mock_keychain();
+        for body in ["{}", "<html></html>", r#"{"fingerprint":"another"}"#] {
+            let (store, old_key, pending_key) = rotation_fixture().await;
+            identity::persist_pending_key(&store, &pending_key, ROTATED_AT)
+                .await
+                .unwrap();
+            let cloud = MockCloud::start(&[PROBE_PATH, ROTATE_PATH]).await;
+            // A 200 without a summary proves nothing about the pending key.
+            cloud.push(PROBE_PATH, MockResp::ok(body));
+            cloud.push(ROTATE_PATH, MockResp::ok(body));
+            resume_rotation(
+                &at(&cloud),
+                &store,
+                DEVICE_ID,
+                &old_key,
+                &pending_key,
+                ROTATED_AT,
+            )
+            .await
+            .expect_err(body);
+            assert!(identity::load_pending_key(&store).await.unwrap().is_some());
+        }
     }
 
     /// A fresh old/pending keypair + an in-memory store with nothing pending
@@ -1623,11 +1814,10 @@ mod tests {
             PROBE_PATH,
             MockResp::status(401, r#"{"error":"bad_signature"}"#),
         );
-        cloud.push(ROTATE_PATH, MockResp::ok(r#"{"deviceId":"01TESTDEVICE"}"#));
+        cloud.push(ROTATE_PATH, rotated(&pending_key));
 
         resume_rotation(
-            &http_client().unwrap(),
-            cloud.base_url(),
+            &at(&cloud),
             &store,
             DEVICE_ID,
             &old_key,
@@ -1671,8 +1861,7 @@ mod tests {
         cloud.push(ROTATE_PATH, MockResp::status(500, "upstream timeout"));
 
         let err = resume_rotation(
-            &http_client().unwrap(),
-            cloud.base_url(),
+            &at(&cloud),
             &store,
             DEVICE_ID,
             &old_key,
@@ -1694,10 +1883,9 @@ mod tests {
         // Attempt 2 (a retry): the cloud's CAS already committed (from attempt
         // 1), so the probe now succeeds — promotes without ever re-POSTing
         // the rotation itself.
-        cloud.push(PROBE_PATH, MockResp::ok("{}"));
+        cloud.push(PROBE_PATH, MockResp::ok(SUMMARY));
         resume_rotation(
-            &http_client().unwrap(),
-            cloud.base_url(),
+            &at(&cloud),
             &store,
             DEVICE_ID,
             &old_key,
@@ -1735,11 +1923,10 @@ mod tests {
         assert!(identity::load_pending_key(&store).await.unwrap().is_some());
 
         let cloud = MockCloud::start(&[PROBE_PATH, ROTATE_PATH]).await;
-        cloud.push(PROBE_PATH, MockResp::ok("{}")); // pending IS active already
+        cloud.push(PROBE_PATH, MockResp::ok(SUMMARY)); // pending IS active already
 
         resume_rotation(
-            &http_client().unwrap(),
-            cloud.base_url(),
+            &at(&cloud),
             &store,
             DEVICE_ID,
             &old_key,
@@ -1788,8 +1975,7 @@ mod tests {
         );
 
         let err = resume_rotation(
-            &http_client().unwrap(),
-            cloud.base_url(),
+            &at(&cloud),
             &store,
             DEVICE_ID,
             &old_key,
@@ -1816,7 +2002,7 @@ mod tests {
     /// that is actually still live, unlike the definitive `bad_signature` 401
     /// in [`genuine_conflict_clears_pending_and_reports_it`]. Exercises the
     /// three concrete non-typed statuses the finding calls out: a 429 from
-    /// the probe's shared rate budget, a 404 from an older cloud without the
+    /// the probe's shared rate budget, a 404 from a cloud without the
     /// route, and a 400 `stale_request` from clock skew (the probe enforces a
     /// tighter freshness window than rotate-key does). In every case: attempt
     /// 1 fails without clearing, and a RETRY's first-step probe (now seeing
@@ -1853,8 +2039,7 @@ mod tests {
             cloud.push(PROBE_PATH, MockResp::status(status, body));
 
             let err = resume_rotation(
-                &http_client().unwrap(),
-                cloud.base_url(),
+                &at(&cloud),
                 &store,
                 DEVICE_ID,
                 &old_key,
@@ -1882,10 +2067,9 @@ mod tests {
             // Attempt 2 (a retry): the pending key is now confirmed live —
             // the first-step probe alone resolves it, no second rotate-key
             // POST needed.
-            cloud.push(PROBE_PATH, MockResp::ok("{}"));
+            cloud.push(PROBE_PATH, MockResp::ok(SUMMARY));
             resume_rotation(
-                &http_client().unwrap(),
-                cloud.base_url(),
+                &at(&cloud),
                 &store,
                 DEVICE_ID,
                 &old_key,
@@ -1923,8 +2107,7 @@ mod tests {
         cloud.push(ROTATE_PATH, MockResp::status(503, "service unavailable"));
 
         let err = resume_rotation(
-            &http_client().unwrap(),
-            cloud.base_url(),
+            &at(&cloud),
             &store,
             DEVICE_ID,
             &old_key,
@@ -1939,12 +2122,10 @@ mod tests {
         assert_eq!(still_at, ROTATED_AT);
     }
 
-    /// The re-POSTed rotation envelope must be byte-identical across retries
-    /// (same pending pubkey, same `rotatedAt`) — the determinism the cloud's
-    /// replay guard relies on to treat a retry as the SAME request rather
-    /// than a new (and thus stale-by-comparison) one.
+    /// A retry must repeat the pending key and `rotatedAt`: the cloud's replay
+    /// guard then treats it as the same rotation, not a new and stale one.
     #[tokio::test]
-    async fn retried_envelope_is_byte_identical_across_attempts() {
+    async fn a_retried_rotation_repeats_its_payload() {
         let _keychain_lock = keychain_lock().await;
         use_mock_keychain();
         let (store, old_key, pending_key) = rotation_fixture().await;
@@ -1964,11 +2145,10 @@ mod tests {
         );
         cloud.push(ROTATE_PATH, MockResp::status(500, "boom again"));
 
-        let client = http_client().unwrap();
+        let target = at(&cloud);
         for _ in 0..2 {
             let _ = resume_rotation(
-                &client,
-                cloud.base_url(),
+                &target,
                 &store,
                 DEVICE_ID,
                 &old_key,
@@ -1980,9 +2160,9 @@ mod tests {
 
         let bodies = cloud.requests(ROTATE_PATH);
         assert_eq!(bodies.len(), 2);
-        assert_eq!(
-            bodies[0], bodies[1],
-            "a retried rotation envelope must be byte-identical"
-        );
+        // The signatures differ, because ML-DSA signing is randomized.
+        let payload =
+            |b: &str| serde_json::from_str::<serde_json::Value>(b).unwrap()["payload"].clone();
+        assert_eq!(payload(&bodies[0]), payload(&bodies[1]));
     }
 }

@@ -1284,8 +1284,10 @@ name = "dira-testkit"
 version = "0.15.0"
 dependencies = [
  "axum",
+ "dira-contract",
  "keyring",
  "keyring-core",
+ "serde_json",
  "sqlx",
  "tokio",
 ]

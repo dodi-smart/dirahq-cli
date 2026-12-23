@@ -327,8 +327,8 @@ everywhere — recall never presents reconstructed rationale as fact.
 
 Zavet data never rides `AttestationBatch`: the attestation wire stays
 content-free by tested invariant (`wire_contract_carries_no_content_fields`).
-M2 ships the separate **`KnowledgeEnvelope`** — same JCS/Ed25519 framing, its
-own endpoint (`POST /api/v1/knowledge`), its own four sync cursors, and its
+M2 ships the separate **`KnowledgeEnvelope`** — same signed framing, its
+own endpoint (`POST /api/device/v1/knowledge`), its own four sync cursors, and its
 own **double consent gate**:
 
 - **Producer knob** — `[sync] knowledge = "off" | "metadata" | "full"` in
@@ -336,7 +336,7 @@ own **double consent gate**:
   fully on the machine, nothing leaves it. `metadata` ships decision ids,
   slugs, titles, status, guard globs, spec paths, trailer keys + decision
   refs, guard events, shas (`recordSha` = the git blob oid), check LABELS,
-  `correctedBy`, `links`, and per-repo coverage/capture counts — enough for dashboards
+  `links`, and per-repo coverage/capture counts — enough for dashboards
   to show structure, cost, and guard telemetry without any prose. The coverage
   surface is active decisions' guard globs ∪ **every** spec's paths:
   `verified` records a human review of whether a spec matches the code, which

@@ -7,7 +7,7 @@
 //!
 //! Linking is two-phase: a device first exists *unlinked* (it has a key and a
 //! pubkey but no cloud `device_id`), then `dira device link` claims a code and
-//! [`set_device_id`] binds it. The daemon re-reads [`device_id`] each sync run,
+//! [`bind_device`] binds it. The daemon re-reads [`device_id`] each sync run,
 //! so linking takes effect without a daemon restart.
 //!
 //! ### Keychain fallback
@@ -36,6 +36,10 @@ use crate::instance::Instance;
 use crate::signing::DeviceKey;
 use crate::store::Store;
 use crate::Error;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use time::OffsetDateTime;
 
 // The keychain service name comes from [`Instance::keychain_service`], so each
 // instance has its own entries. `dira` and `dirad` of one instance read and write
@@ -57,16 +61,33 @@ pub const ENV_DEVICE_SECRET: &str = "DIRA_DEVICE_SECRET";
 pub const META_PUBKEY: &str = "device_pubkey_b64";
 /// `meta` key holding the cloud-assigned device id (ULID). Absent ⇒ unlinked.
 pub const META_DEVICE_ID: &str = "device_id";
+/// `meta` key holding the generation of the cloud this device is linked to
+/// ([`dira_contract::ServerMeta::generation`]). Kept through an unlink, so the
+/// next link knows whether it is the same cloud.
+pub const META_GENERATION: &str = "cloud_generation";
 /// `meta` key holding the secret seed, used only when the keychain is unavailable.
 pub const META_SECRET_FALLBACK: &str = "device_secret_b64";
 
 /// Load the device key, generating + persisting a fresh one on first use.
 ///
 /// This never sets a `device_id` — a freshly generated device is *unlinked*
-/// until [`set_device_id`] runs. Idempotent: repeated calls return the same key.
+/// until [`bind_device`] runs. Idempotent: repeated calls return the same key.
 pub async fn load_or_create_unlinked(store: &Store) -> Result<DeviceKey, Error> {
     if let Some(key) = load_key(store).await? {
         return Ok(key);
+    }
+    // A linked device whose key cannot be read has one: the person refused the
+    // keychain dialog, or the keychain is locked. A new key would replace the one
+    // the cloud knows, and nothing this device signs would be accepted again.
+    if is_linked(store).await?
+        && store
+            .meta_get(META_PUBKEY)
+            .await?
+            .is_some_and(|k| !k.is_empty())
+    {
+        return Err(Error::Crypto(
+            "the device key could not be read from the keychain".into(),
+        ));
     }
     let key = DeviceKey::generate();
     persist_secret(store, &key).await?;
@@ -114,10 +135,14 @@ pub async fn load_key(store: &Store) -> Result<Option<DeviceKey>, Error> {
     if let Some(key) = env_key() {
         return Ok(Some(key));
     }
-    if let Some(secret) = keychain_get(KEYCHAIN_ACCOUNT) {
+    if let Some(secret) = keychain_get(KEYCHAIN_ACCOUNT).await {
         return Ok(Some(DeviceKey::from_secret_base64(&secret)?));
     }
-    if let Some(secret) = store.meta_get(META_SECRET_FALLBACK).await? {
+    if let Some(secret) = store
+        .meta_get(META_SECRET_FALLBACK)
+        .await?
+        .filter(|s| !s.is_empty())
+    {
         return Ok(Some(DeviceKey::from_secret_base64(&secret)?));
     }
     Ok(None)
@@ -130,7 +155,7 @@ async fn persist_secret(store: &Store, key: &DeviceKey) -> Result<(), Error> {
     if env_identity() {
         return store.meta_set(META_SECRET_FALLBACK, &secret).await;
     }
-    if keychain_set(KEYCHAIN_ACCOUNT, &secret).is_ok() {
+    if keychain_set(KEYCHAIN_ACCOUNT, &secret).await.is_ok() {
         // Clear any stale fallback so the keychain is the single source.
         let _ = store.meta_set(META_SECRET_FALLBACK, "").await;
         return Ok(());
@@ -209,7 +234,10 @@ async fn persist_pending_secret(store: &Store, key: &DeviceKey) -> Result<(), Er
     if env_identity() {
         return store.meta_set(META_PENDING_SECRET, &secret).await;
     }
-    if keychain_set(KEYCHAIN_ACCOUNT_PENDING, &secret).is_ok() {
+    if keychain_set(KEYCHAIN_ACCOUNT_PENDING, &secret)
+        .await
+        .is_ok()
+    {
         // Clear any stale fallback so the keychain is the single source.
         let _ = store.meta_set(META_PENDING_SECRET, "").await;
         return Ok(());
@@ -243,7 +271,7 @@ pub async fn load_pending_key(store: &Store) -> Result<Option<(DeviceKey, String
     let in_keychain = if env_identity() {
         None // it would be another device's pending key
     } else {
-        keychain_get(KEYCHAIN_ACCOUNT_PENDING)
+        keychain_get(KEYCHAIN_ACCOUNT_PENDING).await
     };
     let secret = match in_keychain {
         Some(secret) => Some(secret),
@@ -292,7 +320,7 @@ pub async fn promote_pending_key(store: &Store) -> Result<(), Error> {
 /// harmless no-op, same as clearing an already-empty meta key.
 pub async fn clear_pending_key(store: &Store) -> Result<(), Error> {
     if !env_identity() {
-        let _ = keychain_delete(KEYCHAIN_ACCOUNT_PENDING);
+        let _ = keychain_delete(KEYCHAIN_ACCOUNT_PENDING).await;
     }
     store.meta_set(META_PENDING_SECRET, "").await?;
     store.meta_set(META_PENDING_PUBKEY, "").await?;
@@ -307,9 +335,47 @@ pub async fn device_id(store: &Store) -> Result<Option<String>, Error> {
         .filter(|s| !s.is_empty()))
 }
 
-/// Bind this device to the cloud-assigned id (called after a successful claim).
-pub async fn set_device_id(store: &Store, id: &str) -> Result<(), Error> {
-    store.meta_set(META_DEVICE_ID, id).await
+/// The generation of the cloud this device is linked to, or was last.
+pub async fn generation(store: &Store) -> Result<Option<String>, Error> {
+    Ok(store
+        .meta_get(META_GENERATION)
+        .await?
+        .filter(|s| !s.is_empty()))
+}
+
+/// Link this device: record the id and the generation the cloud returned
+/// (called after a successful claim or login).
+///
+/// On another generation than the last one, everything the device holds is owed
+/// again (DIRASH-0079), so what the old cloud acknowledged is forgotten first. A
+/// crash in between leaves the old link, which only re-sends. A new id also
+/// starts a new batch chain.
+pub async fn bind_device(store: &Store, id: &str, generation: &str) -> Result<(), Error> {
+    use crate::sync::{META_BATCH_PREV_HASH, META_BATCH_SEQ, META_CHAIN_EPOCH};
+    if self::generation(store)
+        .await?
+        .is_some_and(|old| old != generation)
+    {
+        crate::sync::forget_acknowledgements(store).await?;
+    }
+    let chained = store
+        .meta_get(META_BATCH_SEQ)
+        .await?
+        .is_some_and(|s| !s.is_empty());
+    let epoch: u32 = store
+        .meta_get(META_CHAIN_EPOCH)
+        .await?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    store
+        .meta_set_many(&[
+            (META_DEVICE_ID, id),
+            (META_GENERATION, generation),
+            (META_CHAIN_EPOCH, &(epoch + u32::from(chained)).to_string()),
+            (META_BATCH_SEQ, ""),
+            (META_BATCH_PREV_HASH, ""),
+        ])
+        .await
 }
 
 /// Whether the device has been linked (has a non-empty `device_id`).
@@ -347,24 +413,81 @@ fn keychain_entry(account: &str) -> Result<keyring_core::Entry, keyring::Error> 
     keyring_core::Entry::new(&Instance::current().keychain_service(), account)
 }
 
+/// The keychain calls running right now, and when each began.
+static IN_KEYCHAIN: Mutex<BTreeMap<u64, OffsetDateTime>> = Mutex::new(BTreeMap::new());
+
+/// Since when this process has been waiting for the OS keychain, or `None`.
+///
+/// Normally a call takes milliseconds. One that lasts means the system is
+/// asking the person, often in a dialog behind other windows (issue #270).
+pub fn keychain_waiting_since() -> Option<OffsetDateTime> {
+    lock_calls().values().min().copied()
+}
+
+fn lock_calls() -> std::sync::MutexGuard<'static, BTreeMap<u64, OffsetDateTime>> {
+    // A panic cannot leave the map half-written, so a poisoned lock is usable.
+    IN_KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Run one keychain call on its own thread and wait for it without blocking the
+/// runtime.
+///
+/// The call can last until a person answers a dialog. On a runtime thread it
+/// would stall whatever else that thread serves. `spawn_blocking` would keep the
+/// process from exiting until the dialog is answered; a plain thread does not.
+/// Dropping the returned future leaves the call running.
+async fn in_keychain<T: Send + 'static>(
+    call: impl FnOnce() -> Result<T, keyring::Error> + Send + 'static,
+) -> Result<T, keyring::Error> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    /// Ends the record even if the call panics.
+    struct Done(u64);
+    impl Drop for Done {
+        fn drop(&mut self) {
+            lock_calls().remove(&self.0);
+        }
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    lock_calls().insert(id, OffsetDateTime::now_utc());
+    let done = Done(id);
+    let spawned = std::thread::Builder::new()
+        .name("keychain".into())
+        .spawn(move || {
+            let result = call();
+            drop(done);
+            let _ = tx.send(result);
+        });
+    let failed = |e: &str| keyring::Error::PlatformFailure(e.to_string().into());
+    match spawned {
+        Ok(_) => rx
+            .await
+            .unwrap_or_else(|_| Err(failed("the keychain call panicked"))),
+        Err(e) => Err(failed(&e.to_string())),
+    }
+}
+
 /// Read a secret seed from the OS keychain under `account`; `None` on any
 /// keychain error or missing entry (callers fall back to the meta-stored
 /// seed).
-fn keychain_get(account: &str) -> Option<String> {
-    keychain_entry(account).ok()?.get_password().ok()
+async fn keychain_get(account: &'static str) -> Option<String> {
+    in_keychain(move || keychain_entry(account)?.get_password())
+        .await
+        .ok()
 }
 
 /// Store a secret seed in the OS keychain under `account`.
-fn keychain_set(account: &str, secret: &str) -> Result<(), keyring::Error> {
-    keychain_entry(account)?.set_password(secret)
+async fn keychain_set(account: &'static str, secret: &str) -> Result<(), keyring::Error> {
+    let secret = secret.to_string();
+    in_keychain(move || keychain_entry(account)?.set_password(&secret)).await
 }
 
 /// Delete a keychain entry under `account`, if one exists. Errors (including
 /// "no such entry") are the caller's to ignore — clearing a secret that was
 /// never written to the keychain (e.g. it only ever lived in the `meta`
 /// fallback) is expected, not a failure.
-fn keychain_delete(account: &str) -> Result<(), keyring::Error> {
-    keychain_entry(account)?.delete_credential()
+async fn keychain_delete(account: &'static str) -> Result<(), keyring::Error> {
+    in_keychain(move || keychain_entry(account)?.delete_credential()).await
 }
 
 #[cfg(test)]
@@ -434,12 +557,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_device_id_links_the_device() {
+    async fn bind_device_links_the_device() {
         let _lock = env_lock().await;
         use_mock_keychain();
         let store = Store::open_in_memory().await.unwrap();
         load_or_create_unlinked(&store).await.unwrap();
-        set_device_id(&store, "01DEVICEULID").await.unwrap();
+        bind_device(&store, "01DEVICEULID", "g1").await.unwrap();
         assert!(is_linked(&store).await.unwrap());
         assert_eq!(
             device_id(&store).await.unwrap().as_deref(),
@@ -521,7 +644,7 @@ mod tests {
                 .get_password()
                 .ok()
         };
-        keychain_set(KEYCHAIN_ACCOUNT, "default").unwrap();
+        keychain_set(KEYCHAIN_ACCOUNT, "default").await.unwrap();
         assert_eq!(secret("").as_deref(), Some("default"));
         assert_eq!(secret("dev"), None);
     }
@@ -534,8 +657,10 @@ mod tests {
         let _clear = ClearEnvSecret;
         use_mock_keychain();
         // The machine's real device, mid-rotation.
-        keychain_set(KEYCHAIN_ACCOUNT, "live").unwrap();
-        keychain_set(KEYCHAIN_ACCOUNT_PENDING, "live-pending").unwrap();
+        keychain_set(KEYCHAIN_ACCOUNT, "live").await.unwrap();
+        keychain_set(KEYCHAIN_ACCOUNT_PENDING, "live-pending")
+            .await
+            .unwrap();
 
         std::env::set_var(ENV_DEVICE_SECRET, DeviceKey::generate().secret_base64());
         let store = Store::open_in_memory().await.unwrap();
@@ -555,9 +680,12 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(keychain_get(KEYCHAIN_ACCOUNT).as_deref(), Some("live"));
         assert_eq!(
-            keychain_get(KEYCHAIN_ACCOUNT_PENDING).as_deref(),
+            keychain_get(KEYCHAIN_ACCOUNT).await.as_deref(),
+            Some("live")
+        );
+        assert_eq!(
+            keychain_get(KEYCHAIN_ACCOUNT_PENDING).await.as_deref(),
             Some("live-pending")
         );
     }
@@ -579,7 +707,7 @@ mod tests {
         // Establish an identity (key + pubkey) and a cloud-assigned id.
         let key = load_or_create_unlinked(&store).await.unwrap();
         let pubkey = key.public_base64();
-        set_device_id(&store, "01CLOUDDEVICEID").await.unwrap();
+        bind_device(&store, "01CLOUDDEVICEID", "g1").await.unwrap();
         assert!(is_linked(&store).await.unwrap());
 
         // Unlink: the id is cleared, but the signing key at rest (pubkey + secret)
@@ -594,12 +722,47 @@ mod tests {
         );
 
         // Re-link binds an id again against the same retained key material.
-        set_device_id(&store, "01CLOUDDEVICEID").await.unwrap();
+        bind_device(&store, "01CLOUDDEVICEID", "g1").await.unwrap();
         assert!(is_linked(&store).await.unwrap());
         assert_eq!(
             store.meta_get(META_PUBKEY).await.unwrap().as_deref(),
             Some(pubkey.as_str())
         );
+    }
+
+    /// Linking to another cloud owes it everything; linking again to the same
+    /// one does not. Either way the new device id starts its own chain.
+    #[tokio::test]
+    async fn a_new_generation_forgets_what_the_old_cloud_acknowledged() {
+        use crate::sync::{META_BATCH_SEQ, META_CHAIN_EPOCH, META_SYNC_CURSOR, META_TOKEN_CURSOR};
+        let store = Store::open_in_memory().await.unwrap();
+        let get = |k: &'static str| {
+            let store = store.clone();
+            async move { store.meta_get(k).await.unwrap().unwrap_or_default() }
+        };
+        bind_device(&store, "d1", "g1").await.unwrap();
+        assert_eq!(get(META_CHAIN_EPOCH).await, "0");
+        store
+            .meta_set_many(&[
+                (META_SYNC_CURSOR, "ev"),
+                (META_TOKEN_CURSOR, "7"),
+                (META_BATCH_SEQ, "3"),
+            ])
+            .await
+            .unwrap();
+
+        clear_device_id(&store).await.unwrap();
+        bind_device(&store, "d2", "g1").await.unwrap();
+        assert_eq!(get(META_SYNC_CURSOR).await, "ev", "the same cloud has it");
+        assert_eq!(
+            (get(META_BATCH_SEQ).await, get(META_CHAIN_EPOCH).await),
+            ("".into(), "1".into())
+        );
+
+        bind_device(&store, "d3", "g2").await.unwrap();
+        assert_eq!(get(META_SYNC_CURSOR).await, "");
+        assert_eq!(get(META_TOKEN_CURSOR).await, "");
+        assert_eq!(generation(&store).await.unwrap().as_deref(), Some("g2"));
     }
 
     #[tokio::test]
@@ -731,7 +894,7 @@ mod tests {
         // The secret landed in the keychain, under its OWN distinct account
         // (never the active key's) — exactly mirroring `persist_secret`.
         assert_eq!(
-            keychain_get(KEYCHAIN_ACCOUNT_PENDING).as_deref(),
+            keychain_get(KEYCHAIN_ACCOUNT_PENDING).await.as_deref(),
             Some(key.secret_base64().as_str())
         );
         // ...and the meta fallback was left empty — the pending seed is NOT
@@ -792,7 +955,7 @@ mod tests {
             .await
             .unwrap();
         // Confirm it actually landed in the keychain before clearing.
-        assert!(keychain_get(KEYCHAIN_ACCOUNT_PENDING).is_some());
+        assert!(keychain_get(KEYCHAIN_ACCOUNT_PENDING).await.is_some());
 
         // Also simulate a stale leftover in the meta fallback slot (e.g. an
         // earlier attempt fell back to meta before a working keychain came
@@ -805,7 +968,7 @@ mod tests {
         clear_pending_key(&store).await.unwrap();
 
         assert!(
-            keychain_get(KEYCHAIN_ACCOUNT_PENDING).is_none(),
+            keychain_get(KEYCHAIN_ACCOUNT_PENDING).await.is_none(),
             "the keychain entry must be deleted, not just shadowed by an empty meta value"
         );
         assert_eq!(

@@ -503,3 +503,102 @@ async fn a_young_session_ships_a_partial_on_first_sight_and_on_a_verdict_flip() 
 
     writer.abort();
 }
+
+/// One host id can carry several session ids (#183): a resumed or forked
+/// session keeps its host's. A child binds to the session whose event spawned
+/// it, never to a sibling that merely shares the parent's host id.
+#[tokio::test]
+async fn a_child_binds_to_the_session_that_spawned_it_not_to_a_sibling_on_its_host() {
+    const OTHER_KID: &str = "local_0a1b2c3d-0000-4ba7-966e-6d2f2eaa2147";
+    let (state, writer) = start().await;
+    let (_tmp, scratch, repo) = scratch_with_clone();
+    let cwd = scratch.display().to_string();
+    let kid_cwd = repo.display().to_string();
+    let say = |event: &str, session: &str, host: &str, cwd: &str| {
+        json!({ "hook_event_name": event, "session_id": session, "cwd": cwd,
+                "dira_env": env(host) })
+    };
+    let spawn = |session: &str, child: &str| {
+        let mut p = say("PostToolUse", session, ORCH_HOST, &cwd);
+        p["tool_name"] = "mcp__ccd_session__start_session".into();
+        p["tool_response"] = format!("Session started: {child}").into();
+        p
+    };
+
+    // Three sessions on one host. Two of them spawn a child each; the first
+    // sibling is there before, the last event of all is a sibling's too.
+    for payload in [
+        say("UserPromptSubmit", "sibling", ORCH_HOST, &cwd),
+        say("UserPromptSubmit", "one", ORCH_HOST, &cwd),
+        say("UserPromptSubmit", "two", ORCH_HOST, &cwd),
+        spawn("one", KID_HOST),
+        spawn("two", OTHER_KID),
+        say("UserPromptSubmit", "sibling", ORCH_HOST, &cwd),
+        say("UserPromptSubmit", "kid-of-two", OTHER_KID, &kid_cwd),
+        say("UserPromptSubmit", "kid-of-one", KID_HOST, &kid_cwd),
+        // A child's own host id is shared as well: both are the same child.
+        say("UserPromptSubmit", "kid-of-one-resumed", KID_HOST, &kid_cwd),
+    ] {
+        hook(&state, payload).await;
+    }
+
+    let events = wait_events(&state, 9).await;
+    let parents: std::collections::BTreeMap<&str, Option<&str>> = events
+        .iter()
+        .map(|e| (e.session_id.as_str(), e.lineage.parent_session.as_deref()))
+        .collect();
+    assert_eq!(
+        parents,
+        [
+            ("kid-of-one", Some("one")),
+            ("kid-of-one-resumed", Some("one")),
+            ("kid-of-two", Some("two")),
+            ("one", None),
+            ("sibling", None),
+            ("two", None),
+        ]
+        .into()
+    );
+    let reg = dirad::control::lock_recover(&state.sessions);
+    for (session, parent) in &parents {
+        assert_eq!(reg.parent_of(session).as_deref(), *parent, "{session}");
+    }
+    drop(reg);
+    writer.abort();
+}
+
+/// The other half of #183: a session that is nothing but a late `SessionEnd`
+/// on the orchestrator's host id is no parent, no child and no rollup.
+#[tokio::test]
+async fn a_lone_session_end_on_a_shared_host_joins_no_run_and_ships_no_rollup() {
+    let (state, writer) = start().await;
+    let (_tmp, scratch, repo) = scratch_with_clone();
+    let cwd = scratch.display().to_string();
+    let stray = json!({ "hook_event_name": "SessionEnd", "session_id": "stray",
+        "cwd": cwd, "dira_env": env(ORCH_HOST) });
+    hook(&state, stray).await;
+    hook(
+        &state,
+        json!({ "hook_event_name": "PostToolUse", "session_id": "orch", "cwd": cwd,
+        "dira_env": env(ORCH_HOST), "tool_name": "mcp__ccd_session__start_session",
+        "tool_response": format!("Session started: {KID_HOST}") }),
+    )
+    .await;
+    hook(
+        &state,
+        json!({ "hook_event_name": "PreToolUse", "tool_name": "Read", "session_id": "kid",
+        "cwd": repo.display().to_string(), "dira_env": env(KID_HOST) }),
+    )
+    .await;
+
+    let events = wait_events(&state, 3).await;
+    let of = |sid: &str| events.iter().find(|e| e.session_id == sid).unwrap();
+    assert_eq!(of("stray").lineage.parent_session, None);
+    assert_eq!(of("kid").lineage.parent_session.as_deref(), Some("orch"));
+
+    let rollups = rollups_with_end(&events, &["orch", "kid"]);
+    let shipped: Vec<&str> = rollups.iter().map(|r| r.session_id.as_str()).collect();
+    assert!(!shipped.contains(&"stray"), "{shipped:?}");
+    assert!(shipped.contains(&"orch") && shipped.contains(&"kid"));
+    writer.abort();
+}

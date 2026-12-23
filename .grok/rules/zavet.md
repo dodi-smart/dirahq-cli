@@ -58,6 +58,14 @@ agent context at session start. Keep it short and non-negotiable.
   non-technical reader can act on, words first; breakdowns follow the answer,
   never above it, and are trimmed by audience, not folded away. Absent data is
   written as words, never `0`.
+- Every local name (directory, socket, port, service, keychain entry) comes from
+  `dira_core::instance::Instance`. Never spell one out, and never touch one
+  without the `v1`: it belongs to an installed 0.x. See DIRASH-0072.
+- The release manifest is uploaded last, and `dira_release::verify` is the only
+  way to read one. `--auto` never crosses a major version. Never generate, print
+  or commit a production signing key. See DIRASH-0073.
+- Only a binary built with `DIRA_RELEASE_BUILD` replaces an install. Set it in
+  the release workflow and nowhere else. See DIRASH-0074.
 
 ### Recorded decisions (read the file before changing guarded code; ask /zavet:why)
 
@@ -124,6 +132,10 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0069 — The check catalogue ships in the contract, the recipe still does not (active)
 - DIRASH-0070 — Loop lint results ride the knowledge channel as ids and statuses (active)
 - DIRASH-0071 — A decision carries every lineage link it declares, on the wire too (active)
+- DIRASH-0072 — One instance name drives every local name, and 1.x shares none with 0.x (active)
+- DIRASH-0073 — A release is offered only with its signed manifest, and never across a major in the background (active)
+- DIRASH-0074 — Only a binary the release workflow built may replace an install (active)
+- DIRASH-0075 — TLS uses aws-lc-rs and prefers X25519MLKEM768; the bundled roots stay (active)
 
 ### Living specs (.zavet/specs/ — keep current while you work)
 

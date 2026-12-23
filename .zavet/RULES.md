@@ -54,3 +54,11 @@ agent context at session start. Keep it short and non-negotiable.
   non-technical reader can act on, words first; breakdowns follow the answer,
   never above it, and are trimmed by audience, not folded away. Absent data is
   written as words, never `0`.
+- Every local name (directory, socket, port, service, keychain entry) comes from
+  `dira_core::instance::Instance`. Never spell one out, and never touch one
+  without the `v1`: it belongs to an installed 0.x. See DIRASH-0072.
+- The release manifest is uploaded last, and `dira_release::verify` is the only
+  way to read one. `--auto` never crosses a major version. Never generate, print
+  or commit a production signing key. See DIRASH-0073.
+- Only a binary built with `DIRA_RELEASE_BUILD` replaces an install. Set it in
+  the release workflow and nowhere else. See DIRASH-0074.

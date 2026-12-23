@@ -90,7 +90,8 @@ cargo run --release -p dira-release -- verify 1.2.3 /tmp/dira-1.2.3
 | `RELEASE_ED25519_KEY and RELEASE_SLH_DSA_KEY are not set` | The environment has no secrets, or the run's branch may not use it |
 | `no signing key given is in cli/release/keys/trusted.json at this tag` | The key was pinned after this tag, or never |
 | `… is on neither develop nor main` | The tag points at a commit that was never merged |
-| `release … is incomplete: dira-v…` | A build leg did not upload its archive |
+| `release … is incomplete: dira-v…` | A build leg did not hand over its archive |
+| `dira-v… does not match the manifest` | The release's copy is not the archive that was built. Find out who replaced it before you rebuild |
 
 Fix the cause, then run **Build Release Artifacts** by hand for the tag. A manual run takes a
 release off offer until the rebuild is signed.

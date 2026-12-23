@@ -4,7 +4,7 @@
 //! Response-only and **unsigned** — like [`super::handshake`], this is NOT part
 //! of the signed request contract (`dira_contract` stays policy-free: no money,
 //! rate, or currency on the wire *request*). The daemon POSTs a signed
-//! [`dira_contract::BillingSummaryEnvelope`] to `/api/v1/billing/summary` and
+//! [`dira_contract::BillingSummaryEnvelope`] to `/api/device/v1/billing/summary` and
 //! parses this tolerant shape out of the 2xx body. Every field defaults, so an
 //! older/newer cloud degrades to "no summary" instead of erroring.
 

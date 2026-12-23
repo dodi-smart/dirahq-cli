@@ -33,7 +33,7 @@ This is the single most valuable thing to look for here.
 
 ### The device key
 
-Each device holds an Ed25519 keypair; the secret lives in the OS keychain (`keyring`) and
+Each device holds a composite ML-DSA-65 and Ed25519 keypair (RFC 10073, DIRASH-0077); the secret lives in the OS keychain (`keyring`) and
 signs attestations. Only the public key and a server-issued `device_id` are ever meant to
 leave the machine. Report any path that logs, prints, serializes into an event, writes to
 disk, or syncs the secret.

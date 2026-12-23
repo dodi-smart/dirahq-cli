@@ -34,7 +34,7 @@ fn key(first: u8) -> DeviceKey {
 
 const DEVICE_ID: &str = "01TESTDEVICE000000000000000";
 
-/// One signed case. `flip` changes a byte of the signature or its length.
+/// One signed case.
 struct Case {
     name: &'static str,
     /// The purpose to verify under.
@@ -44,8 +44,11 @@ struct Case {
     valid: bool,
     payload: Value,
     signed: Value,
-    edit: fn(Vec<u8>, &Vectors) -> Vec<u8>,
+    edit: Edit,
 }
+
+/// How a case damages the signature.
+type Edit = fn(Vec<u8>, &Vectors) -> Vec<u8>;
 
 /// What the edits need besides the signature itself.
 struct Vectors {
@@ -217,7 +220,7 @@ pub fn build_vector() -> Value {
     let ping = payloads[2].2.clone();
     let mut later = ping.clone();
     later["sentAt"] = json!("2026-06-27T10:00:01Z");
-    let edits: [(&'static str, fn(Vec<u8>, &Vectors) -> Vec<u8>); 10] = [
+    let edits: [(&'static str, Edit); 10] = [
         ("flipped_bit_in_mldsa_part", |mut s, _| {
             s[100] ^= 1;
             s

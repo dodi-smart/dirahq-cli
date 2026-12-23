@@ -2,7 +2,7 @@
 name: signing-reviewer
 description: >-
   Audits changes touching attestation signing, device identity, or auth. Use after editing
-  Ed25519 sign/verify code, JCS canonicalization, device-key handling, the OS keychain
+  sign/verify code, JCS canonicalization, device-key handling, the OS keychain
   integration, or credential storage — anywhere the Rust producer and the TS verifier must
   agree byte-for-byte. Trigger on edits to cli/core signing, cli/core/src/identity.rs,
   cli/dira/src/device.rs, the cross-language sign/verify vector, or cloud/src/lib/auth/**.
@@ -23,7 +23,8 @@ round-trip silently breaks billing proofs, and a leaked or mishandled key forges
   the serialized form on only one side. The cross-language sign→verify vector
   (`cli/core` `sign_vector` bin → `cloud/scripts/verify-vector.ts`) is the contract — if a
   change could shift bytes, it must still pass.
-- **Ed25519 usage.** `ed25519-dalek` (Rust) and `@noble/curves` (TS). Confirm verify is
+- **Composite signatures** (RFC 10073, DIRASH-0077). `ml-dsa` with `ed25519-dalek` (Rust).
+  Both halves must verify, under the context of the purpose. Confirm verify is
   actually wired and reached on every authenticated path — flag any route that accepts a
   payload without checking its signature, any helper that returns a constant instead of a
   real verification result, and any early-return or cache fast-path that skips the check.

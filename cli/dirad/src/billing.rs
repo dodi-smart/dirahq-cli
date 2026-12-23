@@ -1,7 +1,7 @@
 //! Cloud billing-summary fetch.
 //!
 //! A single background task periodically POSTs a signed
-//! [`dira_contract::BillingSummaryEnvelope`] to `{cloud_url}/api/v1/billing/summary`
+//! [`dira_contract::BillingSummaryEnvelope`] to `{cloud_url}/api/device/v1/billing/summary`
 //! and caches the cloud's billable rollup for `dira status` / `dira watch`.
 //! It mirrors the heartbeat's shape (one `reqwest::Client`, per-tick gating on
 //! `cloud_url` + `device_id`, sign-the-payload, POST the envelope) and is just
@@ -39,7 +39,8 @@
 
 use crate::heartbeat;
 use crate::state::AppState;
-use dira_contract::{BillingSummaryEnvelope, BillingSummaryRequest, SCHEMA_VERSION};
+use dira_contract::{routes, BillingSummaryEnvelope, BillingSummaryRequest, SCHEMA_VERSION};
+use dira_core::signing::SigningPurpose;
 use dira_core::sync::{parse_billing_summary_response, CachedBillingSummary, META_BILLING_SUMMARY};
 use std::time::{Duration as StdDuration, Instant};
 use time::{Duration, OffsetDateTime};
@@ -184,14 +185,19 @@ async fn fetch_once(
         return;
     }
 
-    let Some((cloud_url, device_id)) = state.cloud_link("billing").await else {
-        return; // off until a cloud_url is configured and the device is linked
+    let link = match state.cloud.open(state).await {
+        Ok(Some(link)) => link,
+        Ok(None) => return, // off until a cloud_url is configured and the device is linked
+        Err(e) => {
+            tracing::debug!("billing: not asking: {e}");
+            return;
+        }
     };
     *last_attempt = Some(Instant::now());
 
     let now = OffsetDateTime::now_utc();
     let request = BillingSummaryRequest {
-        device_id: device_id.clone(),
+        device_id: link.device_id.clone(),
         sent_at: crate::heartbeat::fmt_rfc3339(now),
         period: "week".to_string(),
     };
@@ -199,7 +205,7 @@ async fn fetch_once(
         tracing::warn!("billing: signing key unavailable");
         return;
     };
-    let sig = match device_key.sign_payload(&request) {
+    let sig = match device_key.sign_payload(SigningPurpose::BillingSummary, &request) {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!("billing: sign failed: {e}");
@@ -208,12 +214,13 @@ async fn fetch_once(
     };
     let envelope = BillingSummaryEnvelope {
         schema_version: SCHEMA_VERSION.to_string(),
-        device_id,
+        generation: link.generation.clone(),
+        device_id: link.device_id.clone(),
         payload: request,
         sig,
     };
 
-    let url = format!("{}/api/v1/billing/summary", cloud_url.trim_end_matches('/'));
+    let url = link.url(routes::BILLING_SUMMARY);
     match state
         .http
         .post(&url)
@@ -276,11 +283,9 @@ async fn fetch_once(
             tracing::debug!("billing: summary 429 (rate limited), retry_after={hint:?}");
         }
         Ok(resp) => {
-            // A 404 is simply an older cloud without the endpoint; anything else
-            // is logged and the cache (possibly stale) keeps serving status.
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            tracing::debug!("billing: summary {status}: {body}");
+            // The cache (possibly stale) keeps serving status.
+            let err = crate::cloud::refusal(&state.cloud, resp).await;
+            tracing::debug!("billing: {err}");
         }
         Err(e) => {
             tracing::debug!("billing: post summary failed: {e}");
@@ -306,7 +311,7 @@ mod tests {
         let keychain = keychain_lock().await;
         use_mock_keychain();
         let store = dira_core::Store::open_in_memory().await.unwrap();
-        dira_core::identity::set_device_id(&store, "01TESTDEVICE")
+        dira_core::identity::bind_device(&store, "01TESTDEVICE", dira_testkit::GENERATION)
             .await
             .unwrap();
         let config = dira_core::Config {
@@ -325,7 +330,7 @@ mod tests {
     /// `last_attempt` untouched (a skip is not an attempt).
     #[tokio::test]
     async fn fetch_once_skips_the_post_when_deep_idle_and_cache_already_current() {
-        let cloud = MockCloud::start(&["/api/v1/billing/summary"]).await;
+        let cloud = MockCloud::start(&[routes::BILLING_SUMMARY]).await;
         let (state, _keychain) = linked_state(&cloud).await;
 
         let mut last_attempt: Option<Instant> = None;
@@ -333,7 +338,7 @@ mod tests {
         fetch_once(&state, &mut last_attempt, &mut last_success).await;
 
         assert!(
-            cloud.requests("/api/v1/billing/summary").is_empty(),
+            cloud.requests(routes::BILLING_SUMMARY).is_empty(),
             "deep idle + a cache already reflecting the (nonexistent) activity must skip the POST"
         );
         assert!(
@@ -354,8 +359,8 @@ mod tests {
     /// regardless of how fresh the persisted cache looks.
     #[tokio::test]
     async fn run_always_fetches_on_tick_one_after_a_restart_with_a_cached_summary() {
-        let cloud = MockCloud::start(&["/api/v1/billing/summary"]).await;
-        cloud.push("/api/v1/billing/summary", MockResp::ok("{}"));
+        let cloud = MockCloud::start(&[routes::BILLING_SUMMARY]).await;
+        cloud.push(routes::BILLING_SUMMARY, MockResp::ok("{}"));
         let (state, _keychain) = linked_state(&cloud).await;
 
         // Persist a cache as if this were a prior daemon lifetime's last
@@ -380,7 +385,7 @@ mod tests {
 
         let deadline = StdDuration::from_secs(5);
         loop {
-            if !cloud.requests("/api/v1/billing/summary").is_empty() {
+            if !cloud.requests(routes::BILLING_SUMMARY).is_empty() {
                 break;
             }
             assert!(
@@ -392,7 +397,7 @@ mod tests {
         }
 
         assert_eq!(
-            cloud.requests("/api/v1/billing/summary").len(),
+            cloud.requests(routes::BILLING_SUMMARY).len(),
             1,
             "tick one must fetch exactly once"
         );
@@ -406,8 +411,8 @@ mod tests {
     /// tick instead of trusting a stale flag.
     #[tokio::test]
     async fn fetch_once_does_not_skip_when_not_deep_idle() {
-        let cloud = MockCloud::start(&["/api/v1/billing/summary"]).await;
-        cloud.push("/api/v1/billing/summary", MockResp::ok("{}"));
+        let cloud = MockCloud::start(&[routes::BILLING_SUMMARY]).await;
+        cloud.push(routes::BILLING_SUMMARY, MockResp::ok("{}"));
         let (state, _keychain) = linked_state(&cloud).await;
 
         let ev = dira_core::model::RawEvent {
@@ -438,7 +443,7 @@ mod tests {
         fetch_once(&state, &mut last_attempt, &mut last_success).await;
 
         assert_eq!(
-            cloud.requests("/api/v1/billing/summary").len(),
+            cloud.requests(routes::BILLING_SUMMARY).len(),
             1,
             "an active/recently-active device must still fetch, licensing last_success or not"
         );
@@ -450,9 +455,9 @@ mod tests {
     /// Retry-After" contract without waiting out real time in the test.
     #[tokio::test]
     async fn fetch_429_pushes_last_attempt_out_by_retry_after() {
-        let cloud = MockCloud::start(&["/api/v1/billing/summary"]).await;
+        let cloud = MockCloud::start(&[routes::BILLING_SUMMARY]).await;
         cloud.push(
-            "/api/v1/billing/summary",
+            routes::BILLING_SUMMARY,
             MockResp::status(429, r#"{"error":"rate_limited","retryAfterSecs":120}"#)
                 .with_header("Retry-After", "120"),
         );
@@ -487,9 +492,9 @@ mod tests {
     /// `MAX_RETRY_AFTER_WAIT` well before reaching the `Instant` arithmetic.
     #[tokio::test]
     async fn fetch_429_with_an_absurd_retry_after_is_capped_and_does_not_panic() {
-        let cloud = MockCloud::start(&["/api/v1/billing/summary"]).await;
+        let cloud = MockCloud::start(&[routes::BILLING_SUMMARY]).await;
         cloud.push(
-            "/api/v1/billing/summary",
+            routes::BILLING_SUMMARY,
             MockResp::status(429, "").with_header("Retry-After", &u64::MAX.to_string()),
         );
         let (state, _keychain) = linked_state(&cloud).await;
@@ -513,8 +518,8 @@ mod tests {
     /// this file's existing "log and keep the cache" style.
     #[tokio::test]
     async fn fetch_429_without_hint_leaves_the_ordinary_gap() {
-        let cloud = MockCloud::start(&["/api/v1/billing/summary"]).await;
-        cloud.push("/api/v1/billing/summary", MockResp::status(429, ""));
+        let cloud = MockCloud::start(&[routes::BILLING_SUMMARY]).await;
+        cloud.push(routes::BILLING_SUMMARY, MockResp::status(429, ""));
         let (state, _keychain) = linked_state(&cloud).await;
 
         let mut last_attempt: Option<Instant> = None;

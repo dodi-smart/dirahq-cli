@@ -1,10 +1,10 @@
 ---
 title: Cloud agent runtimes (teleport)
-version: 4
+version: 5
 origin: session
 verified: false
 confidence: high
-date: 2026-10-27
+date: 2026-12-24
 paths:
   - cli/dira/src/cloud_init.rs
   - cli/dira/templates/
@@ -13,7 +13,7 @@ paths:
   - cli/core/src/httpclient.rs
   - cli/dira/src/device.rs
   - cli/dira/src/json_splice.rs
-decisions: [D-0001, D-0009, D-0011, DIRASH-0029, DIRASH-0033, DIRASH-0037, DIRASH-0038, DIRASH-0047, DIRASH-0073, DIRASH-0075]
+decisions: [D-0001, D-0009, D-0011, DIRASH-0029, DIRASH-0033, DIRASH-0037, DIRASH-0038, DIRASH-0047, DIRASH-0073, DIRASH-0075, DIRASH-0078, DIRASH-0079]
 checks:
   - a committed hook command exits 0 without its script and passes the script's status through with it; refresh upgrades the unguarded spelling :: cargo test -p dira --bin dira -- cloud_init::tests::guarded_commands_exit_zero_without_the_script_and_run_it_with cloud_init::tests::replace_mode_upgrades_the_unguarded_spelling
   - status: freshness/pin/per-harness judgment matches what apply would do :: cargo test -p dira --bin dira -- cloud_init::tests::status_
@@ -35,7 +35,7 @@ checks:
   - sync cadence knobs clamp and default to the historical constants, DIRA_SYNC_BACKSTOP_SECS reaches sync_backstop() :: cargo test -p dira-core --lib -- config::tests::sync_cadence config::tests::env_sync_backstop_secs_reaches_sync_backstop
   - cloud doctor judges :: cargo test -p dira --bin dira -- doctor::checks::tests::a_cloud
   - a real agent session in a simulated cloud runtime is captured :: sh .github/scripts/cloud-capture-smoke.sh
-  - 1.4 runtime fields round-trip and stay off pre-1.4 wires :: cargo test -p dira-contract -- session_runtime_roundtrips
+  - runtime fields round-trip and are omitted when absent :: cargo test -p dira-contract -- session_runtime_roundtrips
   - the daemon stamps rollups only inside a detected cloud runtime :: cargo test -p dirad --lib -- rollups_carry_the_cloud_runtime
   - bootstrap template is syntactically valid POSIX sh and shellcheck-clean :: sh -n cli/dira/templates/dira-bootstrap.sh && shellcheck -s sh cli/dira/templates/dira-bootstrap.sh
 ---
@@ -227,8 +227,8 @@ live wiring instead (DIRASH-0037).
   a stray `CLAUDE_CODE_REMOTE_SESSION_ID` from the environment; that field is
   now read only inside the claude-web detection branch.
 - Headless identity is a **runner token**: `dira device link --runner-token`
-  (env `DIRA_RUNNER_TOKEN`) POSTs `{ runnerToken, ed25519Pubkey, label,
-  clientNonce }` to the same `/api/v1/devices/claim` endpoint, never touches
+  (env `DIRA_RUNNER_TOKEN`) POSTs the same signed `ClaimEnvelope` to
+  `/api/device/v1/claim`, with a `runner_token` credential (DIRASH-0078), never touches
   a TTY, and keeps every code-claim invariant — the cloud assigns the device
   id, nothing persists until it does, retries are nonce-idempotent (a pending
   claim nonce is persisted in `meta` before the POST and cleared only after a
@@ -277,7 +277,7 @@ live wiring instead (DIRASH-0037).
   `cloud.bootstrap`; its `DIRA_EXTRA_CA_CERTS`-readability arm runs *before*
   the runtime gate, so an unreadable bundle is reported on any machine, not
   only inside a detected runtime), `cloud.reachability` (one GET of
-  `/api/v1/meta`, but **only when a cloud runtime is detected or the caller
+  `/api/device/v1/meta`, but **only when a cloud runtime is detected or the caller
   names `cloud.reachability` explicitly via `--check`** — never on a bare
   `dira doctor` on a plain machine, an explicit, recorded exemption from
   D-0006 scoped to this one check; `connect_timeout(1500ms)`, request
@@ -351,24 +351,20 @@ live wiring instead (DIRASH-0037).
   or an explicit `--check cloud.reachability`, and never returns `fail` — the
   D-0006 exemption is scoped to that one probe.
 
-## Runner-token endpoint contract (for dirahq-cloud)
+## Runner-token claims, as the cloud sees them
 
-The CLI ships this claim variant dark until the cloud implements it:
+The shapes are the contract's: `ClaimEnvelope` with `credential.kind =
+"runner_token"`, answered by `DeviceBinding` (`contract/src/device.rs`).
 
-- `POST /api/v1/devices/claim` with body
-  `{ "runnerToken": string, "ed25519Pubkey": string, "label": string|null,
-  "clientNonce": string }` (the `code` field is absent — its presence selects
-  the interactive variant).
 - Runner tokens are minted and revoked on the dashboard's Connections page,
   scoped to a workspace (recommended: per cloud environment). Anyone holding
   the token can mint devices into that workspace, so it is shown once (only a
   hash is stored) and revocable. Revocation is **fail-closed**: it stops new
   claims AND rejects further ingest/presence from every device the token
   minted — the kill switch for a leaked credential. Already-synced data is
-  untouched. Claim errors are JSON: `404 {"error":"invalid_token"}` for an
-  unknown token, `403 {"error":"revoked_token"}` for a revoked one; the CLI
-  surfaces them verbatim.
-- A successful claim returns `{ "deviceId": string }` for an
+  untouched. An unknown or revoked token is a 400 `invalid_code`; the CLI
+  prints the message. Never a 404, which means there is no cloud (DIRASH-0079).
+- A successful claim makes an
   **ephemeral device** bound to the token (`devices.kind = 'runner'`,
   `runner_token_id` set). Runner devices never appear individually in the
   dashboard's devices list — they are grouped read-time under their token's
@@ -376,10 +372,8 @@ The CLI ships this claim variant dark until the cloud implements it:
   blow up Connections/settings. Device rows are kept forever regardless
   (proof signatures verify against the stored pubkey); hygiene is a display
   concern, not a deletion sweep.
-- Idempotency: `(runnerToken, clientNonce)` collapses a retried claim onto
-  the same device row, mirroring `(code, clientNonce)`.
-- Unknown-field tolerance: an older cloud must reject an unrecognized claim
-  body with a 4xx and a JSON `{"error": ...}`; the CLI surfaces it verbatim.
+- Idempotency: the credential and `clientNonce` together collapse a retried claim
+  onto the same device row.
 
 ## Checks
 
@@ -417,7 +411,7 @@ The CLI ships this claim variant dark until the cloud implements it:
   cargo test -p dira --bin dira -- doctor::checks::tests::a_cloud
 - a real agent session in a simulated cloud runtime is captured ::
   sh .github/scripts/cloud-capture-smoke.sh
-- 1.4 runtime fields round-trip and stay off pre-1.4 wires ::
+- runtime fields round-trip and are omitted when absent ::
   cargo test -p dira-contract -- session_runtime_roundtrips
 - the daemon stamps rollups only inside a detected cloud runtime ::
   cargo test -p dirad --lib -- rollups_carry_the_cloud_runtime

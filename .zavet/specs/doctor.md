@@ -1,17 +1,17 @@
 ---
 title: Diagnostics — dira doctor and the capture probe
-version: 7
+version: 8
 origin: session
 verified: false
 confidence: high
-date: 2026-12-23
+date: 2026-12-24
 paths:
   - cli/dira/src/doctor/**
   - cli/dirad/src/probe.rs
   - cli/dira/src/hook_health.rs
   - cli/dira/src/init.rs
   - cli/ipc/src/elevation.rs
-decisions: [D-0004, D-0006, D-0008, D-0009, D-0016, D-0018, D-0019, D-0020, D-0021, DIRASH-0022, DIRASH-0023, DIRASH-0029, DIRASH-0033, DIRASH-0039, DIRASH-0049, DIRASH-0080]
+decisions: [D-0004, D-0006, D-0008, D-0009, D-0016, D-0018, D-0019, D-0020, D-0021, DIRASH-0022, DIRASH-0023, DIRASH-0029, DIRASH-0033, DIRASH-0039, DIRASH-0049, DIRASH-0080, DIRASH-0079, DIRASH-0086]
 checks:
   - a stale hook.sh warns and names dira onboard :: cargo test -p dira --bin dira -- doctor::checks::tests::a_stale_hook_sh_warns_with_onboard_as_the_remedy
   - a present but unwired harness config warns :: cargo test -p dira --bin dira -- doctor::checks::tests::a_present_but_unwired_harness_config_warns
@@ -27,6 +27,7 @@ checks:
   - only a windows pipe gets the Administrator hint :: cargo test -p dira --bin dira -- client::tests::only_a_windows_pipe_gets_the_administrator_hint
   - the unix socket advice never mentions elevation :: cargo test -p dira-ipc -- elevation::tests::the_unix_socket_advice_never_mentions_elevation
   - device.link reports pending token rows :: cargo test -p dira --bin dira -- doctor::checks::tests::device_link_reports_pending_token_rows
+  - a keychain wait and a silent sync are not healthy :: cargo test -p dira --bin dira -- doctor::checks::tests::a_wait_for_the_keychain_and_a_silent_sync_are_not_healthy
   - a home-relative hook binary counts once :: cargo test -p dira --bin dira -- doctor::checks::tests::exe_path_counts_a_home_relative_binary_once
 ---
 
@@ -44,7 +45,7 @@ was listening, commit capture worked, and cloud sync was green. The one
 broken link was the hook shim's connect to the control channel, and nothing
 exercised it.
 
-The command has two halves. Twenty-one **static checks** read the daemon, the
+The command has two halves. Twenty-two **static checks** read the daemon, the
 store, the harness configs, the cloud state and whether self-update is landing.
 One opt-in **capture probe** (`--probe`) injects a synthetic hook through the
 command string the harness config actually invokes and verifies a row lands.
@@ -83,6 +84,13 @@ or yields (see Behavior below).
   - Quarantined chunks: warn, remedy `dira device resync`.
   - Spooled hooks while the daemon replays them: warn.
   - `hook.breadcrumb` now says the failed hooks are kept in the spool, not lost.
+
+- `daemon.device_key` warns while dirad waits for the OS keychain, since when and
+  what to click (DIRASH-0086). It reads the daemon's own report and never asks the
+  keychain. `sync.health` also warns when rows wait and the last sync attempt is
+  15 minutes old, because a success recorded before dirad got stuck looks healthy.
+- `sync.health` says in words why sync is paused: no 1.x cloud at the address,
+  another cloud than the linked one, or no device key.
 
 - Checks run in cause-first order: daemon reachability, then the daemon's own
   self-report, then the store, then hook wiring, then the cloud. A user reading

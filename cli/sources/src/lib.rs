@@ -48,7 +48,7 @@ pub struct Normalized {
     /// Empty for every harness but Claude Code. Boxed: every hook rides the
     /// writer queue, and most carry no hints at all.
     pub hints: Box<Hints>,
-    /// Contract 2.0 counts derived from the tool input, which is then dropped
+    /// Counts derived from the tool input, which is then dropped
     /// (DIRASH-0052). Default for every harness but Claude Code. `default` so
     /// a spool record written before this field existed still reads. Boxed
     /// like `hints`, to keep the writer queue's messages small.

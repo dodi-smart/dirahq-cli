@@ -8,8 +8,11 @@
 //! Now the same chunk failing [`THRESHOLD`] times in a row with such a
 //! rejection is quarantined: the cursors advance to the chunk's high-water
 //! marks and the chunk's bounds and reason are kept in `meta` for `dira doctor`
-//! and `dira device resync`. Nothing is deleted locally, and anything that is
-//! not a content rejection (auth, schema skew, 429, 5xx, network) never counts.
+//! and `dira device resync`. Nothing is deleted locally.
+//!
+//! What counts is `crate::cloud::set_aside`'s to say: only an answer in which
+//! this device's own cloud judged this batch. A cloud that is missing (404, 410)
+//! or another one never counts (DIRASH-0079).
 
 use dira_core::Store;
 use serde::{Deserialize, Serialize};
@@ -19,7 +22,7 @@ pub const THRESHOLD: u32 = 5;
 /// The newest entries kept in the quarantine list.
 const KEEP: usize = 100;
 
-const META_POISON: &str = "sync_poison";
+pub(crate) const META_POISON: &str = "sync_poison";
 pub use dira_core::sync::META_SYNC_QUARANTINE as META_QUARANTINE;
 
 /// The cursors a chunk would have advanced to on success.

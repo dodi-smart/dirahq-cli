@@ -556,7 +556,7 @@ fn add_links(cap: &mut ZavetDecisionCapture, kind: &str, value: &FmValue, cfg: &
     };
     for r in raw {
         let id = canonical_decision_id(&r, cfg.id_width);
-        // The single-value fields older clouds read: the last one wins, and
+        // The single-value fields local display reads: the last one wins, and
         // `supersedes` stays verbatim, as both always have.
         match kind {
             "supersedes" => cap.supersedes = non_empty(&r).or(cap.supersedes.take()),

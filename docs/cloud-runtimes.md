@@ -116,7 +116,7 @@ local store has seen events from that still pin an older `dira`. Pass
 On the dashboard's **Connections** page, mint a **runner token** (one per
 cloud environment is good hygiene). A runner token is the headless sibling of
 the one-time link code: the VM presents it to
-`POST /api/v1/devices/claim` and receives a fresh, ephemeral, server-assigned
+`POST /api/device/v1/claim` and receives a fresh, ephemeral, server-assigned
 device identity — no keyboard, no keychain. Tokens are revocable; treat them
 like any credential.
 
@@ -188,7 +188,7 @@ $ dira doctor --json
 Three checks cover the cloud path: `cloud.runtime` (runtime detected,
 provisioning env present; `skip` outside a cloud runtime — there's nothing to
 have evaluated), `cloud.reachability` (one GET against your cloud's
-`/api/v1/meta` — a TLS failure points at `DIRA_EXTRA_CA_CERTS`, anything else
+`/api/device/v1/meta` — a TLS failure points at `DIRA_EXTRA_CA_CERTS`, anything else
 at the network allowlist; this one only fires its GET automatically inside a
 detected cloud runtime, which a cloud session is, so it runs here — on your
 own machine it stays `skip` unless you name it with

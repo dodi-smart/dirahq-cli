@@ -864,7 +864,7 @@ pub mod error_codes {
     pub const STALE_REQUEST: &str = "stale_request";
     /// 409. `rotatedAt` is not newer than the last rotation.
     pub const STALE_ROTATION: &str = "stale_rotation";
-    /// 400. No such code, or it expired.
+    /// 400. No such link code or runner token, or it expired or was revoked.
     pub const INVALID_CODE: &str = "invalid_code";
     /// 409. The code was spent by a different request.
     pub const CODE_USED: &str = "code_used";

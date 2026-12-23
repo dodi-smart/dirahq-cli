@@ -1,6 +1,6 @@
 //! Knowledge sync task (M2): ship zavet decisions, specs, trailer refs, guard
 //! events, per-repo coverage stats and loop recipe lint results (DIRASH-0070)
-//! to `POST /api/v1/knowledge`.
+//! to `POST /api/device/v1/knowledge`.
 //!
 //! A deliberately smaller sibling of [`crate::sync`]: same debounce/backstop
 //! shape, same signing rule, same cursor-after-2xx discipline — but its own
@@ -15,24 +15,22 @@
 //!   ([`dira_contract::KnowledgeBatch::strip_content`]) and retry once. Sync
 //!   never wedges; content never lands without both consents.
 //!
-//! A 404 means the cloud predates the endpoint — treated as quietly skipped
-//! (health kind `endpoint_missing`), not an error worth logging loudly.
+//! Everything else the cloud can answer is read as for attestations
+//! ([`crate::cloud`]).
 
+use crate::cloud::{self, Link, SyncError};
 use crate::state::AppState;
-use crate::sync::{
-    next_backoff, record_channel_health, retry_after_from_headers, transient_wait, HealthChannel,
-    MAX_BACKOFF,
+use crate::sync::{next_backoff, record_channel_health, wait_after, HealthChannel, MAX_BACKOFF};
+use dira_contract::{
+    error_codes, routes, KnowledgeEnvelope, KnowledgeLoopLint, KnowledgeRepoStats, SCHEMA_VERSION,
 };
-use dira_contract::{KnowledgeEnvelope, KnowledgeLoopLint, KnowledgeRepoStats, SCHEMA_VERSION};
-use dira_core::identity;
-use dira_core::signing::DeviceKey;
+use dira_core::signing::{DeviceKey, SigningPurpose};
 use dira_core::store::{ZavetDecisionRow, ZavetSpecRow};
 use dira_core::sync::knowledge::{
-    apply_spec_refs, build_knowledge_batches, knowledge_batch_id, loop_lint_ack,
-    parse_knowledge_response, trailer_spec_refs, KnowledgeChunk, KnowledgeTier,
-    KNOWLEDGE_CHUNK_ITEMS, META_KNOWLEDGE_DECISION_CURSOR, META_KNOWLEDGE_GUARD_CURSOR,
-    META_KNOWLEDGE_HEALTH, META_KNOWLEDGE_SPEC_CURSOR, META_KNOWLEDGE_STATS_PREFIX,
-    META_KNOWLEDGE_TRAILER_CURSOR,
+    apply_spec_refs, build_knowledge_batches, knowledge_batch_id, loop_lint_ack, trailer_spec_refs,
+    KnowledgeChunk, KnowledgeTier, KNOWLEDGE_CHUNK_ITEMS, META_KNOWLEDGE_DECISION_CURSOR,
+    META_KNOWLEDGE_GUARD_CURSOR, META_KNOWLEDGE_HEALTH, META_KNOWLEDGE_SPEC_CURSOR,
+    META_KNOWLEDGE_STATS_PREFIX, META_KNOWLEDGE_TRAILER_CURSOR,
 };
 use dira_core::{config::KnowledgeSyncMode, project};
 use std::collections::HashSet;
@@ -100,6 +98,7 @@ async fn run(state: AppState, mut rx: mpsc::Receiver<()>) {
             }
         }
 
+        // The attestation task reports a missing key.
         let Some(device_key) = state.device_key().await else {
             continue;
         };
@@ -116,37 +115,18 @@ async fn run(state: AppState, mut rx: mpsc::Receiver<()>) {
             }
             Err(err) => {
                 // One shared failure tail: each arm only picks its health kind
-                // and wait (logging at its own level); the health/backoff
-                // bookkeeping below is identical for all of them.
+                // and wait (logging at its own level).
                 let (kind, wait) = match &err {
-                    KError::Transient {
-                        message,
-                        retry_after,
-                    } => {
-                        let wait = transient_wait(*retry_after, backoff);
+                    KError::Sync(e) => {
+                        // A rejected signature waits for the attestation task: it
+                        // owns the pending-key self-heal (WP-B1b), and a rotation
+                        // it promotes invalidates the shared cached key.
+                        let wait = wait_after(e, backoff);
                         tracing::warn!(
-                            "knowledge sync: transient failure, backing off {wait:?}: {message}"
+                            "knowledge sync: {} failure, backing off {wait:?}: {e}",
+                            e.kind()
                         );
-                        ("transient", wait)
-                    }
-                    KError::ReLinkRequired => {
-                        tracing::error!(
-                            "knowledge sync: cloud rejected device (unknown_device) — re-link \
-                             required"
-                        );
-                        ("unknown_device", StdDuration::ZERO)
-                    }
-                    KError::SignatureRejected => {
-                        // The attestation task owns the pending-key self-heal
-                        // (WP-B1b); a rotation it promotes invalidates the
-                        // shared cached key, so this task recovers on its next
-                        // tick without duplicating that machinery here. Until
-                        // then, ceiling backoff.
-                        tracing::error!(
-                            "knowledge sync: signature rejected — waiting for the attestation \
-                             task's key recovery (or `dira device link`)"
-                        );
-                        ("signature_rejected", MAX_BACKOFF)
+                        (e.kind(), wait)
                     }
                     KError::ContentNotAllowed => {
                         // Consumed inside `flush_knowledge` (the downgrade
@@ -165,18 +145,6 @@ async fn run(state: AppState, mut rx: mpsc::Receiver<()>) {
                              screen to start receiving"
                         );
                         ("knowledge_disabled", MAX_BACKOFF)
-                    }
-                    KError::SchemaSkew(body) => {
-                        tracing::error!(
-                            "knowledge sync: cloud rejected our contract version — upgrade \
-                             daemon or cloud: {body}"
-                        );
-                        ("schema_skew", MAX_BACKOFF)
-                    }
-                    KError::Fatal(e) => {
-                        let wait = next_backoff(backoff);
-                        tracing::warn!("knowledge sync: error, backing off {wait:?}: {e}");
-                        ("fatal", wait)
                     }
                 };
                 backoff = wait;
@@ -197,27 +165,30 @@ async fn run(state: AppState, mut rx: mpsc::Receiver<()>) {
 enum Outcome {
     Synced,
     Nothing,
-    /// Not running, with the health kind saying why (`"off"`, `"skipped"`,
-    /// `"endpoint_missing"`).
+    /// Not running, with the health kind saying why (`"off"`, `"skipped"`).
     Skipped(&'static str),
 }
 
 #[cfg_attr(test, derive(Debug))]
 enum KError {
-    Transient {
-        message: String,
-        retry_after: Option<StdDuration>,
-    },
-    ReLinkRequired,
-    SignatureRejected,
+    /// What any sender can meet.
+    Sync(SyncError),
     /// 400 `content_not_allowed`: the batch carried content the workspace has
     /// not opted into. Consumed inside [`flush_knowledge`] (the metadata
     /// downgrade-and-retry); never escapes to the run loop.
     ContentNotAllowed,
     /// 403 `knowledge_disabled`: the workspace opted out.
     Disabled,
-    SchemaSkew(String),
-    Fatal(String),
+}
+
+impl From<SyncError> for KError {
+    fn from(e: SyncError) -> Self {
+        Self::Sync(e)
+    }
+}
+
+fn fatal(message: String) -> KError {
+    KError::Sync(SyncError::Fatal(message))
 }
 
 /// One knowledge flush. Re-reads the knob + linkage every call so config and
@@ -233,13 +204,8 @@ async fn flush_knowledge(
         KnowledgeSyncMode::Metadata => KnowledgeTier::Metadata,
         KnowledgeSyncMode::Full => KnowledgeTier::Full,
     };
-    let Some(cloud_url) = state.config.cloud_url.clone() else {
+    let Some(link) = state.cloud.open(state).await? else {
         return Ok(Outcome::Skipped("skipped"));
-    };
-    let device_id = match identity::device_id(&state.store).await {
-        Ok(Some(id)) => id,
-        Ok(None) => return Ok(Outcome::Skipped("skipped")),
-        Err(e) => return Err(KError::Fatal(format!("read device_id: {e}"))),
     };
 
     // 2. Snapshot the four cursors.
@@ -250,7 +216,7 @@ async fn flush_knowledge(
         .store
         .meta_get(META_KNOWLEDGE_GUARD_CURSOR)
         .await
-        .map_err(|e| KError::Fatal(format!("read guard cursor: {e}")))?
+        .map_err(|e| fatal(format!("read guard cursor: {e}")))?
         .unwrap_or_default();
 
     // 3. Load the windows (bounded; the next flush continues where this ends).
@@ -259,22 +225,22 @@ async fn flush_knowledge(
         .store
         .zavet_decisions_since(decision_seq, limit)
         .await
-        .map_err(|e| KError::Fatal(format!("load decisions: {e}")))?;
+        .map_err(|e| fatal(format!("load decisions: {e}")))?;
     let specs = state
         .store
         .zavet_specs_since(spec_seq, limit)
         .await
-        .map_err(|e| KError::Fatal(format!("load specs: {e}")))?;
+        .map_err(|e| fatal(format!("load specs: {e}")))?;
     let trailers = state
         .store
         .zavet_trailers_since(trailer_rowid, limit * 4)
         .await
-        .map_err(|e| KError::Fatal(format!("load trailers: {e}")))?;
+        .map_err(|e| fatal(format!("load trailers: {e}")))?;
     let guard_events = state
         .store
         .zavet_guard_events_since(&guard_id, limit * 10)
         .await
-        .map_err(|e| KError::Fatal(format!("load guard events: {e}")))?;
+        .map_err(|e| fatal(format!("load guard events: {e}")))?;
     // Resolved once: both snapshots walk the same repos, and each lookup
     // shells out to git.
     let roots = known_repo_roots(state);
@@ -283,7 +249,7 @@ async fn flush_knowledge(
 
     let now = crate::heartbeat::fmt_rfc3339(time::OffsetDateTime::now_utc());
     let mut chunks = build_knowledge_batches(
-        &device_id,
+        &link.device_id,
         &now,
         tier,
         &decisions,
@@ -326,7 +292,7 @@ async fn flush_knowledge(
         }
     }
 
-    match post_chunks(state, device_key, client, &cloud_url, &chunks).await {
+    match post_chunks(state, device_key, client, &link, &chunks).await {
         Err(KError::ContentNotAllowed) if tier == KnowledgeTier::Full => {
             // The workspace accepts metadata only — downgrade THIS window in
             // place ([`KnowledgeBatch::strip_content`]) and retry once. The
@@ -351,7 +317,7 @@ async fn flush_knowledge(
                     chunk
                 })
                 .collect();
-            match post_chunks(state, device_key, client, &cloud_url, &stripped).await {
+            match post_chunks(state, device_key, client, &link, &stripped).await {
                 Err(KError::ContentNotAllowed) => Err(metadata_rejected()),
                 other => other,
             }
@@ -467,23 +433,24 @@ async fn resolve_repo_text(
 /// The cloud answered `content_not_allowed` to a batch that already carried no
 /// content — nothing left to strip, so surface it as a plain fatal error.
 fn metadata_rejected() -> KError {
-    KError::Fatal("cloud answered content_not_allowed to a metadata-tier batch".into())
+    fatal("cloud answered content_not_allowed to a metadata-tier batch".into())
 }
 
 async fn post_chunks(
     state: &AppState,
     device_key: &DeviceKey,
     client: &reqwest::Client,
-    cloud_url: &str,
+    link: &Link,
     chunks: &[KnowledgeChunk],
 ) -> Result<Outcome, KError> {
-    let url = format!("{}/api/v1/knowledge", cloud_url.trim_end_matches('/'));
+    let url = link.url(routes::KNOWLEDGE);
     for chunk in chunks {
         let sig = device_key
-            .sign_payload(&chunk.batch)
-            .map_err(|e| KError::Fatal(format!("sign: {e}")))?;
+            .sign_payload(SigningPurpose::Knowledge, &chunk.batch)
+            .map_err(|e| fatal(format!("sign: {e}")))?;
         let envelope = KnowledgeEnvelope {
             schema_version: SCHEMA_VERSION.to_string(),
+            generation: link.generation.clone(),
             device_id: chunk.batch.device_id.clone(),
             payload: chunk.batch.clone(),
             sig,
@@ -494,52 +461,25 @@ async fn post_chunks(
             .json(&envelope)
             .send()
             .await
-            .map_err(|e| KError::Transient {
+            .map_err(|e| SyncError::Transient {
                 message: format!("post: {e}"),
                 retry_after: None,
             })?;
-        let status = resp.status();
-        let retry_after = retry_after_from_headers(resp.headers());
-        let body = resp.text().await.unwrap_or_default();
-
-        if status == reqwest::StatusCode::NOT_FOUND {
-            // Older cloud without the endpoint — quiet skip, try again later.
-            tracing::debug!("knowledge sync: cloud has no /api/v1/knowledge yet (404)");
-            return Ok(Outcome::Skipped("endpoint_missing"));
-        }
-        if status.as_u16() == 429 || status.is_server_error() {
-            return Err(KError::Transient {
-                message: format!("cloud answered {status}"),
-                retry_after,
-            });
-        }
-        if !status.is_success() {
-            // Quiet fallback on purpose: an ERROR body that isn't our JSON is
-            // ordinary (a proxy's HTML, a bare string), not contract drift. The
-            // empty `error` code then falls through to the `_` arm below, which
-            // carries the raw body into the message — so nothing is lost.
-            let parsed = parse_knowledge_response(&body).unwrap_or_default();
-            return Err(match parsed.error.as_str() {
-                "unknown_device" => KError::ReLinkRequired,
-                "bad_signature" => KError::SignatureRejected,
-                "knowledge_disabled" => KError::Disabled,
-                "content_not_allowed" => KError::ContentNotAllowed,
-                "unsupported_schema_version" => KError::SchemaSkew(body),
-                _ => KError::Fatal(format!("cloud answered {status}: {body}")),
+        if !resp.status().is_success() {
+            let (code, err) = cloud::refusal_with_code(&state.cloud, resp).await;
+            return Err(match code.as_str() {
+                error_codes::KNOWLEDGE_DISABLED => KError::Disabled,
+                error_codes::CONTENT_NOT_ALLOWED => KError::ContentNotAllowed,
+                _ => err.into(),
             });
         }
 
-        // 2xx — epoch handling first, then advance cursors. Unlike the error
-        // arm above, an unreadable body here IS drift: it drops the `dataEpoch`
-        // the reset handshake rides on (#104).
-        let parsed = parse_knowledge_response(&body).unwrap_or_else(|e| {
-            dira_core::sync::warn_unreadable_body("knowledge_response", &e, &body);
-            Default::default()
-        });
-        if let Some(epoch) = parsed.sync.data_epoch.as_deref() {
+        // Epoch handling first, then advance cursors.
+        let ack = cloud::ack(&state.cloud, resp, &chunk.batch.batch_id).await?;
+        if let Some(epoch) = ack.data_epoch.as_deref() {
             if crate::sync::note_data_epoch(state, epoch)
                 .await
-                .map_err(KError::Fatal)?
+                .map_err(fatal)?
             {
                 // The cloud was reset: every cursor (attestation + knowledge)
                 // was just blanked. Abort this flush — the next one re-sends
@@ -547,6 +487,7 @@ async fn post_chunks(
                 return Ok(Outcome::Synced);
             }
         }
+        cloud::all_stored(&ack)?;
         if let Some(id) = &chunk.cursor_guard_id {
             meta_put(state, META_KNOWLEDGE_GUARD_CURSOR, id).await?;
         }
@@ -574,7 +515,7 @@ async fn meta_i64(state: &AppState, key: &str) -> Result<i64, KError> {
         .store
         .meta_get(key)
         .await
-        .map_err(|e| KError::Fatal(format!("read {key}: {e}")))?
+        .map_err(|e| fatal(format!("read {key}: {e}")))?
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0))
 }
@@ -584,7 +525,7 @@ async fn meta_put(state: &AppState, key: &str, value: &str) -> Result<(), KError
         .store
         .meta_set(key, value)
         .await
-        .map_err(|e| KError::Fatal(format!("store {key}: {e}")))
+        .map_err(|e| fatal(format!("store {key}: {e}")))
 }
 
 /// Every repo the daemon has a working directory for, with its root. A repo
@@ -1018,7 +959,7 @@ mod tests {
 
     async fn linked_state(cloud: &MockCloud, knob: KnowledgeSyncMode) -> AppState {
         let store = dira_core::Store::open_in_memory().await.unwrap();
-        dira_core::identity::set_device_id(&store, "01TESTDEVICE")
+        dira_core::identity::bind_device(&store, "01TESTDEVICE", dira_testkit::GENERATION)
             .await
             .unwrap();
         store
@@ -1082,14 +1023,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_loop_recipe_sends_ids_and_statuses_and_no_recipe_text() {
-        let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
         let (state, _repo) =
             state_with_recipe(&cloud, KnowledgeSyncMode::Full, Some(LOOP_RECIPE)).await;
-        cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         flush_knowledge(&state, &DeviceKey::generate(), &state.http)
             .await
             .unwrap();
-        let body = &cloud.requests("/api/v1/knowledge")[0];
+        let body = &cloud.requests(routes::KNOWLEDGE)[0];
         let l = &loop_lints(body)[0];
         assert_eq!(l["repoCanonical"], "github.com/acme/api");
         assert_eq!(l["recipePath"], ".dira/loop.yml");
@@ -1119,17 +1060,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_loop_lint_is_resent_only_when_unacknowledged_or_changed() {
-        let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
         let (state, repo) =
             state_with_recipe(&cloud, KnowledgeSyncMode::Metadata, Some(LOOP_RECIPE)).await;
         let key = DeviceKey::generate();
 
         // A failed POST records nothing, so the lint goes again.
-        cloud.push("/api/v1/knowledge", MockResp::status(500, "boom"));
+        cloud.push(routes::KNOWLEDGE, MockResp::status(500, "boom"));
         assert!(flush_knowledge(&state, &key, &state.http).await.is_err());
-        cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         flush_knowledge(&state, &key, &state.http).await.unwrap();
-        assert!(loop_lints(&cloud.requests("/api/v1/knowledge")[1]).is_array());
+        assert!(loop_lints(&cloud.requests(routes::KNOWLEDGE)[1]).is_array());
 
         // Acknowledged and unchanged: nothing to send.
         let out = flush_knowledge(&state, &key, &state.http).await.unwrap();
@@ -1143,10 +1084,10 @@ mod tests {
         );
         assert_ne!(changed, LOOP_RECIPE, "fixture lost the dispatch limits");
         std::fs::write(repo.path().join(".dira/loop.yml"), &changed).unwrap();
-        cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         let out = flush_knowledge(&state, &key, &state.http).await.unwrap();
         assert!(matches!(out, Outcome::Synced), "{out:?}");
-        let reqs = cloud.requests("/api/v1/knowledge");
+        let reqs = cloud.requests(routes::KNOWLEDGE);
         let l = &loop_lints(&reqs[2])[0];
         assert_eq!(
             l["recipeBlobOid"],
@@ -1168,18 +1109,18 @@ mod tests {
 
     #[tokio::test]
     async fn the_metadata_retry_keeps_the_loop_lint() {
-        let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
         let (state, _repo) =
             state_with_recipe(&cloud, KnowledgeSyncMode::Full, Some(LOOP_RECIPE)).await;
         cloud.push(
-            "/api/v1/knowledge",
+            routes::KNOWLEDGE,
             MockResp::status(400, r#"{"error":"content_not_allowed"}"#),
         );
-        cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         flush_knowledge(&state, &DeviceKey::generate(), &state.http)
             .await
             .unwrap();
-        let reqs = cloud.requests("/api/v1/knowledge");
+        let reqs = cloud.requests(routes::KNOWLEDGE);
         assert_eq!(reqs.len(), 2);
         assert!(reqs[1].contains("\"tier\":\"metadata\""));
         assert_eq!(loop_lints(&reqs[0]), loop_lints(&reqs[1]));
@@ -1187,53 +1128,56 @@ mod tests {
 
     #[tokio::test]
     async fn a_repo_without_a_recipe_sends_no_loop_lint() {
-        let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
         let (state, _repo) = state_with_recipe(&cloud, KnowledgeSyncMode::Metadata, None).await;
-        cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         flush_knowledge(&state, &DeviceKey::generate(), &state.http)
             .await
             .unwrap();
-        assert!(!cloud.requests("/api/v1/knowledge")[0].contains("loopLints"));
+        assert!(!cloud.requests(routes::KNOWLEDGE)[0].contains("loopLints"));
     }
 
     #[tokio::test]
     async fn a_cloud_reset_resends_an_acknowledged_loop_lint() {
-        let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
         let (state, _repo) =
             state_with_recipe(&cloud, KnowledgeSyncMode::Metadata, Some(LOOP_RECIPE)).await;
         let key = DeviceKey::generate();
         crate::sync::note_data_epoch(&state, "e1").await.unwrap();
-        cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         flush_knowledge(&state, &key, &state.http).await.unwrap();
         let out = flush_knowledge(&state, &key, &state.http).await.unwrap();
         assert!(matches!(out, Outcome::Nothing), "{out:?}");
 
         assert!(crate::sync::note_data_epoch(&state, "e2").await.unwrap());
-        cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         flush_knowledge(&state, &key, &state.http).await.unwrap();
-        let reqs = cloud.requests("/api/v1/knowledge");
+        let reqs = cloud.requests(routes::KNOWLEDGE);
         assert_eq!(loop_lints(&reqs[0]), loop_lints(&reqs[1]));
     }
 
     #[tokio::test]
     async fn knob_off_skips_without_touching_the_network() {
-        let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
         let state = linked_state(&cloud, KnowledgeSyncMode::Off).await;
         let key = DeviceKey::generate();
         let out = flush_knowledge(&state, &key, &state.http).await.unwrap();
         assert!(matches!(out, Outcome::Skipped("off")));
-        assert!(cloud.requests("/api/v1/knowledge").is_empty());
+        assert!(cloud.requests(routes::KNOWLEDGE).is_empty());
     }
 
     #[tokio::test]
     async fn cursor_advances_only_on_2xx_and_batch_id_is_stable_across_retries() {
-        let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
         let state = linked_state(&cloud, KnowledgeSyncMode::Metadata).await;
         let key = DeviceKey::generate();
 
-        cloud.push("/api/v1/knowledge", MockResp::status(500, "boom"));
+        cloud.push(routes::KNOWLEDGE, MockResp::status(500, "boom"));
         let err = flush_knowledge(&state, &key, &state.http).await;
-        assert!(matches!(err, Err(KError::Transient { .. })));
+        assert!(matches!(
+            err,
+            Err(KError::Sync(SyncError::Transient { .. }))
+        ));
         assert_eq!(
             state
                 .store
@@ -1244,10 +1188,7 @@ mod tests {
             "cursor must not advance on a failed POST"
         );
 
-        cloud.push(
-            "/api/v1/knowledge",
-            MockResp::ok(r#"{"status":"accepted","accepted":2}"#),
-        );
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         let out = flush_knowledge(&state, &key, &state.http).await.unwrap();
         assert!(matches!(out, Outcome::Synced));
         let cursor = state
@@ -1259,7 +1200,7 @@ mod tests {
         assert!(cursor.parse::<i64>().unwrap() >= 1);
 
         // The retry re-sent byte-identical content: same deterministic batchId.
-        let reqs = cloud.requests("/api/v1/knowledge");
+        let reqs = cloud.requests(routes::KNOWLEDGE);
         assert_eq!(reqs.len(), 2);
         let id_of = |body: &str| {
             let v: serde_json::Value = serde_json::from_str(body).unwrap();
@@ -1274,12 +1215,12 @@ mod tests {
 
     #[tokio::test]
     async fn metadata_tier_puts_no_content_on_the_wire() {
-        let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
         let state = linked_state(&cloud, KnowledgeSyncMode::Metadata).await;
         let key = DeviceKey::generate();
-        cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         flush_knowledge(&state, &key, &state.http).await.unwrap();
-        let body = &cloud.requests("/api/v1/knowledge")[0];
+        let body = &cloud.requests(routes::KNOWLEDGE)[0];
         assert!(!body.contains("SECRET"), "no content at the metadata tier");
         assert!(!body.contains("bodyMd"));
         assert!(body.contains("\"tier\":\"metadata\""));
@@ -1289,17 +1230,17 @@ mod tests {
 
     #[tokio::test]
     async fn content_not_allowed_downgrades_the_window_once() {
-        let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
         let state = linked_state(&cloud, KnowledgeSyncMode::Full).await;
         let key = DeviceKey::generate();
         cloud.push(
-            "/api/v1/knowledge",
+            routes::KNOWLEDGE,
             MockResp::status(400, r#"{"error":"content_not_allowed"}"#),
         );
-        cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         let out = flush_knowledge(&state, &key, &state.http).await.unwrap();
         assert!(matches!(out, Outcome::Synced));
-        let reqs = cloud.requests("/api/v1/knowledge");
+        let reqs = cloud.requests(routes::KNOWLEDGE);
         assert_eq!(reqs.len(), 2);
         assert!(
             reqs[0].contains("SECRET-PROSE"),
@@ -1313,28 +1254,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workspace_disabled_and_missing_endpoint_are_distinct_quiet_outcomes() {
-        let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+    async fn a_workspace_opt_out_and_a_missing_cloud_are_told_apart() {
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
         let state = linked_state(&cloud, KnowledgeSyncMode::Metadata).await;
         let key = DeviceKey::generate();
         cloud.push(
-            "/api/v1/knowledge",
+            routes::KNOWLEDGE,
             MockResp::status(403, r#"{"error":"knowledge_disabled"}"#),
         );
         assert!(matches!(
             flush_knowledge(&state, &key, &state.http).await,
             Err(KError::Disabled)
         ));
-        cloud.push("/api/v1/knowledge", MockResp::status(404, "not found"));
+        cloud.push(routes::KNOWLEDGE, MockResp::status(404, "not found"));
         assert!(matches!(
-            flush_knowledge(&state, &key, &state.http).await.unwrap(),
-            Outcome::Skipped("endpoint_missing")
+            flush_knowledge(&state, &key, &state.http).await,
+            Err(KError::Sync(SyncError::CloudMissing(_)))
         ));
     }
 
     #[tokio::test]
     async fn epoch_change_blanks_every_cursor_for_wipe_and_resync() {
-        let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
         let state = linked_state(&cloud, KnowledgeSyncMode::Metadata).await;
         let key = DeviceKey::generate();
         state
@@ -1343,8 +1284,8 @@ mod tests {
             .await
             .unwrap();
         cloud.push(
-            "/api/v1/knowledge",
-            MockResp::ok(r#"{"status":"accepted","sync":{"dataEpoch":"ep-2"}}"#),
+            routes::KNOWLEDGE,
+            MockResp::ok(r#"{"batchId":"$BATCH","recordsMissing":0,"dataEpoch":"ep-2"}"#),
         );
         let out = flush_knowledge(&state, &key, &state.http).await.unwrap();
         assert!(matches!(out, Outcome::Synced));
@@ -1372,10 +1313,10 @@ mod tests {
             Some("ep-2")
         );
         // The NEXT flush re-sends the whole backlog from scratch.
-        cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         let out = flush_knowledge(&state, &key, &state.http).await.unwrap();
         assert!(matches!(out, Outcome::Synced));
-        assert!(cloud.requests("/api/v1/knowledge")[1].contains("D-0001"));
+        assert!(cloud.requests(routes::KNOWLEDGE)[1].contains("D-0001"));
     }
 
     // -- source-backed specs on the wire ---------------------------------------
@@ -1447,13 +1388,13 @@ mod tests {
             let plugin = fake_plugin();
             std::env::set_var(dira_core::zavet_specs::PLUGIN_ROOT_ENV, plugin.path());
             let repo = tempfile::tempdir().unwrap();
-            let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+            let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
             let state = state_with_unit(&cloud, KnowledgeSyncMode::Metadata, repo.path()).await;
-            cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+            cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
             flush_knowledge(&state, &DeviceKey::generate(), &state.http)
                 .await
                 .unwrap();
-            let body = &cloud.requests("/api/v1/knowledge")[0];
+            let body = &cloud.requests(routes::KNOWLEDGE)[0];
             for text in [
                 "REQ-TEXT",
                 "TASK-TEXT",
@@ -1494,17 +1435,17 @@ mod tests {
             let plugin = fake_plugin();
             std::env::set_var(dira_core::zavet_specs::PLUGIN_ROOT_ENV, plugin.path());
             let repo = tempfile::tempdir().unwrap();
-            let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+            let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
             let state = state_with_unit(&cloud, KnowledgeSyncMode::Full, repo.path()).await;
             cloud.push(
-                "/api/v1/knowledge",
+                routes::KNOWLEDGE,
                 MockResp::status(400, r#"{"error":"content_not_allowed"}"#),
             );
-            cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+            cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
             flush_knowledge(&state, &DeviceKey::generate(), &state.http)
                 .await
                 .unwrap();
-            let reqs = cloud.requests("/api/v1/knowledge");
+            let reqs = cloud.requests(routes::KNOWLEDGE);
             assert_eq!(reqs.len(), 2);
 
             // First attempt: full tier, text composed from the repo via the plugin.
@@ -1561,13 +1502,13 @@ mod tests {
                 "/nonexistent/plugin",
             );
             let repo = tempfile::tempdir().unwrap();
-            let cloud = MockCloud::start(&["/api/v1/knowledge"]).await;
+            let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
             let state = state_with_unit(&cloud, KnowledgeSyncMode::Full, repo.path()).await;
-            cloud.push("/api/v1/knowledge", MockResp::ok("{}"));
+            cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
             flush_knowledge(&state, &DeviceKey::generate(), &state.http)
                 .await
                 .unwrap();
-            let body = &cloud.requests("/api/v1/knowledge")[0];
+            let body = &cloud.requests(routes::KNOWLEDGE)[0];
             assert!(body.contains("openspec:add-csv-import"));
             assert!(!body.contains("REQ-TEXT"), "no plugin, no text — fail open");
         }

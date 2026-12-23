@@ -22,6 +22,7 @@ pub mod autoupdate;
 pub mod billing;
 pub mod capture;
 pub mod chain;
+mod cloud;
 pub mod control;
 pub mod events;
 pub mod heartbeat;
@@ -127,7 +128,8 @@ pub async fn build_state(
         bearer: Arc::new(bearer),
         sync: sync_handle,
         knowledge_sync: knowledge_handle,
-        device_key: Arc::new(tokio::sync::RwLock::new(None)),
+        device_key: Default::default(),
+        cloud: Default::default(),
         progress: Arc::new(ProgressTracker::default()),
         hydrated: Arc::new(AtomicBool::new(false)),
         repo_dirs: Arc::new(Mutex::new(HashMap::new())),
@@ -481,21 +483,6 @@ pub async fn run() -> anyhow::Result<()> {
     heartbeat::spawn(state.clone());
     // Cloud billing-summary fetch (best-effort; no-ops until linked + cloud_url set).
     billing::spawn(state.clone());
-    // Best-effort schema-version handshake: warn if our contract version is
-    // outside the cloud's supported range. Non-fatal; skipped when cloud_url is
-    // unset OR the device is unlinked — cloud_url now DEFAULTS to the hosted
-    // cloud, and an unlinked daemon must stay fully offline (no phone-home,
-    // not even an anonymous GET /meta). Run detached so it never delays
-    // startup.
-    {
-        let handshake_state = state.clone();
-        tokio::spawn(async move {
-            if let Some((cloud_url, _device_id)) = handshake_state.cloud_link("handshake").await {
-                sync::check_schema_handshake(&handshake_state.http, Some(&cloud_url)).await;
-            }
-        });
-    }
-
     // Replay hooks spooled while this daemon was down, busy or full.
     spool::spawn_drain(state.clone());
     // Keep the clock for background updates; the CLI does the work.
@@ -851,7 +838,7 @@ pub async fn maintenance_sweep(
 ) -> SweepOutcome {
     let mut outcome = SweepOutcome::default();
 
-    // Contract 2.0 day-rollup state older than its 40-day window (DIRASH-0052).
+    // Day-rollup state older than its 40-day window (DIRASH-0052).
     if let Err(e) = state.store.prune_day_rollups().await {
         tracing::debug!("day-rollup prune failed: {e}");
     }

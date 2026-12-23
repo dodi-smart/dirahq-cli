@@ -237,7 +237,7 @@ async fn process_message(
         }
         _ => None,
     };
-    // Contract 2.0 session facts (DIRASH-0052), recorded before coalescing so a
+    // Session facts (DIRASH-0052), recorded before coalescing so a
     // tool call that is coalesced away still counts. Only the counts and the
     // path hash reach the store; the tool input was dropped at normalization.
     if let EventMsg::Hook { norm, .. } = &msg {

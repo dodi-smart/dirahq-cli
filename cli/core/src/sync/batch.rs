@@ -815,7 +815,7 @@ fn build_sessions(
         /// First non-null spec slug across the session's events.
         spec: Option<String>,
         lineage: crate::orchestration::SessionLineage,
-        /// Contract 2.0 counts (DIRASH-0052).
+        /// Counts (DIRASH-0052).
         stats: crate::stats::StatsAcc,
     }
 

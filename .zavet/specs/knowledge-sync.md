@@ -1,15 +1,15 @@
 ---
 title: Knowledge sync — the consent-gated second channel
-version: 6
+version: 7
 origin: session
 verified: false
 confidence: medium
-date: 2026-12-23
+date: 2026-12-24
 paths:
   - cli/core/src/sync/knowledge.rs
   - cli/dirad/src/knowledge_sync.rs
   - cli/dirad/src/zavet_sources.rs
-decisions: [D-0001, D-0020, DIRASH-0028, DIRASH-0030, DIRASH-0039, DIRASH-0040, DIRASH-0070, DIRASH-0071, DIRASH-0081]
+decisions: [D-0001, D-0020, DIRASH-0028, DIRASH-0030, DIRASH-0039, DIRASH-0040, DIRASH-0070, DIRASH-0071, DIRASH-0081, DIRASH-0076, DIRASH-0079]
 ---
 
 ## Overview
@@ -44,7 +44,7 @@ code rather than recorded as it was built.
 - Same debounce/backstop shape as attestation sync, at a slower cadence:
   3 s debounce, 120 s backstop. Knowledge moves at commit speed, not event
   speed. Triggers are lossy `try_send` nudges; the backstop covers a miss.
-- Cursors advance only on a 2xx, per chunk, exactly as attestation sync does
+- Cursors advance only on an acknowledgement, per chunk, exactly as attestation sync does
   (D-0020). Guard events chunk at 500 items; decisions, specs, trailers and the
   repo-stats snapshot ride the final chunk, mirroring how artifacts ride the
   last attestation chunk.
@@ -54,8 +54,8 @@ code rather than recorded as it was built.
   - **`content_not_allowed` (400)**: the batch carried content the workspace
     has not opted into. `KnowledgeBatch::strip_content()` downgrades the same
     window to the metadata tier and retries **once**.
-  - A **404** means the cloud predates the endpoint: quietly skipped
-    (`endpoint_missing`), not logged as a failure.
+  - Everything else reads as for attestations: the same gate, the same
+    acknowledgement (`SyncAck`), the same pauses (DIRASH-0079).
 - The per-repo coverage snapshot rides a throttle (`knowledge_stats_at:<repo>`)
   so the git pass behind it is not repeated per flush. Its window is
   `STATS_WINDOW_DAYS` (90), clamped down to the period `.zavet/` has actually
@@ -90,12 +90,12 @@ code rather than recorded as it was built.
     stay in the metadata retry.
   - `SessionRollup.spec` is the slug only (D-0001).
 
-- **Lineage links** (contract 2.3.0, DIRASH-0071). `KnowledgeDecision.links`
+- **Lineage links** (DIRASH-0076). `KnowledgeDecision.links`
   lists every `{kind, to}` pointer a record declares. Ids and an enum word, so
-  metadata at every tier. `supersedes` and `correctedBy` still carry one each
-  for clouds that predate it.
+  metadata at every tier. They are the only
+  lineage on the wire.
 
-- **Loop lints** (contract 2.2.0, DIRASH-0070). For each known repo with a
+- **Loop lints** (DIRASH-0070). For each known repo with a
   `.dira/loop.yml`, the daemon runs `dira loop lint`'s code and sends a
   `KnowledgeLoopLint`: recipe path, git blob oid, catalogue version, and each
   loop check's id and status, plus a finding's severity and the decision id

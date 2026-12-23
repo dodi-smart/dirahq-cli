@@ -62,3 +62,10 @@ agent context at session start. Keep it short and non-negotiable.
   or commit a production signing key. See DIRASH-0073.
 - Only a binary built with `DIRA_RELEASE_BUILD` replaces an install. Set it in
   the release workflow and nowhere else. See DIRASH-0074.
+- A device→cloud request goes through `dirad::cloud::Gate`, to a route from
+  `dira_contract::routes`. Only a typed `SyncAck` moves a cursor, and only
+  `cloud::set_aside` may step past a batch: never on a 404, a 410 or another
+  cloud. See DIRASH-0079.
+- Sign and verify only through `dira_core::signing`, both halves, under the
+  purpose's own context. Never hold a lock across a keychain call. See
+  DIRASH-0077 and DIRASH-0086.

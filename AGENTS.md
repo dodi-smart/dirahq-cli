@@ -73,6 +73,13 @@ agent context at session start. Keep it short and non-negotiable.
   or commit a production signing key. See DIRASH-0073.
 - Only a binary built with `DIRA_RELEASE_BUILD` replaces an install. Set it in
   the release workflow and nowhere else. See DIRASH-0074.
+- A device→cloud request goes through `dirad::cloud::Gate`, to a route from
+  `dira_contract::routes`. Only a typed `SyncAck` moves a cursor, and only
+  `cloud::set_aside` may step past a batch: never on a 404, a 410 or another
+  cloud. See DIRASH-0079.
+- Sign and verify only through `dira_core::signing`, both halves, under the
+  purpose's own context. Never hold a lock across a keychain call. See
+  DIRASH-0077 and DIRASH-0086.
 
 ### Recorded decisions (read the file before changing guarded code; ask /zavet:why)
 
@@ -146,12 +153,14 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0076 — The contract restarts at 1.0.0, on its own routes, with links as the only lineage (active)
 - DIRASH-0077 — Device signatures are RFC 10073 composites of ML-DSA-65 and Ed25519, one context per purpose (active)
 - DIRASH-0078 — A device proves it holds its key when it claims, logs in or rotates; browser login follows RFC 8628 (active)
+- DIRASH-0079 — A device sends only to the cloud generation it is linked to, and only that cloud's own answer moves a cursor (active)
 - DIRASH-0080 — A dira 0.x store is refused before anything opens it, and never touched (active)
 - DIRASH-0081 — The store starts from one baseline migration and carries no upgrade code (active)
 - DIRASH-0082 — Compaction keeps the human signals, so it never changes a report (active)
 - DIRASH-0083 — Claude Code failures, subagent starts and compactions are captured as metadata, by version (active)
 - DIRASH-0084 — Token usage counts each API request once, not each transcript line (active)
 - DIRASH-0085 — The telemetry and analytics tables have no column that could hold content (active)
+- DIRASH-0086 — The keychain is asked on its own thread with no lock held, and waiting for it is shown (active)
 
 ### Living specs (.zavet/specs/ — keep current while you work)
 

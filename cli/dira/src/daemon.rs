@@ -556,6 +556,7 @@ pub(crate) struct Info {
     pub http_ingress_error: Option<String>,
     pub control_channel_warning: Option<String>,
     pub storage_warning: Option<String>,
+    pub device_key_waiting_since: Option<String>,
 }
 
 /// One round-trip's worth of daemon truth.
@@ -688,6 +689,7 @@ pub(crate) async fn probe(config: &Config) -> DaemonProbe {
             control_channel_warning,
             db_path,
             storage_warning,
+            device_key_waiting_since,
         }) => {
             return DaemonProbe {
                 reach: client::Reach::Up,
@@ -700,6 +702,7 @@ pub(crate) async fn probe(config: &Config) -> DaemonProbe {
                     control_channel_warning,
                     db_path,
                     storage_warning,
+                    device_key_waiting_since,
                 }),
                 answered_ping: true,
                 unexpected: false,
@@ -772,6 +775,13 @@ pub(crate) fn warn_refused_store(config: &Config) {
 pub async fn status(config: &Config) -> Result<bool> {
     let probe = probe(config).await;
     println!("{}", probe.status_line(&config.socket_path));
+    if let Some(since) = probe
+        .info
+        .as_ref()
+        .and_then(|i| i.device_key_waiting_since.as_deref())
+    {
+        println!("{}", crate::render::waiting_for_key(Some(since)));
+    }
     Ok(probe.running())
 }
 
@@ -2061,6 +2071,7 @@ mod probe_tests {
             control_channel_warning: None,
             db_path: None,
             storage_warning: None,
+            device_key_waiting_since: None,
         }
     }
 
@@ -2136,6 +2147,7 @@ mod probe_tests {
             "http_ingress_error",
             "control_channel_warning",
             "storage_warning",
+            "device_key_waiting_since",
         ];
         got.sort_unstable();
         want.sort_unstable();
@@ -2485,6 +2497,7 @@ mod tests {
             control_channel_warning: None,
             db_path: None,
             storage_warning: None,
+            device_key_waiting_since: None,
         };
         let bytes = serde_json::to_vec(&resp).unwrap();
         let _ = dira_ipc::write_frame(&mut stream, &bytes).await;

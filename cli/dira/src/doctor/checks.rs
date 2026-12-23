@@ -235,6 +235,22 @@ pub(crate) fn control_channel(i: &Info) -> Check {
     }
 }
 
+/// Is dirad waiting for the OS keychain to hand over the device key?
+///
+/// The daemon's own word (issue #270). Doctor never asks the keychain itself:
+/// that could raise the very dialog it reports (DIRASH-0022).
+pub(crate) fn device_key(i: &Info) -> Check {
+    const ID: &str = "daemon.device_key";
+    match &i.device_key_waiting_since {
+        None => Check::ok(ID, "not waiting for the keychain"),
+        Some(since) => Check::warn(ID, crate::render::waiting_for_key(Some(since)))
+            .remedy(
+                "answer the keychain dialog; if there is none, `dira daemon restart` asks again",
+            )
+            .detail(json!({ "waiting_since": since })),
+    }
+}
+
 /// Does the local store open and accept a write?
 pub(crate) fn store_writable(f: &Facts) -> Check {
     const ID: &str = "store.writable";
@@ -703,7 +719,7 @@ pub(crate) fn project_resolves(f: &Facts) -> Check {
 /// Never a failure: a stalled sync loses nothing locally, it only delays the
 /// cloud. The remedy is chosen by the error kind, because "resync" is useless
 /// advice for a rejected signature.
-pub(crate) fn sync_health(d: &DeviceProbe) -> Check {
+pub(crate) fn sync_health(d: &DeviceProbe, now: time::OffsetDateTime) -> Check {
     const ID: &str = "sync.health";
     if d.device_id.is_none() {
         // Contradicting `device.link` with a red sync line helps nobody.
@@ -717,12 +733,30 @@ pub(crate) fn sync_health(d: &DeviceProbe) -> Check {
         h.last_error_kind.as_deref(),
         h.backoff_secs,
     ) {
-        None => Check::ok(ID, "sync healthy"),
+        None => match stalled_for(d, h, now) {
+            None => Check::ok(ID, "sync healthy"),
+            Some(silent) => Check::warn(
+                ID,
+                format!(
+                    "{} waiting, and dirad last tried to sync {} min ago",
+                    crate::device::backlog_phrase(d.pending, d.tokens_pending),
+                    silent.whole_minutes()
+                ),
+            )
+            .remedy("dira daemon status  (then `dira daemon restart` if nothing explains it)")
+            .detail(json!({ "last_attempt_at": h.last_attempt_at })),
+        },
         Some(line) => Check::warn(ID, line)
             .remedy(match h.last_error_kind.as_deref() {
                 Some("signature_rejected") => "dira device rotate-key",
-                Some("unauthorized") | Some("unknown_device") | Some("device_unknown") => {
-                    "dira device link"
+                Some("unauthorized")
+                | Some("unknown_device")
+                | Some("device_unknown")
+                | Some("wrong_generation") => "dira device link",
+                Some("cloud_missing") => "dira config get cloud_url  (is it the right address?)",
+                Some("schema_skew") => "dira update",
+                Some("waiting_for_key") | Some("key_unreadable") => {
+                    "answer the keychain dialog, or unlock the keychain"
                 }
                 _ => "dira device resync  (and `dira status` for the reason)",
             })
@@ -732,6 +766,27 @@ pub(crate) fn sync_health(d: &DeviceProbe) -> Check {
                 "backoff_secs": h.backoff_secs,
             })),
     }
+}
+
+/// How long sync has been silent, when that is long enough to be a fault. The
+/// daemon tries every 90 seconds and backs off for 5 minutes at most, so a last
+/// attempt much older than that, with rows waiting, means it is stuck. A record
+/// of success says nothing then (issue #270).
+fn stalled_for(
+    d: &DeviceProbe,
+    h: &dira_core::sync::SyncHealth,
+    now: time::OffsetDateTime,
+) -> Option<time::Duration> {
+    const STALLED: time::Duration = time::Duration::minutes(15);
+    if d.pending == 0 && d.tokens_pending == 0 {
+        return None;
+    }
+    let last = time::OffsetDateTime::parse(
+        h.last_attempt_at.as_deref()?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    Some(now - last).filter(|silent| *silent >= STALLED)
 }
 
 /// Is this device linked and pointed at a cloud?
@@ -893,7 +948,7 @@ pub(crate) struct CloudFacts {
     /// repo with no `.dira/` yields `None` here rather than a status full of
     /// `Missing`/absent fields.
     pub bootstrap: Option<crate::cloud_init::RepoCloudStatus>,
-    /// One GET against `{cloud_url}/api/v1/meta`: `Ok(status)` = the wire
+    /// One GET against `{cloud_url}/api/device/v1/meta`: `Ok(status)` = the wire
     /// works; `Err(msg)` = transport failure. `None` = no cloud_url.
     pub meta_probe: Option<Result<u16, String>>,
 }
@@ -1127,6 +1182,13 @@ pub(crate) fn cloud_reachability(c: &CloudFacts, cloud_url: Option<&str>) -> Che
         );
     };
     match probe {
+        // 404 is what a 0.x cloud and a wrong address say.
+        Ok(status @ (404 | 410)) => Check::warn(
+            ID,
+            format!("{url} answers, but not as a dira 1.x cloud (HTTP {status})"),
+        )
+        .remedy("dira config get cloud_url  (is it the right address?)")
+        .detail(json!({ "url": url, "status": status })),
         Ok(status) => Check::ok(ID, format!("{url} answered (HTTP {status})")).detail(json!({
             "url": url, "status": status,
         })),
@@ -1416,6 +1478,7 @@ pub(crate) mod tests {
             control_channel_warning: None,
             db_path: None,
             storage_warning: None,
+            device_key_waiting_since: None,
         }
     }
 
@@ -1831,6 +1894,8 @@ pub(crate) mod tests {
             ("signature_rejected", "dira device rotate-key"),
             ("unauthorized", "dira device link"),
             ("unknown_device", "dira device link"),
+            ("wrong_generation", "dira device link"),
+            ("schema_skew", "dira update"),
             ("device_unknown", "dira device link"),
             (
                 "network",
@@ -1839,7 +1904,7 @@ pub(crate) mod tests {
         ] {
             let mut d = device(true);
             d.sync_health = Some(health(kind));
-            let c = sync_health(&d);
+            let c = sync_health(&d, time::OffsetDateTime::now_utc());
             assert_eq!(c.level, Level::Warn, "{kind}");
             assert_eq!(c.remedy.as_deref(), Some(want), "{kind}");
         }
@@ -1848,8 +1913,44 @@ pub(crate) mod tests {
     /// A sync failure delays the cloud; it loses nothing locally. Never a fail.
     #[test]
     fn sync_is_never_a_failure_and_skips_when_unlinked() {
-        assert_eq!(sync_health(&device(true)).level, Level::Ok);
-        assert_eq!(sync_health(&device(false)).level, Level::Skip);
+        assert_eq!(
+            sync_health(&device(true), time::OffsetDateTime::now_utc()).level,
+            Level::Ok
+        );
+        assert_eq!(
+            sync_health(&device(false), time::OffsetDateTime::now_utc()).level,
+            Level::Skip
+        );
+    }
+
+    /// Issue #270: a success seven minutes old was reported as healthy while
+    /// dirad sat in a keychain call.
+    #[test]
+    fn a_wait_for_the_keychain_and_a_silent_sync_are_not_healthy() {
+        let mut i = info();
+        assert_eq!(device_key(&i).level, Level::Ok);
+        i.device_key_waiting_since = Some("2026-12-24T09:05:00Z".into());
+        let c = device_key(&i);
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.summary.contains("waiting for the device key since"));
+        assert!(c.remedy.is_some());
+
+        let at = |s| {
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).unwrap()
+        };
+        let mut d = device(true);
+        d.sync_health = Some(dira_core::sync::SyncHealth {
+            last_attempt_at: Some("2026-12-24T09:00:00Z".into()),
+            last_success_at: Some("2026-12-24T09:00:00Z".into()),
+            ..Default::default()
+        });
+        assert_eq!(sync_health(&d, at("2026-12-24T09:10:00Z")).level, Level::Ok);
+        let c = sync_health(&d, at("2026-12-24T09:20:00Z"));
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.summary.contains("20 min ago"), "{}", c.summary);
+        // Nothing waiting: silence is fine.
+        d.pending = 0;
+        assert_eq!(sync_health(&d, at("2026-12-24T09:20:00Z")).level, Level::Ok);
     }
 
     #[test]
@@ -2134,8 +2235,10 @@ pub(crate) mod tests {
         let url = Some("https://app.dirahq.sh");
         let mut f = in_claude_web();
 
-        f.meta_probe = Some(Ok(404));
+        f.meta_probe = Some(Ok(200));
         assert_eq!(cloud_reachability(&f, url).level, Level::Ok);
+        f.meta_probe = Some(Ok(404));
+        assert_eq!(cloud_reachability(&f, url).level, Level::Warn);
 
         f.meta_probe = Some(Err(
             "error sending request: invalid peer certificate: UnknownIssuer".into(),

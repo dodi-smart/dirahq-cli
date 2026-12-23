@@ -1,16 +1,15 @@
-//! The per-device batch hash chain of contract 2.0 (DIRASH-0052).
+//! The per-device batch hash chain (DIRASH-0052).
 //!
 //! Every attestation batch carries `seq`, `prevBatchHash` and `chainEpoch`.
 //! `seq` and `prevBatchHash` advance only when a batch is **acknowledged**, so
-//! a retried batch is re-sent byte-identical (same `batchId`, same position)
-//! and the cloud deduplicates it. A chunk the device steps past (quarantine)
+//! a retried batch takes the same position again. A chunk the device steps past (quarantine)
 //! never advances the chain: the cloud never accepted it.
 //!
 //! State lives in `meta` (`batch_seq` = the next seq, `batch_prev_hash`,
-//! `chain_epoch`). A local wipe (`Store::nuke`) and a cloud data-epoch reset
-//! start a new epoch at seq 0.
+//! `chain_epoch`). A local wipe (`Store::nuke`), a cloud data-epoch reset and a
+//! new link start a new epoch at seq 0.
 
-use dira_contract::{AttestationBatch, ClientInfo};
+use dira_contract::AttestationBatch;
 use dira_core::sync::{META_BATCH_PREV_HASH, META_BATCH_SEQ, META_CHAIN_EPOCH};
 use dira_core::Store;
 use sha2::{Digest, Sha256};
@@ -54,7 +53,7 @@ impl Chain {
         batch.seq = self.seq;
         batch.prev_batch_hash = self.prev_hash.clone();
         batch.chain_epoch = self.epoch;
-        batch.client = Some(client_info());
+        batch.client = Some(dira_core::sync::client_info());
     }
 
     /// Record that the batch hashing to `hash` was acknowledged. The seq and
@@ -97,30 +96,6 @@ pub fn hash(batch: &AttestationBatch) -> Result<String, String> {
 /// once and hashes and signs the same bytes.
 pub fn hash_canonical(canonical: &[u8]) -> String {
     hex::encode(Sha256::digest(canonical))
-}
-
-/// This build and platform, read once per process. The channel comes from the
-/// config at the first batch; a later `update.channel` change shows from the
-/// next daemon start.
-pub fn client_info() -> ClientInfo {
-    static CLIENT: std::sync::OnceLock<ClientInfo> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            let channel = dira_core::Config::load()
-                .ok()
-                .and_then(|c| c.update.channel)
-                .or_else(|| {
-                    let pre = env!("CARGO_PKG_VERSION").contains('-');
-                    Some(if pre { "prerelease" } else { "stable" }.to_string())
-                });
-            ClientInfo {
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                channel,
-                os: std::env::consts::OS.to_string(),
-                arch: std::env::consts::ARCH.to_string(),
-            }
-        })
-        .clone()
 }
 
 #[cfg(test)]

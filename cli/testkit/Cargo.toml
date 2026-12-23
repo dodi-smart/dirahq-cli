@@ -8,6 +8,8 @@ publish.workspace = true
 description = "Test helpers shared by dira and dirad: a mock cloud, a mock OS keychain and a dira 0.x store. Dev-dependency only."
 
 [dependencies]
+dira-contract.workspace = true
+serde_json.workspace = true
 axum.workspace = true
 tokio.workspace = true
 sqlx.workspace = true

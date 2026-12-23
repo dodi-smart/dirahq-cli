@@ -1,7 +1,7 @@
 //! Live-presence heartbeat.
 //!
 //! A single background task periodically POSTs a signed [`PresenceEnvelope`] of
-//! the daemon's currently-active sessions to `{cloud_url}/api/v1/presence`. It
+//! the daemon's currently-active sessions to `{cloud_url}/api/device/v1/presence`. It
 //! mirrors the sync task's shape (one `reqwest::Client`, per-run gating on
 //! `cloud_url` + `device_id`, sign-the-payload, POST the envelope) but is
 //! deliberately simpler: presence is **ephemeral**. There is no cursor, no
@@ -13,8 +13,10 @@
 //! cloud uses to keep the device fresh.
 
 use crate::state::{AppState, LiveSession};
-use dira_contract::{PresenceAck, PresenceEnvelope, PresencePing, PresenceSession, SCHEMA_VERSION};
-use dira_core::identity;
+use dira_contract::{
+    routes, PresenceAck, PresenceEnvelope, PresencePing, PresenceSession, SCHEMA_VERSION,
+};
+use dira_core::signing::SigningPurpose;
 use std::sync::atomic::Ordering;
 use std::time::{Duration as StdDuration, Instant};
 use time::format_description::well_known::Rfc3339;
@@ -66,16 +68,12 @@ pub fn spawn(state: AppState) {
 /// this device has no live sessions; combined with the (short) presence TTL it
 /// lets the cloud mark the device offline promptly instead of waiting out the TTL.
 pub async fn send_offline_beat(state: &AppState) {
-    let Some(cloud_url) = state.config.cloud_url.clone() else {
-        return; // presence off
-    };
-    let device_id = match identity::device_id(&state.store).await {
-        Ok(Some(id)) => id,
-        _ => return, // not linked / read failed — nothing to send
+    let Some(link) = state.cloud.open_if_known(state).await else {
+        return; // presence off, not linked, or a cloud nobody has reached
     };
 
     let ping = PresencePing {
-        device_id: device_id.clone(),
+        device_id: link.device_id.clone(),
         sent_at: fmt_rfc3339(OffsetDateTime::now_utc()),
         sessions: Vec::new(), // explicitly empty: the device is going offline
         presence_ttl_secs: Some(state.config.presence_ttl_secs),
@@ -83,17 +81,18 @@ pub async fn send_offline_beat(state: &AppState) {
     let Some(device_key) = state.device_key().await else {
         return; // signing key unavailable — nothing to send
     };
-    let sig = match device_key.sign_payload(&ping) {
+    let sig = match device_key.sign_payload(SigningPurpose::Presence, &ping) {
         Ok(s) => s,
         Err(_) => return,
     };
     let envelope = PresenceEnvelope {
         schema_version: SCHEMA_VERSION.to_string(),
-        device_id,
+        generation: link.generation.clone(),
+        device_id: link.device_id.clone(),
         payload: ping,
         sig,
     };
-    let url = format!("{}/api/v1/presence", cloud_url.trim_end_matches('/'));
+    let url = link.url(routes::PRESENCE);
     // Fully best-effort: ignore the outcome entirely.
     let _ = state
         .http
@@ -407,15 +406,13 @@ async fn beat(
     last_nonempty_at: &mut OffsetDateTime,
     last_deep_idle: &mut bool,
 ) -> BeatResult {
-    // Gate on configuration + linkage, both re-read every tick.
-    let Some(cloud_url) = state.config.cloud_url.clone() else {
-        return BeatResult::Noop; // presence off until a cloud_url is configured
-    };
-    let device_id = match identity::device_id(&state.store).await {
-        Ok(Some(id)) => id,
-        Ok(None) => return BeatResult::Noop, // not linked yet
+    // Gate on configuration, linkage and the cloud itself, every tick.
+    let link = match state.cloud.open(state).await {
+        Ok(Some(link)) => link,
+        Ok(None) => return BeatResult::Noop, // presence off, or not linked yet
         Err(e) => {
-            tracing::warn!("heartbeat: read device_id failed: {e}");
+            // The sync task says why, once per backoff step.
+            tracing::debug!("heartbeat: not sending: {e}");
             return BeatResult::Noop;
         }
     };
@@ -512,7 +509,7 @@ async fn beat(
     }
 
     let ping = PresencePing {
-        device_id: device_id.clone(),
+        device_id: link.device_id.clone(),
         sent_at: fmt_rfc3339(now),
         sessions,
         // Send the device's intended TTL in-band so the cloud knows it even
@@ -522,10 +519,10 @@ async fn beat(
         presence_ttl_secs: Some(advertise_ttl_secs),
     };
     let Some(device_key) = state.device_key().await else {
-        tracing::warn!("heartbeat: signing key unavailable");
+        tracing::debug!("heartbeat: signing key unavailable");
         return BeatResult::Noop;
     };
-    let sig = match device_key.sign_payload(&ping) {
+    let sig = match device_key.sign_payload(SigningPurpose::Presence, &ping) {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!("heartbeat: sign failed: {e}");
@@ -535,12 +532,13 @@ async fn beat(
     let session_count = ping.sessions.len();
     let envelope = PresenceEnvelope {
         schema_version: SCHEMA_VERSION.to_string(),
-        device_id,
+        generation: link.generation.clone(),
+        device_id: link.device_id.clone(),
         payload: ping,
         sig,
     };
 
-    let url = format!("{}/api/v1/presence", cloud_url.trim_end_matches('/'));
+    let url = link.url(routes::PRESENCE);
     match state
         .http
         .post(&url)
@@ -601,8 +599,8 @@ async fn beat(
                 tracing::debug!("heartbeat: presence 429 (rate limited), retry_after={hint:?}");
                 BeatResult::Noop
             } else {
-                let body = resp.text().await.unwrap_or_default();
-                tracing::warn!("heartbeat: presence {status}: {body}");
+                let err = crate::cloud::refusal(&state.cloud, resp).await;
+                tracing::warn!("heartbeat: {err}");
                 BeatResult::Noop
             }
         }
@@ -712,7 +710,7 @@ mod tests {
         let keychain = keychain_lock().await;
         use_mock_keychain();
         let store = dira_core::Store::open_in_memory().await.unwrap();
-        dira_core::identity::set_device_id(&store, "01TESTDEVICE")
+        dira_core::identity::bind_device(&store, "01TESTDEVICE", dira_testkit::GENERATION)
             .await
             .unwrap();
         let config = dira_core::Config {
@@ -730,7 +728,7 @@ mod tests {
     /// while the cloud has never answered.
     #[tokio::test]
     async fn deep_idle_effective_ttl_respects_a_smaller_cloud_ack() {
-        let cloud = MockCloud::start(&["/api/v1/presence"]).await;
+        let cloud = MockCloud::start(&[routes::PRESENCE]).await;
         let (state, _keychain) = linked_state(&cloud).await;
         let deep = state.config.presence_ttl_deep_idle();
 
@@ -759,9 +757,9 @@ mod tests {
     /// nothing else about pacing changes) and must not disturb the dedup state.
     #[tokio::test]
     async fn beat_429_with_retry_after_header_stashes_the_hint() {
-        let cloud = MockCloud::start(&["/api/v1/presence"]).await;
+        let cloud = MockCloud::start(&[routes::PRESENCE]).await;
         cloud.push(
-            "/api/v1/presence",
+            routes::PRESENCE,
             MockResp::status(429, r#"{"error":"rate_limited","retryAfterSecs":99}"#)
                 .with_header("Retry-After", "13"),
         );
@@ -820,9 +818,9 @@ mod tests {
     /// WP-B6: without a header, the typed body's `retryAfterSecs` is the fallback.
     #[tokio::test]
     async fn beat_429_without_header_falls_back_to_typed_body() {
-        let cloud = MockCloud::start(&["/api/v1/presence"]).await;
+        let cloud = MockCloud::start(&[routes::PRESENCE]).await;
         cloud.push(
-            "/api/v1/presence",
+            routes::PRESENCE,
             MockResp::status(429, r#"{"error":"rate_limited","retryAfterSecs":21}"#),
         );
         let (state, _keychain) = linked_state(&cloud).await;
@@ -903,8 +901,8 @@ mod tests {
     /// erroring the tick. The change is that it is now *logged*, not silent.
     #[tokio::test]
     async fn beat_survives_a_drifted_ack_body_with_default_hints() {
-        let cloud = MockCloud::start(&["/api/v1/presence"]).await;
-        cloud.push("/api/v1/presence", MockResp::ok(r#"{"ttlSecs":"nope"}"#));
+        let cloud = MockCloud::start(&[routes::PRESENCE]).await;
+        cloud.push(routes::PRESENCE, MockResp::ok(r#"{"ttlSecs":"nope"}"#));
         let (state, _keychain) = linked_state(&cloud).await;
         // Poison the hints first so "default" is an observable outcome rather
         // than the value they already happened to hold.

@@ -306,7 +306,7 @@ impl Store {
     }
 
     /// Every stored event whose `at` lies in `[from, to)`, oldest first. The
-    /// by-time read a restatement needs (contract 2.1 `windows`): unlike a flush's
+    /// by-time read a restatement needs (`windows`): unlike a flush's
     /// event-id slice, it sees events a spool replay inserted later with past
     /// `at` values, so the window it restates is complete.
     pub async fn events_in_at_range(
@@ -682,7 +682,7 @@ impl Store {
             .await?;
         // Everything else derived from capture goes too, compacted history
         // included, so a nuked slate reports from an empty history.
-        // Contract 2.0 local state: per-session facts and what was sent
+        // Local sync state: per-session facts and what was sent
         // per day. A wipe starts the chain over (see below), so the day
         // rollups start over with it.
         for sql in [
@@ -3191,7 +3191,7 @@ fn row_to_token_row(row: &sqlx::sqlite::SqliteRow) -> Result<TokenRow, Error> {
     })
 }
 
-/// Contract 2.0 session facts the event log does not carry (DIRASH-0052).
+/// Session facts the event log does not carry (DIRASH-0052).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionFacts {
     pub lines_added: u32,
@@ -3339,7 +3339,7 @@ impl Store {
     ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         let mut days: std::collections::BTreeSet<(String, String)> = Default::default();
-        // A batch that restates windows (contract 2.1, a meeting re-decompose)
+        // A batch that restates windows (a meeting re-decompose)
         // replaces this device's intervals inside its region (the windows plus
         // its intervals' spans), possibly under new ids. Exactly as the cloud
         // clips the device's claims (cloud D-0087): every stored row

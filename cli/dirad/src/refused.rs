@@ -126,6 +126,7 @@ fn respond(refusal: &Refusal, request: Request) -> Response {
             control_channel_warning: None,
             db_path: Some(refusal.config.db_path.display().to_string()),
             storage_warning: Some(refusal.reason()),
+            device_key_waiting_since: None,
         },
         Request::IngestRecord { record } => match control::parse_record(record) {
             Ok((record, _)) => keep(refusal, record),

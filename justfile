@@ -87,13 +87,19 @@ pricing-sync:
 
 # ---------- Local dev loop (dogfooding) ----------
 
-# Run the daemon in the foreground (Ctrl-C to stop).
-dev-daemon:
-    cargo run -p dirad
+# The instance the dev recipes use (DIRASH-0072): its own data, socket, port,
+# keychain entry and service, so it runs beside an installed dira. Set here and not
+# in mise.toml's [env]: there it would reach every program started in this checkout,
+# and hooks from a coding agent working on dira would miss the installed daemon.
+dev_instance := env_var_or_default("DIRA_INSTANCE", "dev")
 
-# Run the CLI; pass args after `--`, e.g. `just dev-cli -- status`.
+# Run the dev instance's daemon in the foreground (Ctrl-C to stop).
+dev-daemon:
+    DIRA_INSTANCE="{{dev_instance}}" cargo run -p dirad
+
+# Run the CLI against the dev instance; args after `--`, e.g. `just dev-cli -- status`.
 dev-cli *ARGS:
-    cargo run -q -p dira -- {{ARGS}}
+    DIRA_INSTANCE="{{dev_instance}}" cargo run -q -p dira -- {{ARGS}}
 
 # Wire Claude Code hooks for this repo and start tracking ourselves.
 dogfood: release
@@ -151,25 +157,19 @@ local_bin_dir := env_var_or_default("DIRA_INSTALL_LOCAL_DIR", justfile_directory
 
 # Build release binaries, tar dira+dirad flat (no leading dir, matching
 # taiki-e/upload-rust-binary-action's `leading-dir: false` default) into
-# dist/dira-<version>-<host-target>.tar.gz, and emit a matching .sha256 in the same
-# multi-line `sha256sum`-style format (`<hash>  <filename>`) the CI upload action
-# produces -- so an archive built here and one built in CI are byte-compatible in shape.
+# dist/dira-v<version>-<host-target>.tar.gz, and emit an unsigned release manifest for
+# it. install.sh accepts that; `dira update` never would.
 package: release
     mkdir -p dist && \
     stage="$(mktemp -d "${TMPDIR:-/tmp}/dira-package.XXXXXX")" && \
     trap 'rm -rf "$stage"' EXIT && \
     version="$(./target/release/dira --version | head -n1 | awk '{print $2}')" && \
     target="$(rustc -vV | sed -n 's/^host: //p')" && \
-    archive="dira-${version}-${target}" && \
+    archive="dira-v${version}-${target}" && \
     cp target/release/dira target/release/dirad "$stage/" && \
     tar -czf "dist/${archive}.tar.gz" -C "$stage" dira dirad && \
-    ( cd dist && \
-      if command -v sha256sum >/dev/null 2>&1; then \
-        sha256sum "${archive}.tar.gz" >"${archive}.sha256"; \
-      else \
-        shasum -a 256 "${archive}.tar.gz" >"${archive}.sha256"; \
-      fi ) && \
-    echo "packaged dist/${archive}.tar.gz + dist/${archive}.sha256"
+    cargo run -q -p dira-release -- manifest "$version" dist "$target" && \
+    echo "packaged dist/${archive}.tar.gz + dist/release-manifest.json"
 
 # Run install.sh end-to-end against a `just package`d archive via a file:// URL, so the
 # installer is testable on a laptop with no GitHub release cut. NEVER defaults to

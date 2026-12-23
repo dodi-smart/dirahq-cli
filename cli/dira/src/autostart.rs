@@ -4,7 +4,7 @@
 //! This asks whatever should be running `dirad` to start it, so the spool drains
 //! within seconds instead of at the next logon:
 //!
-//! - windows: `schtasks /Run` when the `DiraDaemon` task exists, so the daemon
+//! - windows: `schtasks /Run` when this instance's task exists, so the daemon
 //!   runs under the task's restart-on-failure; else a direct windowless spawn
 //!   (the Run-key case, or nothing installed).
 //! - macOS: `launchctl kickstart` when the agent plist exists; else a direct

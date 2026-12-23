@@ -1,6 +1,7 @@
 //! Layered configuration: built-in defaults → `config.toml` under XDG → `DIRA_*`
 //! environment overrides. Resolved once at daemon start.
 
+use crate::instance::Instance;
 use directories::ProjectDirs;
 use figment::{
     providers::{Env, Format, Serialized, Toml},
@@ -193,11 +194,16 @@ impl Default for UpdateKnobs {
 }
 
 /// Whether background auto-update may run in this process: the `update.auto`
-/// knob, and neither `DIRA_DISABLE_AUTOUPDATE` nor `CI` set. Shared by `dirad`
-/// (which schedules) and `dira update --auto` (which applies).
+/// knob, the default instance, and neither `DIRA_DISABLE_AUTOUPDATE` nor `CI`
+/// set. A named instance shares its binaries with the default one, which updates
+/// them. Shared by `dirad` (which schedules) and `dira update --auto` (which
+/// applies).
 pub fn auto_update_enabled(config: &Config) -> bool {
     let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty() && v != "0" && v != "false");
-    config.update.auto && !set("DIRA_DISABLE_AUTOUPDATE") && !set("CI")
+    config.update.auto
+        && Instance::current().is_default()
+        && !set("DIRA_DISABLE_AUTOUPDATE")
+        && !set("CI")
 }
 
 /// Daemon + CLI configuration.
@@ -350,11 +356,16 @@ pub struct Config {
 /// sibling below. D-0008's per-user anchoring holds there by construction (the
 /// pipe name embeds the username; no `$TMPDIR`-shaped ambient state exists).
 #[cfg(unix)]
-fn default_socket_path(xdg_runtime: Option<PathBuf>, data_dir: Option<PathBuf>) -> PathBuf {
+fn default_socket_path(
+    xdg_runtime: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    instance: &Instance,
+) -> PathBuf {
     // `$XDG_RUNTIME_DIR` first: on Linux it is the standard home for per-user
-    // sockets, and it is already per-user and session-stable.
+    // sockets, and it is already per-user and session-stable. A directory per
+    // instance, not a file: the pidfile and the lock sit beside the socket.
     if let Some(runtime) = xdg_runtime {
-        return runtime.join("dira.sock");
+        return runtime.join(instance.dir_name()).join("dira.sock");
     }
     // Otherwise sit beside the database — unset on macOS, and on Linux boxes
     // without a session runtime dir. Well inside the ~104-byte `sun_path`
@@ -364,7 +375,9 @@ fn default_socket_path(xdg_runtime: Option<PathBuf>, data_dir: Option<PathBuf>) 
     }
     // Exotic platform with no resolvable project dirs: nothing stable to
     // anchor to, so the historical temp-dir behavior is all that is left.
-    std::env::temp_dir().join("dira.sock")
+    std::env::temp_dir()
+        .join(instance.dir_name())
+        .join("dira.sock")
 }
 
 /// Where the capture store lives: `<data_dir>/dira.db`, else the temp dir.
@@ -376,10 +389,10 @@ fn default_socket_path(xdg_runtime: Option<PathBuf>, data_dir: Option<PathBuf>) 
 /// The temp-dir last resort is kept on purpose; see
 /// [`unanchored_store_warning`] for why the daemon reports it rather than
 /// refusing to start.
-fn default_db_path(data_dir: Option<PathBuf>) -> PathBuf {
+fn default_db_path(data_dir: Option<PathBuf>, instance: &Instance) -> PathBuf {
     data_dir
-        .map(|d| d.join("dira.db"))
-        .unwrap_or_else(|| std::env::temp_dir().join("dira.db"))
+        .unwrap_or_else(|| std::env::temp_dir().join(instance.dir_name()))
+        .join("dira.db")
 }
 
 /// A warning when the store is NOT anchored to a real per-user data directory,
@@ -409,32 +422,22 @@ pub fn unanchored_store_warning(db_path: &Path, dirs_resolved: bool) -> Option<S
     ))
 }
 
-/// Where the control socket lived *before* [`default_socket_path`] anchored it
-/// to a per-user location — `$TMPDIR/dira.sock`.
-///
-/// Transitional: a daemon started by an older build is still listening here,
-/// and a freshly-upgraded client would otherwise report it "down" — the exact
-/// confusion D-0008 exists to remove. Used only to render an actionable
-/// "restart it" hint, never as a working fallback, so the old path never
-/// becomes load-bearing again. Delete once no pre-D-0008 daemon can be alive.
-pub fn legacy_socket_path() -> PathBuf {
-    std::env::temp_dir().join("dira.sock")
-}
-
 impl Default for Config {
     fn default() -> Self {
         let dirs = project_dirs();
+        let instance = Instance::current();
         #[cfg(unix)]
         let socket_path = default_socket_path(
             std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
             dirs.as_ref().map(|d| d.data_dir().to_path_buf()),
+            &instance,
         );
         #[cfg(windows)]
-        let socket_path = default_socket_path();
+        let socket_path = default_socket_path(&instance);
         Self {
             socket_path,
-            http_port: 8722,
-            db_path: default_db_path(dirs.map(|d| d.data_dir().to_path_buf())),
+            http_port: instance.http_port(),
+            db_path: default_db_path(dirs.map(|d| d.data_dir().to_path_buf()), &instance),
             idle_seconds: 300,
             agent_idle_seconds: default_agent_idle_seconds(),
             agent_max_span_seconds: default_agent_max_span_seconds(),
@@ -461,7 +464,7 @@ impl Default for Config {
 
 /// The default CLI↔daemon control-channel endpoint.
 ///
-/// windows: `\\.\pipe\dira-<user>`. The per-user anchoring D-0008 requires is
+/// windows: [`Instance::pipe_name`] for the current user. The per-user anchoring D-0008 requires is
 /// inherent here — the pipe name embeds the username, and no `$TMPDIR`-shaped
 /// ambient state is involved. The Win32 named-pipe namespace is a single flat
 /// namespace shared by every user on the machine — unlike a filesystem path, there is
@@ -473,14 +476,14 @@ impl Default for Config {
 /// disk here — `\\.\pipe\...` is a device namespace path, not a filesystem path; see
 /// [`Config::runtime_dir`] for the pidfile trap this implies.
 #[cfg(windows)]
-fn default_socket_path() -> PathBuf {
+fn default_socket_path(instance: &Instance) -> PathBuf {
     let sanitized = sanitize_ident(&std::env::var("USERNAME").unwrap_or_default());
     let user = if sanitized.is_empty() {
         "default".to_string()
     } else {
         sanitized
     };
-    PathBuf::from(format!(r"\\.\pipe\dira-{user}"))
+    PathBuf::from(instance.pipe_name(&user))
 }
 
 /// Reduce `raw` to `[A-Za-z0-9_-]`, mapping every other character to `_`.
@@ -519,6 +522,8 @@ pub fn start_of_day(now: time::OffsetDateTime, offset: time::UtcOffset) -> time:
 impl Config {
     /// Load defaults, then `config.toml` (if present), then `DIRA_*` env vars.
     pub fn load() -> Result<Self, crate::Error> {
+        // Before anything resolves a path: a mistyped name must not run at all.
+        Instance::from_env().map_err(crate::Error::Config)?;
         let mut fig = Figment::from(Serialized::defaults(Config::default()));
         if let Some(path) = config_file_path() {
             fig = fig.merge(Toml::file(path));
@@ -709,8 +714,8 @@ impl Config {
 
 /// The `config.toml` that [`Config::load`] reads and `dira config set` writes:
 /// `$DIRA_CONFIG_DIR/config.toml` when that is set, else the platform config
-/// dir. The override exists for isolated instances (a second daemon, an e2e
-/// run against a local cloud): together with `DIRA_SOCKET_PATH`,
+/// dir. A second daemon normally needs only `DIRA_INSTANCE`; this override is for
+/// a run that must name every path itself (an e2e run in a temp dir): together with `DIRA_SOCKET_PATH`,
 /// `DIRA_DB_PATH` and `DIRA_HTTP_PORT` it keeps every file such an instance
 /// touches out of the user's real install. `XDG_CONFIG_HOME` cannot do this on
 /// macOS, where the config dir derives from `Application Support`.
@@ -721,9 +726,10 @@ pub fn config_file_path() -> Option<PathBuf> {
     project_dirs().map(|d| d.config_dir().join("config.toml"))
 }
 
-/// XDG project dirs for `sh.dirahq.dira`. `None` only on exotic platforms.
+/// The current instance's config, data and cache dirs. `None` only on exotic
+/// platforms. 0.x used plain `dira`, which this must never resolve to.
 pub fn project_dirs() -> Option<ProjectDirs> {
-    ProjectDirs::from("sh", "dirahq", "dira")
+    ProjectDirs::from("sh", "dirahq", &Instance::current().dir_name())
 }
 
 /// The current user's home directory, via `directories::BaseDirs` (already a
@@ -744,6 +750,60 @@ pub fn home_dir() -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn instance(name: &str) -> Instance {
+        Instance::parse(name).unwrap()
+    }
+
+    /// Two instances resolve to disjoint files, endpoints and ports, and neither
+    /// to anything a 0.x install uses.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn instances_share_no_path_or_port() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        figment::Jail::expect_with(|jail| {
+            if !home.is_empty() {
+                jail.set_env("HOME", &home);
+            }
+            let mut seen = std::collections::HashSet::new();
+            for name in ["", "dev", "other"] {
+                jail.set_env("DIRA_INSTANCE", name);
+                let c = Config::default();
+                let dirs = project_dirs().expect("project dirs");
+                // Linux keeps these three apart; macOS and Windows nest them.
+                for path in [
+                    c.socket_path.clone(),
+                    c.db_path.clone(),
+                    c.pidfile_path(),
+                    config_file_path().unwrap(),
+                    dirs.cache_dir().join("x"),
+                    PathBuf::from(c.http_port.to_string()),
+                ] {
+                    let text = path.display().to_string();
+                    assert!(seen.insert(path), "{text} is shared by two instances");
+                    if text.parse::<u16>().is_err() {
+                        assert!(text.contains("dira-v1"), "{text} could be a 0.x path");
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn a_mistyped_instance_name_refuses_to_load() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("DIRA_INSTANCE", "Dev Copy");
+            let err = Config::load().unwrap_err().to_string();
+            assert!(err.contains("DIRA_INSTANCE"), "{err}");
+            // Whatever resolves a path anyway must not land on the real install.
+            let quarantined = Config::default().db_path;
+            jail.set_env("DIRA_INSTANCE", "");
+            assert_ne!(quarantined, Config::default().db_path);
+            Ok(())
+        });
+    }
 
     // -- control socket path ------------------------------------------------
 
@@ -785,9 +845,12 @@ mod tests {
     fn socket_path_prefers_xdg_runtime_dir() {
         let got = default_socket_path(
             Some(PathBuf::from("/run/user/1000")),
-            Some(PathBuf::from("/home/u/.local/share/dira")),
+            Some(PathBuf::from("/home/u/.local/share/dira-v1")),
+            &instance(""),
         );
-        assert_eq!(got, PathBuf::from("/run/user/1000/dira.sock"));
+        // A directory of its own: the pidfile and lock sit beside the socket, and
+        // 0.x keeps its own directly in the runtime dir.
+        assert_eq!(got, PathBuf::from("/run/user/1000/dira-v1/dira.sock"));
     }
 
     #[cfg(unix)]
@@ -796,15 +859,16 @@ mod tests {
         // No XDG_RUNTIME_DIR (always the macOS case, and Linux without a
         // session runtime dir): the socket sits beside the database, which is
         // already a stable per-user location.
-        let got = default_socket_path(None, Some(PathBuf::from("/home/u/.local/share/dira")));
-        assert_eq!(got, PathBuf::from("/home/u/.local/share/dira/dira.sock"));
+        let data = PathBuf::from("/home/u/.local/share/dira-v1");
+        let got = default_socket_path(None, Some(data.clone()), &instance(""));
+        assert_eq!(got, data.join("dira.sock"));
     }
 
     #[cfg(unix)]
     #[test]
     fn socket_path_last_resort_is_the_temp_dir() {
-        let got = default_socket_path(None, None);
-        assert_eq!(got, std::env::temp_dir().join("dira.sock"));
+        let got = default_socket_path(None, None, &instance("dev"));
+        assert_eq!(got, std::env::temp_dir().join("dira-v1-dev/dira.sock"));
     }
 
     // The store path has the same shape as the socket path, and the same last
@@ -817,7 +881,10 @@ mod tests {
 
     #[test]
     fn db_path_prefers_the_data_dir() {
-        let got = default_db_path(Some(PathBuf::from("/home/u/.local/share/dira")));
+        let got = default_db_path(
+            Some(PathBuf::from("/home/u/.local/share/dira")),
+            &instance(""),
+        );
         assert_eq!(got, PathBuf::from("/home/u/.local/share/dira/dira.db"));
     }
 
@@ -827,7 +894,10 @@ mod tests {
         // `dirad`'s log sink resolves through the same `project_dirs()`, and on
         // Windows all three stdio handles are nulled — so a bail is invisible on
         // the one platform that hits this, and the daemon respawn-loops (D-0009).
-        assert_eq!(default_db_path(None), std::env::temp_dir().join("dira.db"));
+        assert_eq!(
+            default_db_path(None, &instance("dev")),
+            std::env::temp_dir().join("dira-v1-dev").join("dira.db")
+        );
     }
 
     #[test]
@@ -859,12 +929,15 @@ mod tests {
     fn socket_path_stays_within_the_sun_path_limit() {
         // A unix socket path is capped at ~104 bytes on macOS / 108 on Linux;
         // exceeding it fails the bind at runtime, which the type system will
-        // not catch. Leave generous headroom for a long username.
+        // not catch. The longest instance name, with a long username.
+        let longest = instance("sixteen-letters1");
         let got = default_socket_path(
             None,
-            Some(PathBuf::from(
-                "/Users/a-rather-long-user-name/Library/Application Support/sh.dirahq.dira",
-            )),
+            Some(
+                PathBuf::from("/Users/a-long-username/Library/Application Support")
+                    .join(format!("sh.dirahq.{}", longest.dir_name())),
+            ),
+            &longest,
         );
         assert!(
             got.as_os_str().len() < 104,

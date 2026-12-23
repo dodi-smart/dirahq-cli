@@ -92,22 +92,9 @@ pub(crate) fn reachable(f: &Facts) -> Check {
         Reach::Busy => Check::warn(ID, "every daemon channel instance was momentarily taken")
             .remedy("re-run `dira doctor`; if it persists, `dira daemon restart`")
             .detail(json!({ "reach": "busy", "socket": sock })),
-        Reach::Down | Reach::Other => match &f.daemon.legacy {
-            Some(legacy) => Check::warn(
-                ID,
-                format!(
-                    "nothing on {sock} — but a pre-upgrade daemon is answering on {}",
-                    legacy.display()
-                ),
-            )
-            .remedy("dira daemon restart")
-            .detail(
-                json!({ "reach": "down", "socket": sock, "legacy": legacy.display().to_string() }),
-            ),
-            None => Check::fail(ID, format!("nothing is listening on {sock}"))
-                .remedy("dira daemon start")
-                .detail(json!({ "reach": "down", "socket": sock })),
-        },
+        Reach::Down | Reach::Other => Check::fail(ID, format!("nothing is listening on {sock}"))
+            .remedy("dira daemon start")
+            .detail(json!({ "reach": "down", "socket": sock })),
     }
 }
 
@@ -155,9 +142,6 @@ pub(crate) fn supervision(f: &Facts) -> Check {
         )
         .remedy("dira daemon install")
         .detail(detail),
-        Supervision::LegacySocket { .. } => Check::warn(ID, label)
-            .remedy("dira daemon restart")
-            .detail(detail),
         Supervision::NotRunning => unreachable!("labelled above"),
     }
 }
@@ -1295,7 +1279,6 @@ pub(crate) mod tests {
                 info: None,
                 answered_ping: false,
                 unexpected: false,
-                legacy: None,
             },
             daemon_socket: "/run/dira.sock".into(),
             supervision: Supervision::NotRunning,
@@ -1505,15 +1488,6 @@ pub(crate) mod tests {
         assert_eq!(c.detail["socket_owner_uid"], 0);
         assert_eq!(c.detail["current_uid"], 501);
         assert_eq!(c.detail["socket_mode"], "0600");
-    }
-
-    #[test]
-    fn down_with_a_legacy_daemon_warns_and_says_restart() {
-        let mut f = facts_with_no_daemon();
-        f.daemon.legacy = Some(std::path::PathBuf::from("/tmp/dira.sock"));
-        let c = reachable(&f);
-        assert_eq!(c.level, Level::Warn);
-        assert_eq!(c.remedy.as_deref(), Some("dira daemon restart"));
     }
 
     #[test]

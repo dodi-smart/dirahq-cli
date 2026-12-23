@@ -8,15 +8,14 @@
 
 use crate::client;
 use anyhow::{Context, Result};
+use dira_core::instance::Instance;
 use dira_core::protocol::{Request, Response};
 use dira_core::Config;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// The pidfile that sits beside a given socket. Generalized from the
-/// configured-socket-only version so the legacy-migration path (W1) can ask
-/// the same question about the pre-D-0008 socket. Unix shape only — a windows
-/// pipe endpoint has no filesystem parent to sit beside (see [`pidfile`]).
+/// The pidfile that sits beside a given socket. Unix shape only — a windows pipe
+/// endpoint has no filesystem parent to sit beside (see [`pidfile`]).
 fn pidfile_beside(sock: &Path) -> PathBuf {
     sock.parent()
         .unwrap_or_else(|| Path::new("/tmp"))
@@ -40,11 +39,80 @@ fn pidfile(config: &Config) -> PathBuf {
 }
 
 /// The Windows scheduled task, launchd label and systemd unit `install`
-/// registers. One spelling, shared by install, detection, restart and the hook
-/// shim's autostart, so they can never disagree about what is registered.
-pub(crate) const TASK_NAME: &str = "DiraDaemon";
-pub(crate) const LAUNCHD_LABEL: &str = "sh.dirahq.dirad";
-pub(crate) const SYSTEMD_UNIT: &str = "dirad.service";
+/// registers, for this process's instance (DIRASH-0072). One spelling, shared by
+/// install, detection, restart and the hook shim's autostart, so they can never
+/// disagree about what is registered.
+#[derive(Debug, Clone)]
+struct Service {
+    instance: Instance,
+    task: String,
+    label: String,
+    unit: String,
+}
+
+impl Service {
+    fn current() -> Self {
+        Self::of(Instance::current())
+    }
+
+    fn of(instance: Instance) -> Self {
+        Self {
+            task: instance.task_name(),
+            label: instance.launchd_label(),
+            unit: instance.systemd_unit(),
+            instance,
+        }
+    }
+
+    fn plist_path(&self, home: &Path) -> PathBuf {
+        home.join("Library/LaunchAgents")
+            .join(format!("{}.plist", self.label))
+    }
+
+    fn unit_path(&self, home: &Path) -> PathBuf {
+        home.join(".config/systemd/user").join(&self.unit)
+    }
+
+    /// The launchd agent. Pure, so it is tested on every platform.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn plist(&self, dirad: &str, home: &str) -> String {
+        let args: String = std::iter::once(dirad.to_string())
+            .chain(self.instance.daemon_args())
+            .map(|a| format!("<string>{}</string>", xml_escape(&a)))
+            .collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>{args}</array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>{home}/Library/Logs/{log}.log</string>
+  <key>StandardErrorPath</key><string>{home}/Library/Logs/{log}.err.log</string>
+</dict>
+</plist>
+"#,
+            label = self.label,
+            home = xml_escape(home),
+            log = self.instance.log_stem(),
+        )
+    }
+
+    /// The systemd-user unit. Pure, so it is tested on every platform.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn unit_file(&self, dirad: &str) -> String {
+        let exec = std::iter::once(dirad.to_string())
+            .chain(self.instance.daemon_args())
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "[Unit]\nDescription=Dira capture daemon\nAfter=default.target\n\n[Service]\nType=simple\nExecStart={exec}\nRestart=always\nRestartSec=3\n# Stopping the unit stops dirad only: the background updater it spawns\n# restarts this unit and must survive that (DIRASH-0050).\nKillMode=process\n\n[Install]\nWantedBy=default.target\n",
+        )
+    }
+}
 
 /// Locate the `dirad` binary: `DIRAD_BIN`, else a sibling of this exe, else PATH.
 pub(crate) fn locate_dirad() -> PathBuf {
@@ -239,7 +307,7 @@ async fn still_up_after(config: &Config, attempts: u32, interval: std::time::Dur
 /// (D-0019).
 ///
 /// One function with the platform seam inside, matching how `pid_is_alive`,
-/// `wait_for_exit` and `alive_pid_at` already take `os`. Only the ask and the
+/// `wait_for_exit` and `alive_pidfile_pid` already take `os`. Only the ask and the
 /// force differ; the sequence — parse, wait, escalate, re-wait on the capped
 /// budget — is the invariant, and two copies of it would be two copies to keep
 /// identical by hand. That is the same reasoning DIRASH-0031 applied to the
@@ -306,20 +374,21 @@ async fn graceful_then_force(
 /// has no supervisor to ask, so it gets the confirmed-exit stop (D-0019).
 pub async fn stop(config: &Config) -> Result<()> {
     let runner = SystemRunner;
+    let unit = Service::current().unit;
     let os = current_os();
     match detect_supervision(config).await {
         Supervision::Launchd => stop_launchd(&runner),
         Supervision::SystemdUser => {
             let ok = runner
-                .run("systemctl", &["--user", "stop", "dirad.service"])
+                .run("systemctl", &["--user", "stop", &unit])
                 .is_some_and(|o| o.status.success());
             if !ok {
                 anyhow::bail!(
                     "could not stop the systemd-user unit — run this yourself:\n  \
-                     systemctl --user stop dirad.service"
+                     systemctl --user stop {unit}"
                 );
             }
-            println!("stopped dirad (systemctl --user stop dirad.service)");
+            println!("stopped dirad (systemctl --user stop {unit})");
             Ok(())
         }
         Supervision::ScheduledTask | Supervision::RunKey => {
@@ -352,7 +421,7 @@ pub async fn stop(config: &Config) -> Result<()> {
 /// respawning it until the agent is loaded again (next login, or
 /// `dira daemon start`/`install`).
 fn stop_launchd(runner: &dyn Runner) -> Result<()> {
-    let plist = dira_core::config::home_dir()?.join("Library/LaunchAgents/sh.dirahq.dirad.plist");
+    let plist = Service::current().plist_path(&dira_core::config::home_dir()?);
     let plist = plist.to_string_lossy();
     let ok = runner
         .run("launchctl", &["unload", plist.as_ref()])
@@ -420,54 +489,6 @@ fn unconfirmed_exit_advice(pid: &str, os: Os) -> String {
              user. Stop it from a terminal with the same privileges:\n  kill -9 {pid}"
         )
     }
-}
-
-/// The `dirad: down` line, plus — when a daemon is still answering on the
-/// pre-D-0008 `$TMPDIR` socket — the reason and the one command that fixes it.
-/// Pure so both branches are testable without a live daemon.
-fn down_message(legacy: Option<&std::path::Path>) -> String {
-    match legacy {
-        None => "dirad: down".to_string(),
-        Some(sock) => format!(
-            "dirad: down\n  \
-             note: a daemon IS answering on the legacy socket {}\n  \
-             it predates the move to a fixed per-user socket path, so this \
-             client can no longer reach it.\n  \
-             restart it to move it over: dira daemon restart",
-            sock.display(),
-        ),
-    }
-}
-
-/// `dira version`'s `Err(_)` line, plus — same legacy-daemon nudge as
-/// [`down_message`] — the reason the CLI/daemon skew check below it couldn't
-/// even run: it depends on reaching the daemon over the socket, and a
-/// legacy daemon defeats that silently otherwise. Pure for the same reason
-/// as `down_message`.
-pub(crate) fn version_not_running_message(legacy: Option<&Path>) -> String {
-    match legacy {
-        None => "dirad   not running".to_string(),
-        Some(sock) => format!(
-            "dirad   not running\n\
-             note: a pre-upgrade daemon is still answering on {} — run `dira daemon restart`",
-            sock.display(),
-        ),
-    }
-}
-
-/// Is a pre-D-0008 daemon still listening on `legacy`? Only ever called once
-/// the configured socket has already failed, and only to build the "restart
-/// it" hint or (via [`status`]) decide whether a daemon is running at all —
-/// never to actually talk to it. `legacy` is injected, mirroring
-/// `detect_supervision_with`'s `legacy_sock` param, so tests never probe the
-/// real `$TMPDIR/dira.sock` on this dogfooding machine.
-async fn legacy_daemon_socket(config: &Config, legacy: &Path) -> Option<PathBuf> {
-    // On an exotic platform (or with the socket pinned via config/env) the
-    // legacy path can BE the configured one — we already know it is down.
-    if legacy == config.socket_path {
-        return None;
-    }
-    answers(legacy).await.then(|| legacy.to_path_buf())
 }
 
 /// A warning when `dira` and `dirad` resolved DIFFERENT capture stores.
@@ -559,9 +580,6 @@ pub(crate) struct DaemonProbe {
     /// says "unexpected daemon response" for this and "not running" for a
     /// transport failure, and collapsing the two would change its output.
     pub unexpected: bool,
-    /// A pre-D-0008 daemon still answering on the legacy `$TMPDIR` socket.
-    /// Only ever probed once the configured socket has already failed.
-    pub legacy: Option<PathBuf>,
 }
 
 /// How the daemon answered one [`DaemonProbe`], classified once.
@@ -579,9 +597,6 @@ pub(crate) enum DaemonState {
     Up,
     /// Answered `DaemonInfo` with something that was not a `DaemonInfo`.
     Unexpected,
-    /// The configured socket is silent but a pre-D-0008 daemon answers on the
-    /// legacy one.
-    Legacy,
     /// The control endpoint refused us.
     Denied,
     /// The control endpoint is there but did not take the connection.
@@ -596,17 +611,15 @@ impl DaemonState {
         match self {
             Self::Up => "up",
             Self::Unexpected => "unexpected",
-            Self::Legacy => "legacy",
             Self::Denied => "denied",
             Self::Busy => "busy",
             Self::Down => "down",
         }
     }
 
-    /// A daemon is running somewhere — healthy, degraded, confused, or still
-    /// on the legacy socket. See [`status`] for why "legacy" counts.
+    /// A daemon is running — healthy, degraded or confused.
     fn is_running(self) -> bool {
-        matches!(self, Self::Up | Self::Unexpected | Self::Legacy)
+        matches!(self, Self::Up | Self::Unexpected)
     }
 }
 
@@ -619,9 +632,6 @@ impl DaemonProbe {
         if self.info.is_some() || self.answered_ping {
             return DaemonState::Up;
         }
-        if self.legacy.is_some() {
-            return DaemonState::Legacy;
-        }
         match self.reach {
             client::Reach::Denied => DaemonState::Denied,
             client::Reach::Busy => DaemonState::Busy,
@@ -633,8 +643,8 @@ impl DaemonProbe {
     /// it inline.
     ///
     /// Coarser than [`DaemonState`] on purpose (the text predates it): every
-    /// not-running state prints the `dirad: down` line, with the legacy-socket
-    /// hint when there is one, while `--json` names `legacy`/`denied`/`busy`.
+    /// not-running state prints the `dirad: down` line, while `--json` names
+    /// `denied`/`busy`.
     pub(crate) fn status_line(&self, sock: &Path) -> String {
         match self.state() {
             DaemonState::Up | DaemonState::Unexpected => up_message(
@@ -643,33 +653,24 @@ impl DaemonProbe {
                     .as_ref()
                     .and_then(|i| i.http_ingress_error.as_deref()),
             ),
-            DaemonState::Legacy | DaemonState::Denied | DaemonState::Busy | DaemonState::Down => {
-                down_message(self.legacy.as_deref())
+            DaemonState::Denied | DaemonState::Busy | DaemonState::Down => {
+                "dirad: down".to_string()
             }
         }
     }
 
-    /// `true` iff a daemon is running somewhere — see [`status`] for why
-    /// "legacy" counts.
+    /// `true` iff a daemon is running, see [`status`].
     pub(crate) fn running(&self) -> bool {
         self.state().is_running()
     }
 }
 
-/// Probe the daemon once, against the real legacy socket path.
-pub(crate) async fn probe(config: &Config) -> DaemonProbe {
-    probe_with(config, &dira_core::config::legacy_socket_path()).await
-}
-
-/// [`probe`] with the legacy socket injected, mirroring `detect_supervision_with`
-/// so tests never poke the real `$TMPDIR/dira.sock` on a dogfooding machine.
+/// Probe the daemon once.
 ///
-/// The order is load-bearing and reproduces what `status_with` did: `DaemonInfo`
-/// first (only it carries the degradation), then `Ping` (a daemon too old for
-/// `DaemonInfo` still answers it, so a partial update must not be called down),
-/// and only then the legacy socket — probing that eagerly would make every
-/// healthy `dira version` stat `$TMPDIR`.
-pub(crate) async fn probe_with(config: &Config, legacy_sock: &Path) -> DaemonProbe {
+/// The order is load-bearing: `DaemonInfo` first (only it carries the
+/// degradation), then `Ping` (a daemon too old for `DaemonInfo` still answers it,
+/// so a partial update must not be called down).
+pub(crate) async fn probe(config: &Config) -> DaemonProbe {
     match client::send(&config.socket_path, &Request::DaemonInfo).await {
         Ok(Response::DaemonInfo {
             version,
@@ -695,7 +696,6 @@ pub(crate) async fn probe_with(config: &Config, legacy_sock: &Path) -> DaemonPro
                 }),
                 answered_ping: true,
                 unexpected: false,
-                legacy: None,
             };
         }
         // The daemon answered, just not with what we asked for. It is up.
@@ -705,16 +705,10 @@ pub(crate) async fn probe_with(config: &Config, legacy_sock: &Path) -> DaemonPro
                 info: None,
                 answered_ping: true,
                 unexpected: true,
-                legacy: None,
             };
         }
         Err(_) => {}
     }
-
-    // `DaemonInfo` did not get through. The legacy socket is probed from here
-    // on regardless of `Ping`, because `dira version`'s not-running line needs
-    // the hint and the healthy path (`info: Some`) already returned above.
-    let legacy = legacy_daemon_socket(config, legacy_sock).await;
 
     if is_up(config).await {
         return DaemonProbe {
@@ -722,7 +716,6 @@ pub(crate) async fn probe_with(config: &Config, legacy_sock: &Path) -> DaemonPro
             info: None,
             answered_ping: true,
             unexpected: false,
-            legacy,
         };
     }
 
@@ -731,7 +724,6 @@ pub(crate) async fn probe_with(config: &Config, legacy_sock: &Path) -> DaemonPro
         info: None,
         answered_ping: false,
         unexpected: false,
-        legacy,
     }
 }
 
@@ -756,27 +748,14 @@ pub(crate) fn supervision_label(s: &Supervision) -> Option<String> {
         Supervision::RunKey => "Run key (starts at logon)".to_string(),
         Supervision::Pidfile(pid) => format!("pidfile (pid {pid})"),
         Supervision::Socket(pid) => format!("unmanaged (pid {pid}, no pidfile)"),
-        Supervision::LegacySocket { pid, sock } => format!(
-            "pre-upgrade daemon on legacy socket {} (pid {})",
-            sock.display(),
-            pid.map_or("unknown".into(), |p| p.to_string())
-        ),
         Supervision::NotRunning => return None,
     })
 }
 
-/// `true` iff a daemon is running somewhere — healthy, degraded, or still
-/// answering on the legacy socket. install.sh (and any other scripted
-/// caller) keys a restart-after-upgrade decision off this exit code, so
-/// "legacy" must count as running: once `restart` migrates it (W1),
-/// answering "no" here would make install.sh skip the restart and strand
-/// the old daemon — the exact failure W1 fixes.
+/// `true` iff a daemon is running, healthy or degraded. install.sh (and any other
+/// scripted caller) keys a restart-after-upgrade decision off this exit code.
 pub async fn status(config: &Config) -> Result<bool> {
-    status_with(config, &dira_core::config::legacy_socket_path()).await
-}
-
-async fn status_with(config: &Config, legacy_sock: &Path) -> Result<bool> {
-    let probe = probe_with(config, legacy_sock).await;
+    let probe = probe(config).await;
     println!("{}", probe.status_line(&config.socket_path));
     Ok(probe.running())
 }
@@ -825,7 +804,6 @@ pub(crate) fn supervision_kind(s: &Supervision) -> &'static str {
         Supervision::RunKey => "run_key",
         Supervision::Pidfile(_) => "pidfile",
         Supervision::Socket(_) => "socket",
-        Supervision::LegacySocket { .. } => "legacy_socket",
         Supervision::NotRunning => "not_running",
     }
 }
@@ -851,7 +829,6 @@ pub(crate) fn status_json(
         "state": daemon_state(p),
         "degraded": p.info.as_ref().is_some_and(|i| i.http_ingress_error.is_some()),
         "socket": sock.display().to_string(),
-        "legacy_socket": p.legacy.as_ref().map(|l| l.display().to_string()),
         "supervision": supervision_kind(supervision),
         "supervision_label": supervision_label(supervision),
         "daemon": info_json(p.info.as_ref()),
@@ -875,7 +852,6 @@ pub(crate) fn version_json(
         "schema_version": schema,
         "daemon_state": daemon_state(p),
         "daemon": info_json(info),
-        "legacy_socket": p.legacy.as_ref().map(|l| l.display().to_string()),
         "version_skew": info.is_some_and(|i| version_skew_line(cli, &i.version).is_some()),
         "store_divergence": info
             .and_then(|i| i.db_path.as_deref())
@@ -989,7 +965,7 @@ async fn stop_unmanaged_before_install(
     }
     let running_unmanaged = matches!(
         supervision,
-        Supervision::Pidfile(_) | Supervision::Socket(_) | Supervision::LegacySocket { .. }
+        Supervision::Pidfile(_) | Supervision::Socket(_)
     );
     if !running_unmanaged {
         return Ok(());
@@ -1009,30 +985,16 @@ fn install_service(config: &Config) -> Result<Launch> {
     // Run key resolves, so the plain (non-`\\?\`) form is what must be written
     // out below.
     let bin = dunce::canonicalize(&bin).unwrap_or(bin);
+    let service = Service::current();
 
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var("HOME").context("HOME not set")?;
-        let dir = PathBuf::from(&home).join("Library/LaunchAgents");
-        std::fs::create_dir_all(&dir)?;
-        let plist_path = dir.join("sh.dirahq.dirad.plist");
-        let plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>sh.dirahq.dirad</string>
-  <key>ProgramArguments</key>
-  <array><string>{bin}</string></array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>{home}/Library/Logs/dirad.log</string>
-  <key>StandardErrorPath</key><string>{home}/Library/Logs/dirad.err.log</string>
-</dict>
-</plist>
-"#,
-            bin = bin.display(),
-        );
+        let plist_path = service.plist_path(Path::new(&home));
+        if let Some(dir) = plist_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let plist = service.plist(&bin.to_string_lossy(), &home);
         std::fs::write(&plist_path, plist)?;
         let _ = Command::new("launchctl")
             .args(["unload", plist_path.to_str().unwrap()])
@@ -1047,25 +1009,23 @@ fn install_service(config: &Config) -> Result<Launch> {
     #[cfg(target_os = "linux")]
     {
         let home = std::env::var("HOME").context("HOME not set")?;
-        let dir = PathBuf::from(&home).join(".config/systemd/user");
-        std::fs::create_dir_all(&dir)?;
-        let unit_path = dir.join("dirad.service");
-        let unit = format!(
-            "[Unit]\nDescription=Dira capture daemon\nAfter=default.target\n\n[Service]\nType=simple\nExecStart={bin}\nRestart=always\nRestartSec=3\n# Stopping the unit stops dirad only: the background updater it spawns\n# restarts this unit and must survive that (DIRASH-0050).\nKillMode=process\n\n[Install]\nWantedBy=default.target\n",
-            bin = bin.display(),
-        );
+        let unit_path = service.unit_path(Path::new(&home));
+        if let Some(dir) = unit_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let unit = service.unit_file(&bin.to_string_lossy());
         std::fs::write(&unit_path, unit)?;
         let _ = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .status();
         Command::new("systemctl")
-            .args(["--user", "enable", "dirad.service"])
+            .args(["--user", "enable", &service.unit])
             .status()?;
         // `restart`, not `enable --now`: `--now` is a no-op for a unit that is
         // already running, so a reinstall over a live daemon kept the old
         // binary's process. `restart` starts a stopped unit too.
         Command::new("systemctl")
-            .args(["--user", "restart", "dirad.service"])
+            .args(["--user", "restart", &service.unit])
             .status()?;
         println!("installed systemd-user unit at {}", unit_path.display());
         let _ = config;
@@ -1077,7 +1037,7 @@ fn install_service(config: &Config) -> Result<Launch> {
             .to_str()
             .context("dirad's install path must be valid UTF-8")?;
         let _ = config;
-        install_windows(bin_str)?
+        install_windows(bin_str, &service)?
     };
     #[cfg(not(target_os = "windows"))]
     let launch = Launch::Started;
@@ -1104,14 +1064,16 @@ enum Launch {
 /// cannot: start on battery and keep running when unplugged, no 72 h execution
 /// limit, and restart on failure.
 #[cfg(target_os = "windows")]
-fn install_windows(bin: &str) -> Result<Launch> {
+fn install_windows(bin: &str, service: &Service) -> Result<Launch> {
+    let task = service.task.as_str();
     let user = windows_user();
-    let xml = logon_task_xml(bin, user.as_deref());
+    let args = service.instance.daemon_args();
+    let xml = logon_task_xml(bin, &args, user.as_deref());
     let xml_path = std::env::temp_dir().join(format!("dira-task-{}.xml", std::process::id()));
     std::fs::write(&xml_path, utf16le_with_bom(&xml))
         .with_context(|| format!("could not write {}", xml_path.display()))?;
     let created = dira_core::process::command("schtasks")
-        .args(["/Create", "/F", "/TN", "DiraDaemon", "/XML"])
+        .args(["/Create", "/F", "/TN", task, "/XML"])
         .arg(&xml_path)
         .stdout(std::process::Stdio::null())
         .status()
@@ -1122,23 +1084,26 @@ fn install_windows(bin: &str) -> Result<Launch> {
     if created {
         // A task supersedes any earlier Run key, which would otherwise launch a
         // second daemon at logon (it loses the pipe bind and exits, but noisily).
-        let _ = delete_run_key();
+        let _ = delete_run_key(task);
         let _ = dira_core::process::command("schtasks")
-            .args(["/Run", "/TN", "DiraDaemon"])
+            .args(["/Run", "/TN", task])
             .stdout(std::process::Stdio::null())
             .status();
-        println!("installed scheduled task DiraDaemon (starts at logon, restarts on failure)");
+        println!("installed scheduled task {task} (starts at logon, restarts on failure)");
         return Ok(Launch::Started);
     }
 
     println!("could not register the scheduled task — using an HKCU Run key instead");
-    let quoted = format!("\"{bin}\"");
+    let quoted = std::iter::once(format!("\"{bin}\""))
+        .chain(args)
+        .collect::<Vec<_>>()
+        .join(" ");
     let reg_ok = dira_core::process::command("reg")
         .args([
             "add",
             RUN_KEY,
             "/v",
-            "DiraDaemon",
+            task,
             "/t",
             "REG_SZ",
             "/d",
@@ -1150,9 +1115,9 @@ fn install_windows(bin: &str) -> Result<Launch> {
         .map(|s| s.success())
         .unwrap_or(false);
     if !reg_ok {
-        anyhow::bail!("could not install DiraDaemon via schtasks or the HKCU Run key fallback");
+        anyhow::bail!("could not install {task} via schtasks or the HKCU Run key fallback");
     }
-    println!("installed HKCU Run key DiraDaemon (starts at logon)");
+    println!("installed HKCU Run key {task} (starts at logon)");
     Ok(Launch::NeedsStart)
 }
 
@@ -1161,9 +1126,9 @@ fn install_windows(bin: &str) -> Result<Launch> {
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 #[cfg(target_os = "windows")]
-fn delete_run_key() -> bool {
+fn delete_run_key(task: &str) -> bool {
     dira_core::process::command("reg")
-        .args(["delete", RUN_KEY, "/v", "DiraDaemon", "/f"])
+        .args(["delete", RUN_KEY, "/v", task, "/f"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -1181,7 +1146,7 @@ fn windows_user() -> Option<String> {
     })
 }
 
-/// The `DiraDaemon` task definition. Pure, so the exact XML is golden-tested on
+/// The scheduled task definition. Pure, so the exact XML is golden-tested on
 /// every platform.
 ///
 /// - The logon trigger and the principal both name `user`. That is what lets a
@@ -1199,7 +1164,7 @@ fn windows_user() -> Option<String> {
 ///   are.
 /// - `IgnoreNew`: a second start while one runs is a no-op.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn logon_task_xml(dirad: &str, user: Option<&str>) -> String {
+pub(crate) fn logon_task_xml(dirad: &str, args: &[String], user: Option<&str>) -> String {
     let user_id = user
         .map(|u| format!("<UserId>{}</UserId>", xml_escape(u)))
         .unwrap_or_default();
@@ -1249,11 +1214,13 @@ pub(crate) fn logon_task_xml(dirad: &str, user: Option<&str>) -> String {
   <Actions Context="Author">
     <Exec>
       <Command>{command}</Command>
+      <Arguments>{arguments}</Arguments>
     </Exec>
   </Actions>
 </Task>
 "#,
         command = xml_escape(dirad),
+        arguments = xml_escape(&args.join(" ")),
     )
 }
 
@@ -1308,8 +1275,7 @@ pub async fn uninstall(config: &Config) -> Result<()> {
 fn uninstall_registration(config: &Config) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let plist_path =
-            dira_core::config::home_dir()?.join("Library/LaunchAgents/sh.dirahq.dirad.plist");
+        let plist_path = Service::current().plist_path(&dira_core::config::home_dir()?);
         if plist_path.exists() {
             let _ = Command::new("launchctl")
                 .args(["unload", plist_path.to_str().unwrap()])
@@ -1324,10 +1290,11 @@ fn uninstall_registration(config: &Config) -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
-        let unit_path = dira_core::config::home_dir()?.join(".config/systemd/user/dirad.service");
+        let service = Service::current();
+        let unit_path = service.unit_path(&dira_core::config::home_dir()?);
         if unit_path.exists() {
             let _ = Command::new("systemctl")
-                .args(["--user", "disable", "--now", "dirad.service"])
+                .args(["--user", "disable", "--now", &service.unit])
                 .status();
             std::fs::remove_file(&unit_path).ok();
             let _ = Command::new("systemctl")
@@ -1356,13 +1323,14 @@ fn uninstall_registration(config: &Config) -> Result<()> {
                 .map(|s| s.success())
                 .unwrap_or(false)
         };
-        let _ = quiet(&["/End", "/TN", "DiraDaemon"]);
-        let task_gone = quiet(&["/Delete", "/F", "/TN", "DiraDaemon"]);
-        let key_gone = delete_run_key();
+        let task = Service::current().task;
+        let _ = quiet(&["/End", "/TN", &task]);
+        let task_gone = quiet(&["/Delete", "/F", "/TN", &task]);
+        let key_gone = delete_run_key(&task);
         match (task_gone, key_gone) {
-            (true, _) => println!("removed scheduled task DiraDaemon"),
-            (false, true) => println!("removed HKCU Run key DiraDaemon"),
-            (false, false) => println!("no DiraDaemon scheduled task or Run key installed"),
+            (true, _) => println!("removed scheduled task {task}"),
+            (false, true) => println!("removed HKCU Run key {task}"),
+            (false, false) => println!("no {task} scheduled task or Run key installed"),
         }
         let _ = config;
     }
@@ -1382,11 +1350,11 @@ fn uninstall_registration(config: &Config) -> Result<()> {
 /// re-spawned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Supervision {
-    /// A launchd agent (`sh.dirahq.dirad`) is loaded (`launchctl list` exits 0).
+    /// This instance's launchd agent is loaded (`launchctl list` exits 0).
     Launchd,
-    /// A systemd --user unit (`dirad.service`) is active.
+    /// This instance's systemd --user unit is active.
     SystemdUser,
-    /// A windows scheduled task (`DiraDaemon`, logon trigger) is registered
+    /// This instance's windows scheduled task (logon trigger) is registered
     /// (`schtasks /Query` exits 0). Restarted with `schtasks /Run`.
     ScheduledTask,
     /// The HKCU Run-key fallback `install` writes when the task cannot be
@@ -1404,12 +1372,6 @@ pub enum Supervision {
     /// self-reports its pid via `Response::DaemonInfo` — e.g. it was started
     /// by something other than `dira daemon start`, or the pidfile was lost.
     Socket(u32),
-    /// Nothing answers on the configured socket, but a bare pre-D-0008 daemon
-    /// is still answering on the legacy `$TMPDIR` one — invisible to every
-    /// check above because its pidfile and socket both live under the old
-    /// anchor. `pid` is `None` for a pre-public dev build old enough to
-    /// answer `Ping` but not `DaemonInfo`, with no pidfile to fall back to.
-    LegacySocket { pid: Option<u32>, sock: PathBuf },
     /// Nothing answers and no service manager claims it.
     NotRunning,
 }
@@ -1458,19 +1420,6 @@ impl Runner for SystemRunner {
         // no console, where a bare `schtasks` would flash one.
         dira_core::process::command(prog).args(args).output().ok()
     }
-}
-
-/// Is the pid named by `pidfile` alive? `None` if there is no pidfile, it
-/// doesn't parse, or the pid is dead. Generalized from the configured-socket
-/// case so the legacy-migration path (W1) can ask the same question about the
-/// pidfile beside the pre-D-0008 socket. Liveness is decided by `os` (through
-/// the [`Runner`] seam), not `cfg!`, mirroring how the launchd/systemd
-/// detection below branches on `os` — so the windows probe is unit-testable
-/// from any host.
-fn alive_pid_at(pidfile: &Path, runner: &dyn Runner, os: Os) -> Option<u32> {
-    let contents = std::fs::read_to_string(pidfile).ok()?;
-    let pid: u32 = contents.trim().parse().ok()?;
-    pid_is_alive(pid, runner, os).then_some(pid)
 }
 
 /// Does this PROCESS still exist? Distinct from [`is_up`], which asks whether the
@@ -1588,45 +1537,41 @@ async fn wait_for_exit(
     !pid_is_alive(pid, runner, os)
 }
 
+/// The pid in the pidfile, if it is alive. `None` if there is no pidfile, it
+/// doesn't parse, or the pid is dead. Liveness is decided by `os` (through the
+/// [`Runner`] seam), not `cfg!`, mirroring how the launchd/systemd detection
+/// below branches on `os` — so the windows probe is unit-testable from any host.
 fn alive_pidfile_pid(config: &Config, runner: &dyn Runner, os: Os) -> Option<u32> {
-    alive_pid_at(&pidfile(config), runner, os)
+    let contents = std::fs::read_to_string(pidfile(config)).ok()?;
+    let pid: u32 = contents.trim().parse().ok()?;
+    pid_is_alive(pid, runner, os).then_some(pid)
 }
 
 /// Work out how the daemon is currently supervised. See [`Supervision`] for
 /// the possible outcomes and the order they're checked in.
 pub async fn detect_supervision(config: &Config) -> Supervision {
-    detect_supervision_with(
-        config,
-        &SystemRunner,
-        current_os(),
-        &dira_core::config::legacy_socket_path(),
-    )
-    .await
+    detect_supervision_with(config, &SystemRunner, current_os()).await
 }
 
-/// Whether `socket` is the default control endpoint, the one the registered
-/// service runs. Pure, so it is tested without a service manager. (The unit
+/// Whether `socket` is this instance's own control endpoint, the one its
+/// registered service runs. Pure, so it is tested without a service manager. (The unit
 /// tests of [`detect_supervision_with`] drive custom endpoints and treat them as
 /// the default instance.)
 fn is_default_endpoint(socket: &Path, default: &Path) -> bool {
     socket == default
 }
 
-async fn detect_supervision_with(
-    config: &Config,
-    runner: &dyn Runner,
-    os: Os,
-    legacy_sock: &Path,
-) -> Supervision {
-    // The registered service (launchd agent, systemd unit, logon task, Run
-    // key) runs the DEFAULT instance. An isolated instance on its own control
-    // endpoint (`DIRA_SOCKET_PATH`) is never what it supervises, so labelling it
+async fn detect_supervision_with(config: &Config, runner: &dyn Runner, os: Os) -> Supervision {
+    let service = Service::current();
+    // The registered service (launchd agent, systemd unit, logon task, Run key)
+    // runs the instance on its own endpoint. A daemon moved to another one with
+    // `DIRA_SOCKET_PATH` is never what it supervises, so labelling it
     // "supervised by" the service was wrong, and acting on that label would
     // restart the user's real daemon instead.
     let default_instance =
         cfg!(test) || is_default_endpoint(&config.socket_path, &Config::default().socket_path);
     if default_instance && os == Os::Macos {
-        if let Some(out) = runner.run("launchctl", &["list", LAUNCHD_LABEL]) {
+        if let Some(out) = runner.run("launchctl", &["list", &service.label]) {
             if out.status.success() {
                 return Supervision::Launchd;
             }
@@ -1634,7 +1579,7 @@ async fn detect_supervision_with(
     }
 
     if default_instance && os == Os::Linux {
-        if let Some(out) = runner.run("systemctl", &["--user", "is-active", SYSTEMD_UNIT]) {
+        if let Some(out) = runner.run("systemctl", &["--user", "is-active", &service.unit]) {
             if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "active" {
                 return Supervision::SystemdUser;
             }
@@ -1642,7 +1587,7 @@ async fn detect_supervision_with(
     }
 
     if default_instance && os == Os::Windows {
-        if let Some(out) = runner.run("schtasks", &["/Query", "/TN", TASK_NAME]) {
+        if let Some(out) = runner.run("schtasks", &["/Query", "/TN", &service.task]) {
             if out.status.success() {
                 return Supervision::ScheduledTask;
             }
@@ -1655,7 +1600,7 @@ async fn detect_supervision_with(
                 "query",
                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
                 "/v",
-                "DiraDaemon",
+                &service.task,
             ],
         ) {
             if out.status.success() {
@@ -1672,33 +1617,6 @@ async fn detect_supervision_with(
         client::send(&config.socket_path, &Request::DaemonInfo).await
     {
         return Supervision::Socket(pid);
-    }
-
-    // A bare pre-D-0008 daemon predates the fixed socket path (D-0008) and is
-    // otherwise invisible above — its pidfile and socket both live under the
-    // old $TMPDIR anchor. Probed only to find and kill it on restart, never
-    // as a working rendezvous point (see D-0008's amendment).
-    if legacy_sock != config.socket_path {
-        if let Ok(Response::DaemonInfo { pid, .. }) =
-            client::send(legacy_sock, &Request::DaemonInfo).await
-        {
-            return Supervision::LegacySocket {
-                pid: Some(pid),
-                sock: legacy_sock.to_path_buf(),
-            };
-        }
-
-        if answers(legacy_sock).await {
-            // Too old to answer `DaemonInfo` — a pre-public dev build. Fall
-            // back to the pidfile beside the legacy socket; if that's also
-            // gone, the pid is unrecoverable and `restart` must say so
-            // rather than guess.
-            let pid = alive_pid_at(&pidfile_beside(legacy_sock), runner, os);
-            return Supervision::LegacySocket {
-                pid,
-                sock: legacy_sock.to_path_buf(),
-            };
-        }
     }
 
     Supervision::NotRunning
@@ -1726,31 +1644,21 @@ pub(crate) fn registration() -> Registration {
 }
 
 fn registration_with(runner: &dyn Runner, os: Os) -> Registration {
+    let service = Service::current();
     let home = dira_core::config::home_dir().ok();
+    let home = home.as_deref();
     match os {
-        Os::Macos
-            if home.as_ref().is_some_and(|h| {
-                h.join(format!("Library/LaunchAgents/{LAUNCHD_LABEL}.plist"))
-                    .exists()
-            }) =>
-        {
-            Registration::Launchd
-        }
-        Os::Linux
-            if home.as_ref().is_some_and(|h| {
-                h.join(format!(".config/systemd/user/{SYSTEMD_UNIT}"))
-                    .exists()
-            }) =>
-        {
+        Os::Macos if home.is_some_and(|h| service.plist_path(h).exists()) => Registration::Launchd,
+        Os::Linux if home.is_some_and(|h| service.unit_path(h).exists()) => {
             Registration::SystemdUser
         }
         Os::Windows => {
             let ok = |prog: &str, args: &[&str]| {
                 runner.run(prog, args).is_some_and(|o| o.status.success())
             };
-            if ok("schtasks", &["/Query", "/TN", TASK_NAME]) {
+            if ok("schtasks", &["/Query", "/TN", &service.task]) {
                 Registration::ScheduledTask
-            } else if ok("reg", &["query", RUN_KEY, "/v", TASK_NAME]) {
+            } else if ok("reg", &["query", RUN_KEY, "/v", &service.task]) {
                 Registration::RunKey
             } else {
                 Registration::None
@@ -1769,6 +1677,7 @@ pub(crate) fn start_registered(reg: Registration) -> bool {
 }
 
 fn start_registered_with(reg: Registration, runner: &dyn Runner) -> bool {
+    let service = Service::current();
     let ok = |prog: &str, args: &[&str]| runner.run(prog, args).is_some_and(|o| o.status.success());
     match reg {
         Registration::Launchd => {
@@ -1781,24 +1690,25 @@ fn start_registered_with(reg: Registration, runner: &dyn Runner) -> bool {
             };
             ok(
                 "launchctl",
-                &["kickstart", &format!("gui/{uid}/{LAUNCHD_LABEL}")],
+                &["kickstart", &format!("gui/{uid}/{}", service.label)],
             )
         }
         Registration::SystemdUser => ok(
             "systemctl",
-            &["--user", "start", "--no-block", SYSTEMD_UNIT],
+            &["--user", "start", "--no-block", &service.unit],
         ),
-        Registration::ScheduledTask => ok("schtasks", &["/Run", "/TN", TASK_NAME]),
+        Registration::ScheduledTask => ok("schtasks", &["/Run", "/TN", &service.task]),
         Registration::RunKey | Registration::None => false,
     }
 }
 
-/// `launchctl kickstart -k gui/<uid>/sh.dirahq.dirad`, falling back to
-/// `launchctl stop sh.dirahq.dirad` on older macOS (the plist's `KeepAlive`
+/// `launchctl kickstart -k gui/<uid>/<label>`, falling back to
+/// `launchctl stop <label>` on older macOS (the plist's `KeepAlive`
 /// respawns it — from the *current* `ProgramArguments` path, so this still
 /// picks up a swapped inode from an update). Errors with the exact manual
 /// command on total failure, rather than reporting success silently.
 fn restart_launchd(runner: &dyn Runner) -> Result<()> {
+    let label = Service::current().label;
     let uid = runner
         .run("id", &["-u"])
         .filter(|out| out.status.success())
@@ -1806,7 +1716,7 @@ fn restart_launchd(runner: &dyn Runner) -> Result<()> {
         .filter(|s| !s.is_empty());
 
     if let Some(uid) = &uid {
-        let target = format!("gui/{uid}/sh.dirahq.dirad");
+        let target = format!("gui/{uid}/{label}");
         if let Some(out) = runner.run("launchctl", &["kickstart", "-k", &target]) {
             if out.status.success() {
                 println!("launchctl kickstart -k {target}");
@@ -1815,27 +1725,28 @@ fn restart_launchd(runner: &dyn Runner) -> Result<()> {
         }
     }
 
-    if let Some(out) = runner.run("launchctl", &["stop", "sh.dirahq.dirad"]) {
+    if let Some(out) = runner.run("launchctl", &["stop", &label]) {
         if out.status.success() {
-            println!("launchctl stop sh.dirahq.dirad (KeepAlive will respawn it)");
+            println!("launchctl stop {label} (KeepAlive will respawn it)");
             return Ok(());
         }
     }
 
     anyhow::bail!(
         "could not restart the launchd agent automatically — run this yourself:\n  \
-         launchctl kickstart -k gui/$(id -u)/sh.dirahq.dirad"
+         launchctl kickstart -k gui/$(id -u)/{label}"
     )
 }
 
-/// `systemctl --user restart dirad.service`. Errors with the exact manual
+/// `systemctl --user restart <unit>`. Errors with the exact manual
 /// command on failure — the common real-world case is a headless box without
 /// `loginctl enable-linger`, where `systemctl --user` may not even be
 /// reachable, and that failure must be visible, not swallowed.
 fn restart_systemd(runner: &dyn Runner) -> Result<()> {
-    if let Some(out) = runner.run("systemctl", &["--user", "restart", "dirad.service"]) {
+    let unit = Service::current().unit;
+    if let Some(out) = runner.run("systemctl", &["--user", "restart", &unit]) {
         if out.status.success() {
-            println!("systemctl --user restart dirad.service");
+            println!("systemctl --user restart {unit}");
             return Ok(());
         }
     }
@@ -1843,7 +1754,7 @@ fn restart_systemd(runner: &dyn Runner) -> Result<()> {
     anyhow::bail!(
         "could not restart the systemd-user unit automatically (headless box without \
          `loginctl enable-linger`? systemd --user unreachable?) — run this yourself:\n  \
-         systemctl --user restart dirad.service"
+         systemctl --user restart {unit}"
     )
 }
 
@@ -1861,8 +1772,7 @@ fn restart_systemd(runner: &dyn Runner) -> Result<()> {
 /// resolved here explicitly rather than inherited from detection.
 ///
 /// With no resolvable pid and something still answering, this refuses and prints
-/// manual instructions — the standard the legacy-socket path already holds
-/// itself to, rather than starting a second daemon beside the first.
+/// manual instructions, rather than starting a second daemon beside the first.
 async fn restart_scheduled_task(config: &Config, runner: &dyn Runner) -> Result<()> {
     restart_scheduled_task_with(config, runner, STOP_GRACE_ATTEMPTS, STOP_GRACE_INTERVAL).await
 }
@@ -1875,25 +1785,20 @@ async fn restart_scheduled_task_with(
     attempts: u32,
     interval: std::time::Duration,
 ) -> Result<()> {
-    stop_windows_confirmed(
-        config,
-        runner,
-        attempts,
-        interval,
-        "schtasks /Run /TN DiraDaemon",
-    )
-    .await?;
+    let task = Service::current().task;
+    let relaunch = format!("schtasks /Run /TN {task}");
+    stop_windows_confirmed(config, runner, attempts, interval, &relaunch).await?;
 
-    if let Some(out) = runner.run("schtasks", &["/Run", "/TN", "DiraDaemon"]) {
+    if let Some(out) = runner.run("schtasks", &["/Run", "/TN", &task]) {
         if out.status.success() {
-            println!("schtasks /Run /TN DiraDaemon");
+            println!("{relaunch}");
             return Ok(());
         }
     }
 
     anyhow::bail!(
         "could not restart the scheduled task automatically — run this yourself:\n  \
-         schtasks /Run /TN DiraDaemon"
+         {relaunch}"
     )
 }
 
@@ -2021,22 +1926,11 @@ async fn reap(pid: u32, sock: &Path, runner: &dyn Runner) {
 
 /// Kill a bare (non-service-managed) `dirad` we found by pidfile or by asking
 /// the socket, then reuse [`start`] to bring it back — the plain dev/dogfood
-/// path `install()` doesn't touch. `sock` is the socket the dying daemon
-/// answers on — the configured one for [`Supervision::Pidfile`]/[`Supervision::Socket`],
-/// or the legacy one when migrating a pre-D-0008 daemon off it (a unix-only
-/// situation: no pre-D-0008 windows daemon can exist, windows support shipped
-/// after the socket moved).
-async fn restart_bare(
-    config: &Config,
-    pid: u32,
-    sock: &Path,
-    runner: &dyn Runner,
-    os: Os,
-) -> Result<()> {
+/// path `install()` doesn't touch.
+async fn restart_bare(config: &Config, pid: u32, runner: &dyn Runner, os: Os) -> Result<()> {
     restart_bare_with(
         config,
         pid,
-        sock,
         runner,
         os,
         STOP_GRACE_ATTEMPTS,
@@ -2052,7 +1946,6 @@ async fn restart_bare(
 async fn restart_bare_with(
     config: &Config,
     pid: u32,
-    sock: &Path,
     runner: &dyn Runner,
     os: Os,
     attempts: u32,
@@ -2086,7 +1979,7 @@ async fn restart_bare_with(
         }
         std::fs::remove_file(pidfile(config)).ok();
     } else {
-        reap(pid, sock, runner).await;
+        reap(pid, &config.socket_path, runner).await;
     }
     start(config).await
 }
@@ -2115,22 +2008,11 @@ async fn wait_up_and_report(config: &Config) -> Result<()> {
 /// hand rather than pretending it succeeded; a daemon that wasn't running is
 /// a no-op, not an error.
 pub async fn restart(config: &Config) -> Result<()> {
-    restart_with(
-        config,
-        &SystemRunner,
-        current_os(),
-        &dira_core::config::legacy_socket_path(),
-    )
-    .await
+    restart_with(config, &SystemRunner, current_os()).await
 }
 
-async fn restart_with(
-    config: &Config,
-    runner: &dyn Runner,
-    os: Os,
-    legacy_sock: &Path,
-) -> Result<()> {
-    let supervision = detect_supervision_with(config, runner, os, legacy_sock).await;
+async fn restart_with(config: &Config, runner: &dyn Runner, os: Os) -> Result<()> {
+    let supervision = detect_supervision_with(config, runner, os).await;
     println!("supervision: {supervision:?}");
 
     match &supervision {
@@ -2139,20 +2021,7 @@ async fn restart_with(
         Supervision::ScheduledTask => restart_scheduled_task(config, runner).await?,
         Supervision::RunKey => restart_run_key(config, runner).await?,
         Supervision::Pidfile(pid) | Supervision::Socket(pid) => {
-            restart_bare(config, *pid, &config.socket_path, runner, os).await?;
-        }
-        Supervision::LegacySocket {
-            pid: Some(pid),
-            sock,
-        } => {
-            restart_bare(config, *pid, sock, runner, os).await?;
-        }
-        Supervision::LegacySocket { pid: None, sock } => {
-            anyhow::bail!(
-                "a pre-upgrade dirad is still running on {} but its pid could not be \
-                 determined — stop it yourself (pkill -x dirad), then run `dira daemon start`",
-                sock.display()
-            );
+            restart_bare(config, *pid, runner, os).await?;
         }
         Supervision::NotRunning => {
             println!("daemon was not running");
@@ -2180,7 +2049,7 @@ mod probe_tests {
         }
     }
 
-    fn probe_of(info: Option<Info>, answered_ping: bool, legacy: Option<PathBuf>) -> DaemonProbe {
+    fn probe_of(info: Option<Info>, answered_ping: bool) -> DaemonProbe {
         DaemonProbe {
             reach: if answered_ping {
                 client::Reach::Up
@@ -2190,19 +2059,16 @@ mod probe_tests {
             info,
             answered_ping,
             unexpected: false,
-            legacy,
         }
     }
 
     /// install.sh keys a restart-after-upgrade decision off `dira daemon
-    /// status`'s exit code, and "legacy" must count as running (W1). This is
-    /// that contract, pinned away from the printing.
+    /// status`'s exit code. This is that contract, pinned away from the printing.
     #[test]
     fn running_matches_the_install_sh_contract() {
-        assert!(probe_of(Some(info("0.3.0")), true, None).running());
-        assert!(probe_of(None, true, None).running());
-        assert!(probe_of(None, false, Some(PathBuf::from("/tmp/dira.sock"))).running());
-        assert!(!probe_of(None, false, None).running());
+        assert!(probe_of(Some(info("0.3.0")), true).running());
+        assert!(probe_of(None, true).running());
+        assert!(!probe_of(None, false).running());
     }
 
     #[test]
@@ -2210,18 +2076,15 @@ mod probe_tests {
         let sock = Path::new("/run/dira.sock");
         let mut degraded = info("0.3.0");
         degraded.http_ingress_error = Some("port busy".into());
-        assert!(probe_of(Some(degraded), true, None)
+        assert!(probe_of(Some(degraded), true)
             .status_line(sock)
             .contains("DEGRADED"));
         // A daemon too old for `DaemonInfo` is up, not degraded.
         assert_eq!(
-            probe_of(None, true, None).status_line(sock),
+            probe_of(None, true).status_line(sock),
             up_message(sock, None)
         );
-        assert_eq!(
-            probe_of(None, false, None).status_line(sock),
-            down_message(None)
-        );
+        assert_eq!(probe_of(None, false).status_line(sock), "dirad: down");
     }
 
     /// `dira daemon status --json` carries what the text prints, plus the
@@ -2231,16 +2094,11 @@ mod probe_tests {
         let sock = Path::new("/run/dira.sock");
         let mut degraded = info("0.3.0");
         degraded.http_ingress_error = Some("port busy".into());
-        let v = status_json(
-            &probe_of(Some(degraded), true, None),
-            sock,
-            &Supervision::Launchd,
-        );
+        let v = status_json(&probe_of(Some(degraded), true), sock, &Supervision::Launchd);
         assert_eq!(v["running"], true);
         assert_eq!(v["state"], "up");
         assert_eq!(v["degraded"], true);
         assert_eq!(v["socket"], "/run/dira.sock");
-        assert!(v["legacy_socket"].is_null());
         assert_eq!(v["supervision"], "launchd");
         assert_eq!(v["supervision_label"], "launchd");
         assert_eq!(v["daemon"]["version"], "0.3.0");
@@ -2268,27 +2126,18 @@ mod probe_tests {
         want.sort_unstable();
         assert_eq!(got, want);
 
-        let down = status_json(&probe_of(None, false, None), sock, &Supervision::NotRunning);
+        let down = status_json(&probe_of(None, false), sock, &Supervision::NotRunning);
         assert_eq!(down["running"], false);
         assert_eq!(down["state"], "down");
         assert_eq!(down["supervision"], "not_running");
         assert!(down["supervision_label"].is_null());
         assert!(down["daemon"].is_null());
-
-        let legacy = status_json(
-            &probe_of(None, false, Some(PathBuf::from("/tmp/dira.sock"))),
-            sock,
-            &Supervision::NotRunning,
-        );
-        assert_eq!(legacy["running"], true, "legacy counts as running (W1)");
-        assert_eq!(legacy["state"], "legacy");
-        assert_eq!(legacy["legacy_socket"], "/tmp/dira.sock");
     }
 
     /// A refusing daemon is `denied`, never `down` (D-0016).
     #[test]
     fn a_refusing_daemon_is_denied_not_down() {
-        let mut p = probe_of(None, false, None);
+        let mut p = probe_of(None, false);
         p.reach = client::Reach::Denied;
         assert_eq!(daemon_state(&p), "denied");
         p.reach = client::Reach::Busy;
@@ -2296,10 +2145,7 @@ mod probe_tests {
         // Refusing or busy is not "running" for install.sh's exit code, and
         // the text keeps its `dirad: down` line.
         assert!(!p.running());
-        assert_eq!(
-            p.status_line(Path::new("/run/dira.sock")),
-            down_message(None)
-        );
+        assert_eq!(p.status_line(Path::new("/run/dira.sock")), "dirad: down");
     }
 
     /// `dira version --json` names both builds and the two comparisons the
@@ -2309,7 +2155,7 @@ mod probe_tests {
         let cli_db = Path::new("/home/u/.local/share/dira/dira.db");
         let mut i = info("0.3.0");
         i.db_path = Some("/var/root/dira.db".into());
-        let v = version_json("0.4.0", "1.5.0", &probe_of(Some(i), true, None), cli_db);
+        let v = version_json("0.4.0", "1.5.0", &probe_of(Some(i), true), cli_db);
         assert_eq!(v["version"], "0.4.0");
         assert_eq!(v["schema_version"], "1.5.0");
         assert_eq!(v["daemon_state"], "up");
@@ -2324,12 +2170,12 @@ mod probe_tests {
 
         let mut same = info("0.4.0");
         same.db_path = Some(cli_db.display().to_string());
-        let v = version_json("0.4.0", "1.5.0", &probe_of(Some(same), true, None), cli_db);
+        let v = version_json("0.4.0", "1.5.0", &probe_of(Some(same), true), cli_db);
         assert_eq!(v["version_skew"], false);
         assert!(v["store_divergence"].is_null());
 
         // Not running: no daemon object, no invented skew.
-        let v = version_json("0.4.0", "1.5.0", &probe_of(None, false, None), cli_db);
+        let v = version_json("0.4.0", "1.5.0", &probe_of(None, false), cli_db);
         assert_eq!(v["daemon_state"], "down");
         assert!(v["daemon"].is_null());
         assert_eq!(v["version_skew"], false);
@@ -2368,14 +2214,6 @@ mod probe_tests {
         assert_eq!(
             supervision_label(&Supervision::Socket(7)).as_deref(),
             Some("unmanaged (pid 7, no pidfile)")
-        );
-        assert_eq!(
-            supervision_label(&Supervision::LegacySocket {
-                pid: None,
-                sock: PathBuf::from("/tmp/dira.sock"),
-            })
-            .as_deref(),
-            Some("pre-upgrade daemon on legacy socket /tmp/dira.sock (pid unknown)")
         );
         // Nothing running has nothing to say — this reproduces the early
         // `return` `print_supervision` used to do inline.
@@ -2613,26 +2451,6 @@ mod tests {
         std::fs::write(pf, contents).unwrap();
     }
 
-    /// A legacy-socket path guaranteed to be dead — nothing ever binds it.
-    /// Every `detect_supervision_with`/`restart_with` call in this module must
-    /// pass one of these rather than the real `legacy_socket_path()`, or the
-    /// test probes the live `$TMPDIR/dira.sock` on this dogfooding machine
-    /// and flakes. On windows the legacy concept doesn't exist (no pre-D-0008
-    /// windows daemon was ever shipped), so any never-bound pipe name does.
-    fn dead_legacy(tag: &str) -> PathBuf {
-        #[cfg(unix)]
-        {
-            sock_in(tag, "l.sock")
-        }
-        #[cfg(windows)]
-        {
-            PathBuf::from(format!(
-                r"\\.\pipe\dira-test-legacy-{tag}-{}",
-                std::process::id()
-            ))
-        }
-    }
-
     /// Answer one `DaemonInfo` request on an accepted connection with a
     /// canned response carrying `pid` — a minimal stand-in for a running
     /// `dirad`, speaking the same length-prefixed-JSON framing as
@@ -2654,20 +2472,6 @@ mod tests {
             storage_warning: None,
         };
         let bytes = serde_json::to_vec(&resp).unwrap();
-        let _ = dira_ipc::write_frame(&mut stream, &bytes).await;
-    }
-
-    /// Answer one `Ping` with `Pong` — stands in for a pre-public dev build
-    /// that predates `DaemonInfo` but still answers the oldest request. Framed
-    /// via `dira_ipc` like [`respond_daemon_info`] — the wire shape is
-    /// identical to what a raw pre-D-0008 daemon spoke. Unix-gated with its
-    /// only callers, the legacy-migration tests.
-    #[cfg(unix)]
-    async fn respond_pong(mut stream: dira_ipc::Stream) {
-        if dira_ipc::read_frame(&mut stream).await.is_err() {
-            return;
-        }
-        let bytes = serde_json::to_vec(&Response::Pong).unwrap();
         let _ = dira_ipc::write_frame(&mut stream, &bytes).await;
     }
 
@@ -2745,47 +2549,6 @@ mod tests {
         );
     }
 
-    // -- the "down" line, incl. the legacy-socket nudge ----------------------
-
-    #[test]
-    fn down_message_is_bare_when_no_legacy_daemon_answers() {
-        assert_eq!(down_message(None), "dirad: down");
-    }
-
-    #[test]
-    fn down_message_points_at_a_daemon_still_on_the_legacy_socket() {
-        let msg = down_message(Some(std::path::Path::new("/var/folders/x/T/dira.sock")));
-        assert!(
-            msg.contains("/var/folders/x/T/dira.sock"),
-            "must name the legacy socket that answered, got: {msg}"
-        );
-        assert!(
-            msg.contains("dira daemon restart"),
-            "must tell the user how to move it onto the new socket, got: {msg}"
-        );
-    }
-
-    // -- `dira version`'s legacy-skew note ------------------------------------
-
-    #[test]
-    fn version_not_running_message_is_bare_without_a_legacy_daemon() {
-        assert_eq!(version_not_running_message(None), "dirad   not running");
-    }
-
-    #[test]
-    fn version_not_running_message_points_at_the_legacy_daemon() {
-        let msg =
-            version_not_running_message(Some(std::path::Path::new("/var/folders/x/T/dira.sock")));
-        assert!(
-            msg.contains("/var/folders/x/T/dira.sock"),
-            "must name the legacy socket, got: {msg}"
-        );
-        assert!(
-            msg.contains("dira daemon restart"),
-            "must tell the user how to migrate it, got: {msg}"
-        );
-    }
-
     // -- `status`'s exit-code contract ---------------------------------------
 
     #[tokio::test]
@@ -2798,35 +2561,15 @@ mod tests {
             }
         });
 
-        let got = status_with(&config, &dead_legacy("status-up")).await;
+        let got = status(&config).await;
         assert!(got.unwrap());
     }
 
     #[tokio::test]
     async fn status_reports_not_running_when_nothing_answers() {
         let config = test_config("status-down");
-        let got = status_with(&config, &dead_legacy("status-down")).await;
+        let got = status(&config).await;
         assert!(!got.unwrap());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn status_reports_running_when_only_the_legacy_socket_answers() {
-        // The configured socket is dead, but a pre-upgrade daemon still
-        // answers on the legacy one — install.sh's restart-after-upgrade
-        // decision must see this as "running", or it skips the restart that
-        // W1 relies on to migrate it and strands the old daemon.
-        let config = test_config("status-legacy");
-        let legacy = sock_in("st-leg", "l.sock");
-        let mut listener = dira_ipc::Listener::bind(&legacy).await.unwrap();
-        tokio::spawn(async move {
-            while let Ok(stream) = listener.accept().await {
-                respond_pong(stream).await;
-            }
-        });
-
-        let got = status_with(&config, &legacy).await;
-        assert!(got.unwrap());
     }
 
     // -- the `Supervision` branches ------------------------------------------
@@ -2835,9 +2578,8 @@ mod tests {
     async fn detect_supervision_launchd_when_launchctl_list_succeeds() {
         let config = test_config("launchd");
         let runner =
-            FakeRunner::default().returning("launchctl", &["list", "sh.dirahq.dirad"], 0, "");
-        let got =
-            detect_supervision_with(&config, &runner, Os::Macos, &dead_legacy("launchd")).await;
+            FakeRunner::default().returning("launchctl", &["list", "sh.dirahq.dirad-v1"], 0, "");
+        let got = detect_supervision_with(&config, &runner, Os::Macos).await;
         assert_eq!(got, Supervision::Launchd);
     }
 
@@ -2847,14 +2589,8 @@ mod tests {
         // even run, so this falls through to NotRunning rather than lying.
         let config = test_config("launchd-off-platform");
         let runner =
-            FakeRunner::default().returning("launchctl", &["list", "sh.dirahq.dirad"], 0, "");
-        let got = detect_supervision_with(
-            &config,
-            &runner,
-            Os::Linux,
-            &dead_legacy("launchd-off-platform"),
-        )
-        .await;
+            FakeRunner::default().returning("launchctl", &["list", "sh.dirahq.dirad-v1"], 0, "");
+        let got = detect_supervision_with(&config, &runner, Os::Linux).await;
         assert_eq!(got, Supervision::NotRunning);
     }
 
@@ -2863,12 +2599,11 @@ mod tests {
         let config = test_config("systemd");
         let runner = FakeRunner::default().returning(
             "systemctl",
-            &["--user", "is-active", "dirad.service"],
+            &["--user", "is-active", "dirad-v1.service"],
             0,
             "active\n",
         );
-        let got =
-            detect_supervision_with(&config, &runner, Os::Linux, &dead_legacy("systemd")).await;
+        let got = detect_supervision_with(&config, &runner, Os::Linux).await;
         assert_eq!(got, Supervision::SystemdUser);
     }
 
@@ -2877,17 +2612,11 @@ mod tests {
         let config = test_config("systemd-inactive");
         let runner = FakeRunner::default().returning(
             "systemctl",
-            &["--user", "is-active", "dirad.service"],
+            &["--user", "is-active", "dirad-v1.service"],
             3,
             "inactive\n",
         );
-        let got = detect_supervision_with(
-            &config,
-            &runner,
-            Os::Linux,
-            &dead_legacy("systemd-inactive"),
-        )
-        .await;
+        let got = detect_supervision_with(&config, &runner, Os::Linux).await;
         assert_eq!(got, Supervision::NotRunning);
     }
 
@@ -2896,11 +2625,11 @@ mod tests {
         let config = test_config("schtasks");
         let runner = FakeRunner::default().returning(
             "schtasks",
-            &["/Query", "/TN", "DiraDaemon"],
+            &["/Query", "/TN", "DiraDaemon-v1"],
             0,
-            "TaskName: DiraDaemon\nStatus: Ready\n",
+            "TaskName: DiraDaemon-v1\nStatus: Ready\n",
         );
-        let got = detect_supervision_with(&config, &runner, Os::Windows, &dead_legacy("w")).await;
+        let got = detect_supervision_with(&config, &runner, Os::Windows).await;
         assert_eq!(got, Supervision::ScheduledTask);
     }
 
@@ -2911,19 +2640,24 @@ mod tests {
         // Its own variant: there is no task to `/Run` on restart.
         let config = test_config("run-key");
         let runner = FakeRunner::default()
-            .returning("schtasks", &["/Query", "/TN", "DiraDaemon"], 1, "ERROR:\n")
+            .returning(
+                "schtasks",
+                &["/Query", "/TN", "DiraDaemon-v1"],
+                1,
+                "ERROR:\n",
+            )
             .returning(
                 "reg",
                 &[
                     "query",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
                     "/v",
-                    "DiraDaemon",
+                    "DiraDaemon-v1",
                 ],
                 0,
-                "DiraDaemon    REG_SZ    \"C:\\bin\\dirad.exe\"\n",
+                "DiraDaemon-v1    REG_SZ    \"C:\\bin\\dirad.exe\"\n",
             );
-        let got = detect_supervision_with(&config, &runner, Os::Windows, &dead_legacy("w")).await;
+        let got = detect_supervision_with(&config, &runner, Os::Windows).await;
         assert_eq!(got, Supervision::RunKey);
     }
 
@@ -2931,8 +2665,8 @@ mod tests {
     async fn detect_supervision_ignores_scheduled_task_probes_off_windows() {
         let config = test_config("schtasks-off-platform");
         let runner =
-            FakeRunner::default().returning("schtasks", &["/Query", "/TN", "DiraDaemon"], 0, "");
-        let got = detect_supervision_with(&config, &runner, Os::Linux, &dead_legacy("l")).await;
+            FakeRunner::default().returning("schtasks", &["/Query", "/TN", "DiraDaemon-v1"], 0, "");
+        let got = detect_supervision_with(&config, &runner, Os::Linux).await;
         assert_eq!(got, Supervision::NotRunning);
     }
 
@@ -2943,14 +2677,19 @@ mod tests {
         write_pidfile(&config, &pid.to_string());
         let filter = format!("PID eq {pid}");
         let runner = FakeRunner::default()
-            .returning("schtasks", &["/Query", "/TN", "DiraDaemon"], 1, "ERROR:\n")
+            .returning(
+                "schtasks",
+                &["/Query", "/TN", "DiraDaemon-v1"],
+                1,
+                "ERROR:\n",
+            )
             .returning(
                 "tasklist",
                 &["/FI", &filter, "/NH"],
                 0,
                 "dirad.exe   1234 Console   1   12,345 K\n",
             );
-        let got = detect_supervision_with(&config, &runner, Os::Windows, &dead_legacy("w")).await;
+        let got = detect_supervision_with(&config, &runner, Os::Windows).await;
         assert_eq!(got, Supervision::Pidfile(pid));
     }
 
@@ -2960,8 +2699,7 @@ mod tests {
         let pid = std::process::id();
         write_pidfile(&config, &pid.to_string());
         let runner = FakeRunner::default().returning("kill", &["-0", &pid.to_string()], 0, "");
-        let got =
-            detect_supervision_with(&config, &runner, Os::Other, &dead_legacy("pidfile")).await;
+        let got = detect_supervision_with(&config, &runner, Os::Other).await;
         assert_eq!(got, Supervision::Pidfile(pid));
     }
 
@@ -2970,9 +2708,7 @@ mod tests {
         let config = test_config("pidfile-dead");
         write_pidfile(&config, "999999");
         let runner = FakeRunner::default().returning("kill", &["-0", "999999"], 1, "");
-        let got =
-            detect_supervision_with(&config, &runner, Os::Other, &dead_legacy("pidfile-dead"))
-                .await;
+        let got = detect_supervision_with(&config, &runner, Os::Other).await;
         assert_eq!(got, Supervision::NotRunning);
     }
 
@@ -2988,8 +2724,7 @@ mod tests {
         });
 
         let runner = FakeRunner::default();
-        let got =
-            detect_supervision_with(&config, &runner, Os::Other, &dead_legacy("socket")).await;
+        let got = detect_supervision_with(&config, &runner, Os::Other).await;
         assert_eq!(got, Supervision::Socket(fake_pid));
     }
 
@@ -2997,8 +2732,7 @@ mod tests {
     async fn detect_supervision_not_running_when_nothing_answers() {
         let config = test_config("notrunning");
         let runner = FakeRunner::default();
-        let got =
-            detect_supervision_with(&config, &runner, Os::Other, &dead_legacy("notrunning")).await;
+        let got = detect_supervision_with(&config, &runner, Os::Other).await;
         assert_eq!(got, Supervision::NotRunning);
     }
 
@@ -3037,122 +2771,62 @@ mod tests {
         assert_eq!(alive_pidfile_pid(&config, &runner, Os::Windows), None);
     }
 
-    // -- the legacy-socket migration (unix-only: no pre-D-0008 windows daemon
-    // -- ever existed, and the fixtures are real socket files) ---------------
-
     #[cfg(unix)]
     #[tokio::test]
-    async fn detect_supervision_finds_bare_daemon_on_legacy_socket() {
-        // The configured socket is dead, but a pre-D-0008 daemon still
-        // answers on the legacy $TMPDIR path — it must not read as NotRunning,
-        // or `dira daemon restart` is a silent no-op against it.
-        let config = test_config("legacy-daemon-info");
-        let legacy = sock_in("leg-info", "l.sock");
-        let mut listener = dira_ipc::Listener::bind(&legacy).await.unwrap();
-        tokio::spawn(async move {
-            while let Ok(stream) = listener.accept().await {
-                respond_daemon_info(stream, 777).await;
-            }
-        });
-
-        let runner = FakeRunner::default();
-        let got = detect_supervision_with(&config, &runner, Os::Other, &legacy).await;
-        assert_eq!(
-            got,
-            Supervision::LegacySocket {
-                pid: Some(777),
-                sock: legacy,
-            }
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn detect_supervision_prefers_the_configured_socket_over_legacy() {
-        // Both sockets answer, with different pids — the legacy probe must
-        // never fire while the configured one is live, so the legacy path
-        // stays non-load-bearing per D-0008.
-        let config = test_config("both-sockets");
-        let configured_pid = 111u32;
-        let mut configured_listener = dira_ipc::Listener::bind(&config.socket_path).await.unwrap();
-        tokio::spawn(async move {
-            while let Ok(stream) = configured_listener.accept().await {
-                respond_daemon_info(stream, configured_pid).await;
-            }
-        });
-
-        let legacy = sock_in("both", "l.sock");
-        let mut legacy_listener = dira_ipc::Listener::bind(&legacy).await.unwrap();
-        tokio::spawn(async move {
-            while let Ok(stream) = legacy_listener.accept().await {
-                respond_daemon_info(stream, 222).await;
-            }
-        });
-
-        let runner = FakeRunner::default();
-        let got = detect_supervision_with(&config, &runner, Os::Other, &legacy).await;
-        assert_eq!(got, Supervision::Socket(configured_pid));
-    }
-
-    #[tokio::test]
-    async fn detect_supervision_skips_legacy_when_it_is_the_configured_path() {
-        // Nothing listens anywhere, and the "legacy" path passed in is the
-        // configured one — the guard must skip the (redundant) probe rather
-        // than dialing the same dead path twice and returning something
-        // other than NotRunning.
-        let config = test_config("legacy-is-configured");
-        let legacy = config.socket_path.clone();
-        let runner = FakeRunner::default();
-        let got = detect_supervision_with(&config, &runner, Os::Other, &legacy).await;
-        assert_eq!(got, Supervision::NotRunning);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn detect_supervision_legacy_pid_from_pidfile_when_daemon_predates_daemon_info() {
-        // A pre-public dev build answers `Ping` but not `DaemonInfo` — pid
-        // recovery falls back to the pidfile beside the legacy socket.
-        let config = test_config("legacy-pong-only");
-        let legacy = sock_in("leg-pong", "l.sock");
-        let mut listener = dira_ipc::Listener::bind(&legacy).await.unwrap();
-        tokio::spawn(async move {
-            while let Ok(stream) = listener.accept().await {
-                respond_pong(stream).await;
-            }
-        });
-
-        let pid = std::process::id();
-        std::fs::write(pidfile_beside(&legacy), pid.to_string()).unwrap();
-        let runner = FakeRunner::default().returning("kill", &["-0", &pid.to_string()], 0, "");
-
-        let got = detect_supervision_with(&config, &runner, Os::Other, &legacy).await;
-        assert_eq!(
-            got,
-            Supervision::LegacySocket {
-                pid: Some(pid),
-                sock: legacy,
-            }
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn reap_removes_the_legacy_socket_and_pidfile() {
+    async fn reap_removes_the_socket_and_pidfile() {
         // Nothing listens — the pid is already dead — but the socket file and
         // pidfile are still on disk, as they would be after a hard crash.
         // `reap` must clean both up so nothing trips on the stale rendezvous
         // point later.
-        let legacy = sock_in("reap", "l.sock");
-        std::fs::write(&legacy, b"").unwrap();
-        std::fs::write(pidfile_beside(&legacy), "999999").unwrap();
+        let sock = sock_in("reap", "l.sock");
+        std::fs::write(&sock, b"").unwrap();
+        std::fs::write(pidfile_beside(&sock), "999999").unwrap();
 
         let runner = FakeRunner::default();
-        reap(999_999, &legacy, &runner).await;
+        reap(999_999, &sock, &runner).await;
 
-        assert!(!legacy.exists(), "legacy socket file must be removed");
+        assert!(!sock.exists(), "the socket file must be removed");
         assert!(
-            !pidfile_beside(&legacy).exists(),
-            "legacy pidfile must be removed"
+            !pidfile_beside(&sock).exists(),
+            "the pidfile must be removed"
+        );
+    }
+
+    // -- one instance's registration never names another's -------------------
+
+    /// Each service definition starts `dirad` for its own instance and logs to
+    /// its own file, and none reuses a 0.x name (DIRASH-0072).
+    #[test]
+    fn a_named_instance_registers_its_own_service() {
+        let default = Service::of(Instance::parse("").unwrap());
+        let dev = Service::of(Instance::parse("dev").unwrap());
+        let home = Path::new("/h");
+        assert_ne!(default.plist_path(home), dev.plist_path(home));
+        assert_ne!(default.unit_path(home), dev.unit_path(home));
+        assert!(!default.plist_path(home).ends_with("sh.dirahq.dirad.plist"));
+        assert!(!default.unit_path(home).ends_with("dirad.service"));
+
+        let plist = dev.plist("/b/dirad", "/h");
+        assert!(plist.contains("<string>sh.dirahq.dirad-v1-dev</string>"));
+        assert!(plist.contains(
+            "<array><string>/b/dirad</string><string>--instance</string><string>dev</string></array>"
+        ));
+        assert!(plist.contains("/h/Library/Logs/dirad-v1-dev.log"));
+        assert!(default
+            .plist("/b/dirad", "/h")
+            .contains("<string>--instance</string><string>default</string>"));
+
+        assert!(dev
+            .unit_file("/b/dirad")
+            .contains("ExecStart=/b/dirad --instance dev\n"));
+        assert!(default
+            .unit_file("/b/dirad")
+            .contains("ExecStart=/b/dirad --instance default\n"));
+
+        let xml = logon_task_xml("dirad.exe", &dev.instance.daemon_args(), Some("u"));
+        assert!(
+            xml.contains("<Arguments>--instance dev</Arguments>"),
+            "{xml}"
         );
     }
 
@@ -3164,7 +2838,7 @@ mod tests {
             .returning("id", &["-u"], 0, "501\n")
             .returning(
                 "launchctl",
-                &["kickstart", "-k", "gui/501/sh.dirahq.dirad"],
+                &["kickstart", "-k", "gui/501/sh.dirahq.dirad-v1"],
                 0,
                 "",
             );
@@ -3174,7 +2848,7 @@ mod tests {
     #[test]
     fn restart_launchd_falls_back_to_stop_when_kickstart_unavailable() {
         let runner =
-            FakeRunner::default().returning("launchctl", &["stop", "sh.dirahq.dirad"], 0, "");
+            FakeRunner::default().returning("launchctl", &["stop", "sh.dirahq.dirad-v1"], 0, "");
         assert!(restart_launchd(&runner).is_ok());
     }
 
@@ -3184,14 +2858,14 @@ mod tests {
         let err = restart_launchd(&runner).unwrap_err();
         assert!(err
             .to_string()
-            .contains("launchctl kickstart -k gui/$(id -u)/sh.dirahq.dirad"));
+            .contains("launchctl kickstart -k gui/$(id -u)/sh.dirahq.dirad-v1"));
     }
 
     #[test]
     fn restart_systemd_succeeds_when_unit_restarts() {
         let runner = FakeRunner::default().returning(
             "systemctl",
-            &["--user", "restart", "dirad.service"],
+            &["--user", "restart", "dirad-v1.service"],
             0,
             "",
         );
@@ -3204,7 +2878,7 @@ mod tests {
         let err = restart_systemd(&runner).unwrap_err();
         assert!(err
             .to_string()
-            .contains("systemctl --user restart dirad.service"));
+            .contains("systemctl --user restart dirad-v1.service"));
     }
 
     #[tokio::test]
@@ -3215,7 +2889,7 @@ mod tests {
         // up" on its very first check — this exercises the happy path without
         // a real multi-second wait.
         let runner =
-            FakeRunner::default().returning("schtasks", &["/Run", "/TN", "DiraDaemon"], 0, "");
+            FakeRunner::default().returning("schtasks", &["/Run", "/TN", "DiraDaemon-v1"], 0, "");
         assert!(restart_scheduled_task(&config, &runner).await.is_ok());
     }
 
@@ -3224,7 +2898,7 @@ mod tests {
         let config = test_config("win-restart-task-fail");
         let runner = FakeRunner::default();
         let err = restart_scheduled_task(&config, &runner).await.unwrap_err();
-        assert!(err.to_string().contains("schtasks /Run /TN DiraDaemon"));
+        assert!(err.to_string().contains("schtasks /Run /TN DiraDaemon-v1"));
     }
 
     // -- windows stop/restart escalation (`graceful_then_force`) ------------
@@ -3536,7 +3210,6 @@ mod tests {
         let err = restart_bare_with(
             &config,
             4242,
-            &config.socket_path,
             &runner,
             Os::Windows,
             2,
@@ -3566,14 +3239,14 @@ mod tests {
         let runner = FakeRunner::default()
             .always_alive()
             .returning("taskkill", &["/PID", "4242", "/F"], 0, "")
-            .returning("schtasks", &["/Run", "/TN", "DiraDaemon"], 0, "");
+            .returning("schtasks", &["/Run", "/TN", "DiraDaemon-v1"], 0, "");
         let err =
             restart_scheduled_task_with(&config, &runner, 2, std::time::Duration::from_millis(5))
                 .await
                 .expect_err("must refuse while the old daemon is alive");
         assert!(err.to_string().contains("did not exit"));
         assert!(
-            !runner.called("schtasks", &["/Run", "/TN", "DiraDaemon"]),
+            !runner.called("schtasks", &["/Run", "/TN", "DiraDaemon-v1"]),
             "schtasks /Run must not fire while the old process is still listed"
         );
     }
@@ -3591,43 +3264,23 @@ mod tests {
         assert!(!pidfile(&config).exists());
         assert!(!runner.called("taskkill", &["/PID", "4242", "/F"]));
     }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn restart_errors_with_manual_command_for_a_legacy_daemon_without_pid() {
-        // A legacy daemon answers (so it's not NotRunning) but its pid can't
-        // be determined (no pidfile, pre-public dev build) — restart must
-        // refuse rather than start a second daemon beside an unkillable
-        // zombie (the D-0009 two-daemon hazard).
-        let config = test_config("legacy-no-pid-restart");
-        let legacy = sock_in("leg-nopid", "l.sock");
-        let mut listener = dira_ipc::Listener::bind(&legacy).await.unwrap();
-        tokio::spawn(async move {
-            while let Ok(stream) = listener.accept().await {
-                respond_pong(stream).await;
-            }
-        });
-
-        let runner = FakeRunner::default();
-        let err = restart_with(&config, &runner, Os::Other, &legacy)
-            .await
-            .unwrap_err();
-        let msg = err.to_string();
-        assert!(msg.contains("pkill -x dirad"), "message was: {msg}");
-        assert!(
-            msg.contains(&legacy.display().to_string()),
-            "message was: {msg}"
-        );
-    }
 }
 
 #[cfg(test)]
 mod windows_task_tests {
     use super::*;
 
+    fn args() -> Vec<String> {
+        Instance::parse("").unwrap().daemon_args()
+    }
+
     #[test]
     fn logon_task_names_the_user_so_a_standard_account_can_register_it() {
-        let xml = logon_task_xml(r"C:\Users\a b\.local\bin\dirad.exe", Some(r"PC\ana"));
+        let xml = logon_task_xml(
+            r"C:\Users\a b\.local\bin\dirad.exe",
+            &args(),
+            Some(r"PC\ana"),
+        );
         // Trigger AND principal carry the user; without it the trigger means
         // "any user", which needs admin.
         assert_eq!(xml.matches(r"<UserId>PC\ana</UserId>").count(), 2);
@@ -3638,7 +3291,7 @@ mod windows_task_tests {
 
     #[test]
     fn logon_task_survives_battery_runs_forever_and_restarts_on_failure() {
-        let xml = logon_task_xml("dirad.exe", Some("u"));
+        let xml = logon_task_xml("dirad.exe", &args(), Some("u"));
         for needle in [
             "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
             "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
@@ -3654,7 +3307,7 @@ mod windows_task_tests {
 
     #[test]
     fn logon_task_escapes_xml_in_paths_and_omits_an_unknown_user() {
-        let xml = logon_task_xml(r"C:\R&D\<x>\dirad.exe", None);
+        let xml = logon_task_xml(r"C:\R&D\<x>\dirad.exe", &args(), None);
         assert!(xml.contains(r"<Command>C:\R&amp;D\&lt;x&gt;\dirad.exe</Command>"));
         assert!(!xml.contains("<UserId>"));
     }
@@ -3691,8 +3344,8 @@ mod registration_tests {
     #[test]
     fn a_registered_task_wins_over_the_run_key_and_starts_through_schtasks() {
         let runner = FakeRunner::default()
-            .returning("schtasks", &["/Query", "/TN", TASK_NAME], 0, "")
-            .returning("schtasks", &["/Run", "/TN", TASK_NAME], 0, "");
+            .returning("schtasks", &["/Query", "/TN", "DiraDaemon-v1"], 0, "")
+            .returning("schtasks", &["/Run", "/TN", "DiraDaemon-v1"], 0, "");
         let reg = registration_with(&runner, Os::Windows);
         assert_eq!(reg, Registration::ScheduledTask);
         assert!(start_registered_with(reg, &runner));
@@ -3701,8 +3354,8 @@ mod registration_tests {
     #[test]
     fn a_run_key_alone_cannot_start_it_now() {
         let runner = FakeRunner::default()
-            .returning("schtasks", &["/Query", "/TN", TASK_NAME], 1, "")
-            .returning("reg", &["query", RUN_KEY, "/v", TASK_NAME], 0, "");
+            .returning("schtasks", &["/Query", "/TN", "DiraDaemon-v1"], 1, "")
+            .returning("reg", &["query", RUN_KEY, "/v", "DiraDaemon-v1"], 0, "");
         let reg = registration_with(&runner, Os::Windows);
         assert_eq!(reg, Registration::RunKey);
         assert!(
@@ -3717,7 +3370,7 @@ mod registration_tests {
             .returning("id", &["-u"], 0, "501\n")
             .returning(
                 "launchctl",
-                &["kickstart", "gui/501/sh.dirahq.dirad"],
+                &["kickstart", "gui/501/sh.dirahq.dirad-v1"],
                 0,
                 "",
             );

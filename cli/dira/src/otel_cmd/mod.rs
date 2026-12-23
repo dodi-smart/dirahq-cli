@@ -513,7 +513,8 @@ fn parse_header_lines(text: &str) -> Result<BTreeMap<String, String>> {
     Ok(out)
 }
 
-/// Headers first, then the config that needs them.
+/// Headers first, then the config that needs them. A target added again keeps its
+/// cursor: correcting a key must not lose what waited for it.
 async fn save_target(
     config: &Config,
     name: &str,
@@ -521,8 +522,6 @@ async fn save_target(
     headers: &BTreeMap<String, String>,
 ) -> Result<()> {
     let store = Store::open(&config.db_path).await?;
-    // A target added again starts from now.
-    store.meta_delete_prefix(&cursor_prefix(name)).await?;
     if headers.is_empty() {
         dira_core::identity::named_secret_delete(&store, &secret_account(name)).await?;
     } else {

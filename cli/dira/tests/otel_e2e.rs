@@ -238,3 +238,29 @@ fn a_target_is_added_and_removed_and_its_header_stays_out_of_sight() {
         assert!(!String::from_utf8_lossy(&out.stderr).contains("hunter2"));
     }
 }
+
+/// Correcting a key must not lose what waited for it. Removing a target does
+/// forget how far it got.
+#[tokio::test]
+async fn a_target_added_again_goes_on_from_where_it_was() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let add = [
+        "otel",
+        "target",
+        "add",
+        "c",
+        "--endpoint",
+        "http://localhost:4318",
+    ];
+    run(home, &add);
+    let store = dira_core::Store::open(&home.join("isolated.db"))
+        .await
+        .unwrap();
+    let key = format!("{}logs", dira_core::otel::config::cursor_prefix("c"));
+    store.meta_set(&key, "7").await.unwrap();
+    run(home, &add);
+    assert_eq!(store.meta_get(&key).await.unwrap().as_deref(), Some("7"));
+    run(home, &["otel", "target", "remove", "c"]);
+    assert_eq!(store.meta_get(&key).await.unwrap(), None);
+}

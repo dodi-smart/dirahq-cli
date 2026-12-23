@@ -13,65 +13,99 @@
 //! Never-brick posture (same as `identity::env_key`): a missing or malformed
 //! bundle logs a warning and yields the default client — a typo can't take
 //! sync offline harder than the proxy already does.
+//!
+//! The rustls config is built here, not by reqwest: provider (aws-lc-rs), key
+//! exchange order and roots are all explicit (DIRASH-0075). reqwest is compiled
+//! without a provider, so a client built any other way panics instead of
+//! quietly using different TLS settings.
+
+use rustls::crypto::aws_lc_rs::{self, kx_group};
+use rustls::pki_types::{pem::PemObject, CertificateDer};
+use rustls::{ClientConfig, RootCertStore};
+use std::sync::Arc;
 
 /// Env var naming a PEM bundle whose certificates are appended to the bundled
 /// roots. Additive only; unset or blank means bundled roots alone.
 pub const ENV_EXTRA_CA_CERTS: &str = "DIRA_EXTRA_CA_CERTS";
 
-/// Start a [`reqwest::ClientBuilder`] with the extra roots (if any) applied.
+/// Start a [`reqwest::ClientBuilder`] with dira's TLS settings applied.
 /// Callers chain their own pool/timeout settings and `build()`.
 pub fn builder() -> reqwest::ClientBuilder {
-    with_extra_roots(reqwest::Client::builder())
+    reqwest::Client::builder().use_preconfigured_tls(tls_config(root_store()))
 }
 
-/// Append every certificate from the [`ENV_EXTRA_CA_CERTS`] bundle to
-/// `builder`'s root set. Any failure to read the file leaves the builder
-/// exactly as it came in; a bundle with SOME corrupt blocks still contributes
-/// whichever certificates parsed (see [`parse_pem_certificates`]).
-fn with_extra_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+/// The hybrid X25519MLKEM768 first, then the classical groups for servers that
+/// do not speak it. Spelled out rather than taken from the provider's default,
+/// so a rustls upgrade cannot reorder it.
+fn tls_config(roots: RootCertStore) -> ClientConfig {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        kx_group::X25519MLKEM768,
+        kx_group::X25519,
+        kx_group::SECP256R1,
+        kx_group::SECP384R1,
+    ];
+    ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .expect("the aws-lc-rs provider supports TLS 1.2 and 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
+/// The bundled Mozilla roots, plus whatever [`ENV_EXTRA_CA_CERTS`] adds.
+fn root_store() -> RootCertStore {
+    let mut roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
     let Some(path) = env_bundle_path() else {
-        return builder;
+        return roots;
     };
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!("{ENV_EXTRA_CA_CERTS} names an unreadable file ({path}); ignoring: {e}");
-            return builder;
+            return roots;
         }
     };
-    let (certs, failed) = parse_pem_certificates(&bytes);
-    if certs.is_empty() {
-        if failed == 0 {
-            tracing::warn!("{ENV_EXTRA_CA_CERTS} bundle ({path}) holds no certificates; ignoring");
-        } else {
-            tracing::warn!(
-                "{ENV_EXTRA_CA_CERTS} bundle ({path}) holds {failed} certificate block(s), \
-                 none of which parsed; ignoring"
-            );
+    match add_pem_roots(&mut roots, &bytes) {
+        (0, 0) => {
+            tracing::warn!("{ENV_EXTRA_CA_CERTS} bundle ({path}) holds no certificates; ignoring")
         }
-        return builder;
-    }
-    let n = certs.len();
-    let builder = certs
-        .into_iter()
-        .fold(builder, |b, c| b.add_root_certificate(c));
-    if failed > 0 {
-        tracing::warn!(
+        (0, failed) => tracing::warn!(
+            "{ENV_EXTRA_CA_CERTS} bundle ({path}) holds {failed} certificate block(s), \
+             none of which parsed; ignoring"
+        ),
+        (n, 0) => tracing::debug!("added {n} extra CA root(s) from {ENV_EXTRA_CA_CERTS} ({path})"),
+        (n, failed) => tracing::warn!(
             "added {n} extra CA root(s) from {ENV_EXTRA_CA_CERTS} ({path}); {failed} \
              certificate block(s) in the bundle did not parse and were skipped"
-        );
-    } else {
-        tracing::debug!("added {n} extra CA root(s) from {ENV_EXTRA_CA_CERTS} ({path})");
+        ),
     }
-    builder
+    roots
+}
+
+/// Add every usable certificate in a PEM bundle to `roots`. Returns how many
+/// were added and how many blocks were not usable (bad base64, truncated DER).
+/// Each block is judged on its own, so one corrupt block never costs the rest.
+fn add_pem_roots(roots: &mut RootCertStore, bytes: &[u8]) -> (usize, usize) {
+    let mut added = 0;
+    let mut failed = 0;
+    for block in pem_certificate_blocks(bytes) {
+        let ok = CertificateDer::from_pem_slice(block.as_bytes())
+            .is_ok_and(|cert| roots.add(cert).is_ok());
+        if ok {
+            added += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    (added, failed)
 }
 
 /// Split a PEM bundle into its individual `CERTIFICATE` blocks (as raw text
-/// slices, unparsed) — the shared first step for both the fast and slow
-/// paths in [`parse_pem_certificates`]. Splits on the PEM
-/// `-----BEGIN/END CERTIFICATE-----` markers rather than handing the whole
-/// file to `reqwest::Certificate::from_pem_bundle`, which fails the ENTIRE
-/// bundle on a single corrupt block.
+/// slices, unparsed). Splits on the PEM `-----BEGIN/END CERTIFICATE-----`
+/// markers rather than handing the whole file to a PEM iterator, which can stop
+/// at the first corrupt block.
 fn pem_certificate_blocks(bytes: &[u8]) -> Vec<&str> {
     const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
     const END: &str = "-----END CERTIFICATE-----";
@@ -100,121 +134,6 @@ fn pem_certificate_blocks(bytes: &[u8]) -> Vec<&str> {
         rest = &rest[block_end..];
     }
     blocks
-}
-
-/// Parse every certificate block in a PEM bundle, returning the certificates
-/// that are actually usable as TLS trust anchors plus a count of the blocks
-/// that were not (malformed base64, truncated DER, an unsupported PEM
-/// label, ...).
-///
-/// Two-path by design, cheapest case first:
-///
-/// - **Fast path**: `reqwest::Certificate::from_pem` is cheap under the
-///   rustls backend this crate builds with — it never validates anything, it
-///   just stores the PEM bytes verbatim (see [`is_valid_root`]'s doc comment)
-///   — so turning every block into a candidate `Certificate` costs nothing.
-///   The overwhelmingly common case is then a FULLY valid bundle (the
-///   documented `/etc/ssl/certs/ca-certificates.crt` last resort alone holds
-///   roughly 140 certs), so [`whole_bundle_builds`] tries building ONE
-///   throwaway client with every candidate at once — one `build()` call,
-///   not one per certificate — and if that succeeds, every candidate is
-///   returned as-is.
-/// - **Slow path**: only reached when the whole-bundle build fails, i.e.
-///   SOME block really is corrupt. [`salvage_valid_roots`] then falls back
-///   to validating each candidate independently (one `build()` per
-///   candidate) so a single bad block doesn't discard every good one
-///   alongside it — the partial-bundle bug this module exists to fix. This
-///   is the only place that per-certificate cost is ever paid.
-fn parse_pem_certificates(bytes: &[u8]) -> (Vec<reqwest::Certificate>, usize) {
-    let blocks = pem_certificate_blocks(bytes);
-    let mut failed = 0;
-    let candidates: Vec<reqwest::Certificate> = blocks
-        .iter()
-        .filter_map(|b| match reqwest::Certificate::from_pem(b.as_bytes()) {
-            Ok(cert) => Some(cert),
-            Err(_) => {
-                failed += 1;
-                None
-            }
-        })
-        .collect();
-    if candidates.is_empty() {
-        return (Vec::new(), failed);
-    }
-
-    if whole_bundle_builds(&candidates) {
-        return (candidates, failed);
-    }
-
-    let (certs, salvage_failed) = salvage_valid_roots(candidates);
-    (certs, failed + salvage_failed)
-}
-
-/// Fast-path check: would a client with EVERY one of `certs` added as a root
-/// build successfully? One throwaway `build()` for the whole set, so the
-/// common fully-valid bundle pays this once instead of once per certificate
-/// (see [`parse_pem_certificates`]'s doc comment). Clones each cert — cheap
-/// (`Certificate` just wraps its PEM/DER bytes) — so the caller keeps its
-/// owned candidates regardless of the outcome.
-fn whole_bundle_builds(certs: &[reqwest::Certificate]) -> bool {
-    certs
-        .iter()
-        .fold(
-            // The question is only "do `certs` themselves parse as valid
-            // trust anchors" — the bundled Mozilla/webpki roots this crate
-            // ships are irrelevant to it. Turning them off means `build()`
-            // only ever has to load `certs`, not the ~140-cert built-in store
-            // on top, for every throwaway client this parses.
-            reqwest::Client::builder().tls_built_in_root_certs(false),
-            |b, c| b.add_root_certificate(c.clone()),
-        )
-        .build()
-        .is_ok()
-}
-
-/// Slow path: [`whole_bundle_builds`] already proved SOME candidate in this
-/// set doesn't build, so validate each one independently via
-/// [`is_valid_root`] and keep only the ones that do — this is the only
-/// function in this module that pays one `build()` per certificate, and it
-/// is reachable ONLY from that failure branch of [`parse_pem_certificates`].
-fn salvage_valid_roots(
-    candidates: Vec<reqwest::Certificate>,
-) -> (Vec<reqwest::Certificate>, usize) {
-    let mut certs = Vec::with_capacity(candidates.len());
-    let mut failed = 0;
-    for cert in candidates {
-        if is_valid_root(&cert) {
-            certs.push(cert);
-        } else {
-            failed += 1;
-        }
-    }
-    (certs, failed)
-}
-
-/// Whether `cert` is actually usable as a TLS trust anchor.
-///
-/// Under the rustls backend this crate builds with, `Certificate::from_pem`
-/// alone never validates anything — it just stores the PEM bytes verbatim,
-/// deferring the real base64/DER decode to `ClientBuilder::build()`. Handed a
-/// bundle with one corrupt block among good ones, that means the FIRST
-/// `build()` call fails outright with no indication of which certificate (or
-/// how many others) were fine — exactly the all-or-nothing failure this
-/// module exists to avoid. Building a disposable single-cert client is the
-/// cheapest way to ask "would this cert alone build" without hand-parsing
-/// DER ourselves (which would mean a new dependency — `rustls-pki-types` is
-/// only pulled in transitively via `reqwest`/`rustls`, not a direct
-/// dependency of this crate). Only called from [`salvage_valid_roots`], i.e.
-/// only once the cheaper [`whole_bundle_builds`] fast path has already
-/// failed for the set this certificate belongs to.
-fn is_valid_root(cert: &reqwest::Certificate) -> bool {
-    // Same reasoning as `whole_bundle_builds`: only `cert` itself is under
-    // test, so the built-in root store has no reason to be loaded too.
-    reqwest::Client::builder()
-        .tls_built_in_root_certs(false)
-        .add_root_certificate(cert.clone())
-        .build()
-        .is_ok()
 }
 
 /// The bundle path from the env, or `None` when unset/blank (blank means "not
@@ -256,10 +175,7 @@ o4qY+uwjZ5ussV1DKK74M2cH+Q==\n\
 -----END CERTIFICATE-----\n";
 
     /// A second, distinct self-signed EC cert (different key/subject from
-    /// `TEST_CA_PEM`) — needed to build a bundle with more than one
-    /// certificate for the fast-path tests below (`whole_bundle_builds`
-    /// needs a REAL multi-cert set, not the same cert added twice, to prove
-    /// anything about a many-certificate bundle).
+    /// `TEST_CA_PEM`), for a bundle with more than one certificate.
     const TEST_CA_PEM_2: &str = "-----BEGIN CERTIFICATE-----\n\
 MIIBkjCCATmgAwIBAgIUUJyNOCSgyIOau2bpb3D3mQ4KtLgwCgYIKoZIzj0EAwIw\n\
 HzEdMBsGA1UEAwwUZGlyYS10ZXN0LWV4dHJhLWNhLTIwHhcNMjYwOTAyMTQxMDU4\n\
@@ -310,123 +226,108 @@ MND1KS6AlAZf4uB9Gu2l3c2EOrC68Q==\n\
             .expect("bundle with one valid cert must build");
     }
 
-    /// A bundle with a valid header/footer but a corrupt (non-decodable, or
-    /// decodable-but-not-a-real-certificate) block in between must not sink
-    /// an otherwise-good certificate sitting alongside it in the same file —
-    /// `Certificate::from_pem_bundle` (and a naive per-block `from_pem`,
-    /// which never validates anything under the rustls backend) both fail
-    /// the whole parse on one bad block, which is exactly the partial-bundle
-    /// bug this test pins closed. Named in DIRASH-0033's `checks:`.
+    /// A bundle with a corrupt block between good ones must keep the good ones.
+    /// Named in DIRASH-0033's `checks:`.
     #[test]
     fn partial_bundle_loads_the_valid_cert_and_skips_the_corrupt_one() {
         let corrupt = "-----BEGIN CERTIFICATE-----\n\
 not valid base64 !!! ###\n\
 -----END CERTIFICATE-----\n";
-        let (certs, failed) = parse_pem_certificates(format!("{TEST_CA_PEM}{corrupt}").as_bytes());
-        assert_eq!(certs.len(), 1, "the valid cert must still parse");
-        assert_eq!(
-            failed, 1,
-            "the corrupt block must be counted, not silently dropped"
-        );
+        // Decodes, but is not a certificate.
+        let not_a_cert =
+            "-----BEGIN CERTIFICATE-----\naGVsbG8gd29ybGQ=\n-----END CERTIFICATE-----\n";
+        let mut roots = RootCertStore::empty();
+        let bundle = format!("{TEST_CA_PEM}{corrupt}{not_a_cert}{TEST_CA_PEM_2}");
+        assert_eq!(add_pem_roots(&mut roots, bundle.as_bytes()), (2, 2));
+        assert_eq!(roots.len(), 2);
+    }
 
+    /// The extra roots are added to the bundled set, never instead of it
+    /// (D-0011, DIRASH-0033).
+    #[test]
+    fn extra_roots_are_added_to_the_bundled_set() {
         let _guard = ENV_LOCK.lock().unwrap();
         let _clear = ClearEnv;
+        let bundled = webpki_roots::TLS_SERVER_ROOTS.len();
+        assert!(bundled > 50, "the Mozilla set ships in the binary");
+        std::env::remove_var(ENV_EXTRA_CA_CERTS);
+        assert_eq!(root_store().len(), bundled);
         let mut f = tempfile::NamedTempFile::new().unwrap();
-        f.write_all(format!("{TEST_CA_PEM}{corrupt}").as_bytes())
+        f.write_all(TEST_CA_PEM.as_bytes()).unwrap();
+        std::env::set_var(ENV_EXTRA_CA_CERTS, f.path());
+        assert_eq!(root_store().len(), bundled + 1);
+    }
+
+    /// Serve one HTTPS request on localhost, offering `groups`, and return the
+    /// key exchange group a client from [`builder`] negotiated.
+    async fn negotiated_with(
+        groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> rustls::NamedGroup {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        use std::io::Read;
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .signed_by(&key, &issuer)
             .unwrap();
-        std::env::set_var(ENV_EXTRA_CA_CERTS, f.path());
-        builder()
-            .build()
-            .expect("a bundle with one good and one corrupt cert must still build");
+
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = groups;
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let served = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            let _ = tls.read(&mut [0; 1024]).unwrap();
+            tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .unwrap();
+            conn.negotiated_key_exchange_group().unwrap().name()
+        });
+
+        let client = {
+            let _guard = ENV_LOCK.lock().unwrap();
+            let _clear = ClearEnv;
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            f.write_all(ca.pem().as_bytes()).unwrap();
+            std::env::set_var(ENV_EXTRA_CA_CERTS, f.path());
+            builder().no_proxy().build().unwrap()
+        };
+        let resp = client
+            .get(format!("https://localhost:{port}/"))
+            .send()
+            .await
+            .expect("the handshake must succeed");
+        assert!(resp.status().is_success());
+        served.join().unwrap()
     }
 
-    /// Review fix round 1, finding 2: prove the fast path actually fires for
-    /// the common case — a fully valid MULTI-certificate bundle — rather
-    /// than paying a `build()` per certificate every time. `whole_bundle_builds`
-    /// is the fast-path gate; `parse_pem_certificates` can only reach its
-    /// `salvage_valid_roots` slow path when this returns `false` (see its
-    /// source), so proving this returns `true` for an all-valid set, plus
-    /// the next test proving the end-to-end result matches what only the
-    /// fast-path return could have produced, together pin the fast path
-    /// closed without needing a call-counting mock.
-    #[test]
-    fn whole_bundle_builds_is_true_for_an_all_valid_multi_cert_set() {
-        let a = reqwest::Certificate::from_pem(TEST_CA_PEM.as_bytes()).unwrap();
-        let b = reqwest::Certificate::from_pem(TEST_CA_PEM_2.as_bytes()).unwrap();
-        assert!(
-            whole_bundle_builds(&[a, b]),
-            "two distinct valid certs must build together in one shot"
-        );
+    #[tokio::test]
+    async fn the_client_negotiates_x25519mlkem768() {
+        let group = negotiated_with(aws_lc_rs::ALL_KX_GROUPS.to_vec()).await;
+        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
     }
 
-    /// The other half of the gate: a single corrupt candidate in the set
-    /// must make the whole-bundle build fail, which is what routes
-    /// `parse_pem_certificates` into the per-certificate salvage path at all.
-    #[test]
-    fn whole_bundle_builds_is_false_when_one_candidate_is_corrupt() {
-        let good = reqwest::Certificate::from_pem(TEST_CA_PEM.as_bytes()).unwrap();
-        let corrupt = reqwest::Certificate::from_pem(
-            b"-----BEGIN CERTIFICATE-----
-not valid base64 !!! ###
------END CERTIFICATE-----
-",
-        )
-        .unwrap(); // `from_pem` itself never fails under rustls — see `is_valid_root`'s doc comment.
-        assert!(
-            !whole_bundle_builds(&[good, corrupt]),
-            "one corrupt candidate must sink the whole-bundle build"
-        );
-    }
-
-    /// `salvage_valid_roots` (the slow path, reachable only once
-    /// `whole_bundle_builds` has already returned `false` for a set) must
-    /// still recover every good candidate and count every bad one — this is
-    /// the exact per-certificate logic the OLD single-path implementation
-    /// used unconditionally; now it only runs when the fast path can't.
-    #[test]
-    fn salvage_valid_roots_keeps_the_good_ones_and_counts_the_bad() {
-        let good = reqwest::Certificate::from_pem(TEST_CA_PEM.as_bytes()).unwrap();
-        let corrupt = reqwest::Certificate::from_pem(
-            b"-----BEGIN CERTIFICATE-----
-not valid base64 !!! ###
------END CERTIFICATE-----
-",
-        )
-        .unwrap();
-        let (certs, failed) = salvage_valid_roots(vec![good, corrupt]);
-        assert_eq!(certs.len(), 1, "the good candidate must survive salvage");
-        assert_eq!(failed, 1, "the corrupt candidate must be counted");
-    }
-
-    /// End-to-end: a fully valid, MULTI-certificate bundle must come back
-    /// with every certificate and zero failures. By `parse_pem_certificates`'s
-    /// source, the ONLY branch that returns without ever calling
-    /// `salvage_valid_roots` is the `whole_bundle_builds(&candidates)` `true`
-    /// branch — combined with the direct `whole_bundle_builds` test above
-    /// (which proves this exact two-cert shape passes that gate), this
-    /// result is only reachable via the fast path.
-    #[test]
-    fn parse_pem_certificates_resolves_a_fully_valid_multi_cert_bundle_via_the_fast_path() {
-        let (certs, failed) =
-            parse_pem_certificates(format!("{TEST_CA_PEM}{TEST_CA_PEM_2}").as_bytes());
-        assert_eq!(certs.len(), 2, "both certs in the bundle must be returned");
-        assert_eq!(failed, 0);
-    }
-
-    /// A bundle built from `TEST_CA_PEM_2` alone, through the full `builder()`
-    /// path, must still work — belt-and-braces alongside the single-cert
-    /// `valid_bundle_builds_with_extra_roots` test above (which uses
-    /// `TEST_CA_PEM`), so both fixture certs are proven independently usable,
-    /// not just as a pair.
-    #[test]
-    fn second_fixture_cert_alone_also_builds() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let _clear = ClearEnv;
-        let mut f = tempfile::NamedTempFile::new().unwrap();
-        f.write_all(TEST_CA_PEM_2.as_bytes()).unwrap();
-        std::env::set_var(ENV_EXTRA_CA_CERTS, f.path());
-        builder()
-            .build()
-            .expect("the second fixture cert must build on its own too");
+    /// A server without the hybrid group still works.
+    #[tokio::test]
+    async fn a_classical_server_still_connects() {
+        let group = negotiated_with(vec![kx_group::X25519]).await;
+        assert_eq!(group, rustls::NamedGroup::X25519);
     }
 }

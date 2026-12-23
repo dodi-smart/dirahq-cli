@@ -39,6 +39,8 @@ keyring.workspace = true
 # `httpclient::builder()` — the one place device→cloud reqwest clients are
 # constructed, so the extra-CA opt-in (DIRA_EXTRA_CA_CERTS) applies everywhere.
 reqwest.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
 # `keyring` installs the platform store; entries are built against whatever store
 # is registered, which is `keyring-core`'s job (see `identity::keychain_entry`).
 keyring-core.workspace = true
@@ -48,6 +50,7 @@ keyring-core.workspace = true
 figment = { workspace = true, features = ["test"] }
 proptest.workspace = true
 tempfile.workspace = true
+rcgen.workspace = true
 tokio = { workspace = true }
 criterion.workspace = true
 

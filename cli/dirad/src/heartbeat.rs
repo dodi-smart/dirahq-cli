@@ -696,8 +696,8 @@ pub(crate) fn fmt_rfc3339(t: OffsetDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{keychain_lock, use_mock_keychain, MockCloud, MockResp};
     use dira_contract::{Harness, SessionKind};
+    use dira_testkit::{keychain_lock, use_mock_keychain, MockCloud, MockResp};
 
     /// A linked, cloud-configured `AppState` with no live sessions — enough for
     /// `beat` to attempt a presence POST (an empty `sessions` list is itself a

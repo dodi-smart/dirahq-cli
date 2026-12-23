@@ -1844,7 +1844,7 @@ fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{keychain_lock, use_mock_keychain, MockCloud, MockResp};
+    use dira_testkit::{keychain_lock, use_mock_keychain, MockCloud, MockResp};
 
     /// RFC 3339 timestamp of an event (the storage format for `token_usage.at`).
     /// Test-only since token rows stopped being selected by `at`.

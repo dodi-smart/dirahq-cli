@@ -1,16 +1,8 @@
-//! Test-only mock cloud server, shared by `sync`/`heartbeat`/`billing`'s unit
-//! tests so each can drive its single-shot function (`flush`/`beat`/
-//! `fetch_once`) against scripted HTTP responses without a real network.
-//!
-//! Each registered path serves a FIFO queue of canned responses; once a
-//! queue drains it falls back to a generic `200 {}` (harmless for the rare
-//! extra call a background task might make beyond what a test explicitly
-//! scripted).
-
-#![cfg(test)]
+//! Test helpers `dira` and `dirad` share: a mock cloud and a mock OS keychain.
+//! Only ever a dev-dependency.
 
 use axum::body::Bytes;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
@@ -52,7 +44,10 @@ type Queue = Arc<Mutex<VecDeque<MockResp>>>;
 
 /// A minimal mock cloud bound to an OS-assigned loopback port. Recorded
 /// request bodies are kept per-path so a test can assert on what was sent
-/// (e.g. that a retry reused the identical rotation envelope).
+/// (e.g. that a retry reused the identical rotation envelope). Each registered
+/// path serves a FIFO queue of canned responses; once a queue drains it falls
+/// back to `200 {}`, harmless for the rare extra call a background task makes
+/// beyond what a test scripted.
 pub struct MockCloud {
     base_url: String,
     routes: HashMap<&'static str, Queue>,
@@ -72,11 +67,10 @@ impl MockCloud {
             recorded.insert(path, rec.clone());
             router = router.route(
                 path,
-                post(move |headers: HeaderMap, body: Bytes| {
+                post(move |body: Bytes| {
                     let q = q.clone();
                     let rec = rec.clone();
                     async move {
-                        let _ = &headers;
                         rec.lock()
                             .unwrap()
                             .push(String::from_utf8_lossy(&body).to_string());
@@ -136,11 +130,9 @@ impl MockCloud {
 
 /// Install a fresh, empty keyring-core mock store as the process-global
 /// default, so `dira_core::identity`'s keychain-first pending/active key
-/// resolution never touches (or blocks on) the real OS keychain in these
-/// tests. Mirrors `dira_core::identity::tests::use_mock_keychain` /
-/// `dira::test_support::use_mock_keychain` exactly (see either's doc comment
-/// for why the one-time platform-store primer + per-test reset are both
-/// needed).
+/// resolution never touches (or blocks on) the real OS keychain. Mirrors
+/// `dira_core::identity::tests::use_mock_keychain` (see its doc comment for why
+/// the one-time platform-store primer + per-test reset are both needed).
 ///
 /// The mock store is process-global, so every test that calls this MUST also
 /// hold [`keychain_lock`] for the duration of its keychain-touching work.

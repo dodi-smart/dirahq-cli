@@ -1300,7 +1300,7 @@ mod tests {
 
     // --- WP-B1b: two-phase key rotation ------------------------------------
 
-    use crate::test_support::{keychain_lock, use_mock_keychain, MockCloud, MockResp};
+    use dira_testkit::{keychain_lock, use_mock_keychain, MockCloud, MockResp};
 
     const ROTATE_PATH: &str = "/api/v1/devices/rotate-key";
     const PROBE_PATH: &str = "/api/v1/billing/summary";

@@ -21,7 +21,8 @@ signal to each target is a lane with its own task, backoff and progress.
 
 - **Reduced is the default.** The export is built from the stored rows, so it cannot hold more than
   they do. It keeps Claude Code's names, so existing dashboards still find their data. The lane
-  keeps a cursor in the store and resumes after an outage or a restart. A new target starts from now.
+  keeps a cursor in the store and resumes after an outage or a restart. A new target starts from now; one
+  added again, with a corrected key say, goes on from where it was.
 - **`--original` is per target.** It passes on the bytes that arrived, and only if every resource in
   them is from a known harness. They wait in memory only: 64 exports or 32 MB, oldest dropped first.
   Traces have no reduced form, so they need it.

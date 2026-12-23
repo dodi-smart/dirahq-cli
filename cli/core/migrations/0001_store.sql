@@ -131,31 +131,39 @@ CREATE INDEX idx_token_usage_at ON token_usage (at);
 
 -- --------------------------------------------- reduced OpenTelemetry data ----
 --
--- Filled by the OpenTelemetry receiver (a later change; DIRASH-0085). A receiver
--- reduces each record to these columns and drops the rest, so there is no
--- attributes or body column to leak through: no prompt, tool argument, output,
--- error text, path or account id. `id` is the receiver's idempotency key, since
--- exporters retry. `prompt_id` groups what one prompt caused.
+-- Filled by the OpenTelemetry receiver (DIRASH-0085, DIRASH-0090). It reduces each
+-- record to these columns and drops the rest, so there is no attributes or body
+-- column to leak through: no prompt, tool argument, output, error text, path or
+-- account id. `id` is the receiver's idempotency key, since exporters retry.
+-- `prompt_id` groups what one prompt caused. `seq` is what a forward cursor
+-- counts (DIRASH-0092). AUTOINCREMENT, so an emptied table never reuses one.
+-- Pruned with the raw events.
 
--- One attempt at a model API request. Read per session for latency, errors and
--- the harness's own cost, and joined to `token_usage` on `request_id`.
+-- One `api_request` or `api_error` event. A request can log several, so rows are
+-- summed and never collapsed by `request_id`. Joined to `token_usage` on it.
 CREATE TABLE otel_api_requests (
-    id           TEXT PRIMARY KEY,
-    at           TEXT NOT NULL,        -- StoredAt
-    session_id   TEXT NOT NULL,
-    harness      TEXT NOT NULL,
-    prompt_id    TEXT,
-    request_id   TEXT,                 -- absent when the request never got one
-    model        TEXT,
-    outcome      TEXT NOT NULL CHECK (outcome IN ('ok', 'error')),
-    status_code  INTEGER,              -- HTTP status of a failed attempt
-    attempt      INTEGER,
-    duration_ms  INTEGER,
-    input        INTEGER,
-    output       INTEGER,
-    cache_read   INTEGER,
-    cache_create INTEGER,
-    cost_usd     REAL                  -- as the harness reported it
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    id              TEXT NOT NULL UNIQUE,
+    at              TEXT NOT NULL,     -- StoredAt
+    session_id      TEXT NOT NULL,
+    harness         TEXT NOT NULL,
+    prompt_id       TEXT,
+    request_id      TEXT,              -- absent when the request never got one
+    model           TEXT,
+    -- Who asked: the conversation, a subagent, a key or quota check, or
+    -- another background request of the harness.
+    source          TEXT CHECK (source IN ('main', 'subagent', 'check', 'other')),
+    outcome         TEXT NOT NULL CHECK (outcome IN ('ok', 'error')),
+    status_code     INTEGER,           -- HTTP status of a failed attempt
+    attempt         INTEGER,
+    duration_ms     INTEGER,
+    input           INTEGER,
+    output          INTEGER,
+    cache_read      INTEGER,
+    cache_create    INTEGER,
+    cache_create_1h INTEGER,           -- the part of cache_create billed at the 1-hour rate
+    fast            INTEGER NOT NULL DEFAULT 0 CHECK (fast IN (0, 1)),
+    cost_usd        REAL               -- as the harness reported it
 );
 
 CREATE INDEX idx_otel_api_requests_session ON otel_api_requests (session_id, at);
@@ -165,7 +173,8 @@ CREATE INDEX idx_otel_api_requests_request ON otel_api_requests (request_id)
 
 -- One finished tool call: how long it ran, whether it worked and who allowed it.
 CREATE TABLE otel_tool_calls (
-    id              TEXT PRIMARY KEY,
+    seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+    id              TEXT NOT NULL UNIQUE,
     at              TEXT NOT NULL,     -- StoredAt
     session_id      TEXT NOT NULL,
     harness         TEXT NOT NULL,
@@ -178,6 +187,27 @@ CREATE TABLE otel_tool_calls (
 
 CREATE INDEX idx_otel_tool_calls_session ON otel_tool_calls (session_id, at);
 CREATE INDEX idx_otel_tool_calls_at ON otel_tool_calls (at);
+
+-- One delta data point of a harness counter. `cost` and `tokens` repeat what
+-- `otel_api_requests` holds per request: kept so a forward target gets its
+-- metrics, never added to the events.
+CREATE TABLE otel_metric_points (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    id         TEXT NOT NULL UNIQUE,
+    at         TEXT NOT NULL,          -- StoredAt, end of the interval
+    started_at TEXT,                   -- StoredAt, start of the interval
+    session_id TEXT NOT NULL,
+    harness    TEXT NOT NULL,
+    metric     TEXT NOT NULL CHECK (metric IN ('sessions', 'lines', 'pull_requests', 'commits',
+                                               'cost', 'tokens', 'edit_decisions', 'active_time')),
+    kind       TEXT CHECK (kind IN ('input', 'output', 'cacheRead', 'cacheCreation', 'user', 'cli',
+                                    'added', 'removed', 'accept', 'reject')),
+    model      TEXT,
+    value      REAL NOT NULL
+);
+
+CREATE INDEX idx_otel_metric_points_session ON otel_metric_points (session_id, at);
+CREATE INDEX idx_otel_metric_points_at ON otel_metric_points (at);
 
 -- ----------------------------------------------- anonymous product analytics --
 --

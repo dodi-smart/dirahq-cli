@@ -171,6 +171,13 @@ DIRA_CLOUD_URL=http://localhost:3000 dira device link --code LOCALDEV1   # per-i
 dira config set cloud_url http://localhost:3000                          # persistent
 ```
 
+## Claude Code telemetry (optional)
+
+`dira otel on` receives Claude Code's OpenTelemetry on your machine: real token counts and cost, compared
+with the transcripts, and forwarded to your own collector if you have one. It is off by default, drops
+prompts and account data before anything is stored, and never goes to the Dira cloud. See
+[docs/telemetry.md](docs/telemetry.md).
+
 ## Contract
 
 The wire schema is authored once in Rust (`/contract`) because the daemon is the producer.

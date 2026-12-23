@@ -188,6 +188,7 @@ pub async fn dispatch(state: &AppState, req: Request) -> Response {
             action,
             project,
         } => crate::meetings::act(state, &id, action, project).await,
+        Request::Otel { action } => crate::otel::dispatch(state, action).await,
         Request::CaptureProbe { phase } => match phase {
             dira_core::protocol::ProbePhase::Arm => crate::probe::arm(state).await,
             dira_core::protocol::ProbePhase::Verify {
@@ -766,6 +767,7 @@ async fn status(state: &AppState) -> Response {
         billing,
         writer_health,
         sync_health,
+        otel: crate::otel::status(state).await,
     }))
 }
 
@@ -953,7 +955,7 @@ pub(crate) fn session_agent_evidence(
 /// Known limitation: a daemon running across a DST transition (or a laptop that
 /// changes timezone) keeps its startup offset until restarted, so the boundary can
 /// be an hour off until then.
-fn start_of_today(state: &AppState) -> OffsetDateTime {
+pub(crate) fn start_of_today(state: &AppState) -> OffsetDateTime {
     let now = OffsetDateTime::now_utc();
     if !state.config.report_local_day {
         return now.replace_time(time::Time::MIDNIGHT);

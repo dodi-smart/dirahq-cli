@@ -194,6 +194,76 @@ pub enum Request {
         #[serde(default)]
         project: Option<String>,
     },
+    /// Harness telemetry (`dira otel`). Local control protocol only.
+    Otel { action: OtelAction },
+}
+
+/// What `dira otel` asks the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "otel", rename_all = "snake_case")]
+pub enum OtelAction {
+    /// Whether telemetry arrives, and how each forward target is doing.
+    Status,
+    /// Read the `[otel]` config and the targets' headers again.
+    Reload,
+    /// Telemetry against transcripts, today or for the last seven days.
+    Compare {
+        week: bool,
+        #[serde(default)]
+        session: Option<String>,
+    },
+}
+
+/// `dira otel status`. Never a header, and of an endpoint only its host.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OtelView {
+    pub enabled: bool,
+    /// When a usable export last arrived (RFC 3339), across restarts.
+    #[serde(default)]
+    pub last_received_at: Option<String>,
+    /// Requests with the right bearer that were still refused, since start.
+    #[serde(default)]
+    pub refused: u64,
+    /// Accepted exports that could not be stored, since start.
+    #[serde(default)]
+    pub lost: u64,
+    #[serde(default)]
+    pub targets: Vec<OtelTargetView>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OtelTargetView {
+    pub name: String,
+    pub original: bool,
+    pub dira_signals: bool,
+    pub signals: Vec<OtelLaneView>,
+}
+
+/// One signal to one target. Each has its own queue, cursor and backoff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OtelLaneView {
+    pub signal: crate::otel::Signal,
+    pub host: String,
+    /// Exports delivered since start.
+    pub sent: u64,
+    /// Records given up since start: refused by the target, or pushed out of
+    /// the queue of originals.
+    pub dropped: u64,
+    /// Records (originals: exports) not delivered yet.
+    pub waiting: u64,
+    pub last_success_at: Option<String>,
+    /// Why the last attempt failed: a status or a word, never a body.
+    pub error: Option<String>,
+}
+
+impl OtelView {
+    /// Targets whose last attempt failed.
+    pub fn failing(&self) -> impl Iterator<Item = (&OtelTargetView, &OtelLaneView)> {
+        self.targets
+            .iter()
+            .flat_map(|t| t.signals.iter().map(move |l| (t, l)))
+            .filter(|(_, l)| l.error.is_some())
+    }
 }
 
 /// What `dira meetings <verb>` does to one meeting.
@@ -408,6 +478,10 @@ pub enum Response {
         #[serde(default)]
         device_key_waiting_since: Option<String>,
     },
+    /// `Otel` status and reload.
+    Otel(Box<OtelView>),
+    /// `Otel` compare.
+    OtelCompare(Box<crate::otel::compare::Comparison>),
     /// `ZavetStatus`. Boxed like `Status` to keep small arms small.
     ZavetStatus(Box<ZavetStatusView>),
     /// `ZavetWhy`.
@@ -706,6 +780,9 @@ pub struct StatusView {
     /// older daemon (skew) — the renderer omits the health line then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_health: Option<SyncHealthView>,
+    /// Harness telemetry. `None` when it is off, or from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otel: Option<OtelView>,
 }
 
 /// The writer task's self-reported health, attached to `status` (WP-B7). The
@@ -1422,6 +1499,7 @@ mod tests {
             billing: None,
             writer_health: None,
             sync_health: None,
+            otel: None,
         };
         let json = serde_json::to_string(&v).unwrap();
         // Match the exact key, not a substring: `tokens_pending` is a distinct,

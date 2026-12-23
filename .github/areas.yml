@@ -18,7 +18,7 @@ areas:
 
   - name: capture
     description: "Harness sources, hook ingestion and the daemon event writer"
-    paths: [cli/sources/, cli/dirad/src/capture.rs, cli/dirad/src/writer.rs, cli/dirad/src/events.rs, cli/dira/src/hook_health.rs, cli/dira/src/hook_yield.rs, .dira/, mods/]
+    paths: [cli/sources/, cli/dirad/src/capture.rs, cli/dirad/src/writer.rs, cli/dirad/src/events.rs, cli/dira/src/hook_health.rs, cli/dira/src/hook_yield.rs, cli/core/src/otel/, cli/dirad/src/otel/, cli/dira/src/otel_cmd/, .dira/, mods/]
 
   - name: accounting
     description: "Human/agent time, tokens, pricing and orchestration rollups"

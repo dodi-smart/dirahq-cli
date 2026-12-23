@@ -131,6 +131,8 @@ pub struct AppState {
     /// `control::lock_recover` so a poisoned lock degrades to "stale but
     /// serving" rather than killing the control surface.
     pub probe: Arc<Mutex<Option<crate::probe::ProbeSlot>>>,
+    /// Harness telemetry: receiver limits, its queue and the forward targets.
+    pub otel: Arc<crate::otel::Hub>,
 }
 
 /// The cached signing key, and whether it is being loaded.

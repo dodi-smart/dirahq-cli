@@ -966,6 +966,85 @@ pub(crate) struct CloudFacts {
     pub meta_probe: Option<Result<u16, String>>,
 }
 
+/// Facts for `otel.receiver`.
+#[derive(Debug, Default)]
+pub(crate) struct OtelFacts {
+    pub enabled: bool,
+    /// Whether Claude Code's user settings send telemetry to this daemon.
+    pub settings_point_here: bool,
+    /// The daemon's own view, when it answered.
+    pub view: Option<dira_core::protocol::OtelView>,
+}
+
+/// One settings read and one round-trip, and neither while telemetry is off.
+pub(crate) async fn gather_otel(config: &dira_core::Config, daemon_up: bool) -> OtelFacts {
+    if !config.otel.enabled {
+        return OtelFacts::default();
+    }
+    use dira_core::protocol::{OtelAction, Request, Response};
+    let request = Request::Otel {
+        action: OtelAction::Status,
+    };
+    let view = match daemon_up {
+        true => crate::client::send(&config.socket_path, &request)
+            .await
+            .ok(),
+        false => None,
+    };
+    OtelFacts {
+        enabled: true,
+        settings_point_here: crate::otel_cmd::settings_point_here(config),
+        view: view.and_then(|r| match r {
+            Response::Otel(v) => Some(*v),
+            _ => None,
+        }),
+    }
+}
+
+/// Does harness telemetry arrive, and do the forward targets take it?
+///
+/// Never a failure: capture does not depend on it. Off is the default, so it is
+/// a skip.
+pub(crate) fn otel_receiver(f: &OtelFacts) -> Check {
+    const ID: &str = "otel.receiver";
+    if !f.enabled {
+        return Check::skip(ID, "telemetry is off (turn it on with `dira otel on`)");
+    }
+    let Some(v) = &f.view else {
+        return Check::skip(ID, "the daemon is not reachable");
+    };
+    let detail = json!(v);
+    if !v.enabled {
+        return Check::warn(
+            ID,
+            "telemetry is on in the config, and the daemon has it off",
+        )
+        .remedy("dira daemon restart")
+        .detail(detail);
+    }
+    if !f.settings_point_here {
+        return Check::warn(ID, "Claude Code's settings do not send telemetry to dira")
+            .remedy("dira otel on")
+            .detail(detail);
+    }
+    if v.last_received_at.is_none() {
+        return Check::warn(ID, "telemetry is on, but nothing has arrived yet")
+            .remedy("start a new Claude Code session; open ones keep their old settings")
+            .detail(detail);
+    }
+    if let Some((t, lane)) = v.failing().next() {
+        let error = lane.error.as_deref().unwrap_or_default();
+        let signal = lane.signal.as_str();
+        return Check::warn(
+            ID,
+            format!("forwarding {signal} to `{}` fails: {error}", t.name),
+        )
+        .remedy("dira otel status  (and the target's endpoint and headers)")
+        .detail(detail);
+    }
+    Check::ok(ID, "telemetry arrives").detail(detail)
+}
+
 /// Facts for `zavet.spec_sources`, gathered in `doctor::gather`.
 #[derive(Debug, Default)]
 pub(crate) struct SpecSourceFacts {
@@ -1388,6 +1467,7 @@ pub(crate) mod tests {
             spooled: 0,
             quarantined: 0,
             records_missing: 0,
+            otel: Default::default(),
         }
     }
 
@@ -2588,5 +2668,65 @@ pub(crate) mod tests {
             "wrote nothing"
         );
         assert_eq!(zavet_spec_sources(&f).level, Level::Ok);
+    }
+
+    #[test]
+    fn telemetry_is_a_skip_when_off_and_a_warning_when_it_does_not_arrive() {
+        use dira_core::protocol::{OtelLaneView, OtelTargetView, OtelView};
+        let facts = |view: Option<OtelView>, settings_point_here| OtelFacts {
+            enabled: true,
+            settings_point_here,
+            view,
+        };
+        let on = OtelView {
+            enabled: true,
+            last_received_at: Some("2026-12-23T10:00:00Z".into()),
+            ..Default::default()
+        };
+        let silent = OtelView {
+            last_received_at: None,
+            ..on.clone()
+        };
+        let failing = OtelView {
+            targets: vec![OtelTargetView {
+                name: "signoz".into(),
+                signals: vec![OtelLaneView {
+                    signal: dira_core::otel::Signal::Logs,
+                    host: "h".into(),
+                    sent: 0,
+                    dropped: 0,
+                    waiting: 1,
+                    last_success_at: None,
+                    error: Some("http 401".into()),
+                }],
+                ..Default::default()
+            }],
+            ..on.clone()
+        };
+        for (f, level, says) in [
+            (OtelFacts::default(), Level::Skip, "off"),
+            (facts(None, true), Level::Skip, "not reachable"),
+            (
+                facts(Some(OtelView::default()), true),
+                Level::Warn,
+                "has it off",
+            ),
+            (facts(Some(on.clone()), false), Level::Warn, "do not send"),
+            (
+                facts(Some(silent), true),
+                Level::Warn,
+                "nothing has arrived",
+            ),
+            (
+                facts(Some(failing), true),
+                Level::Warn,
+                "`signoz` fails: http 401",
+            ),
+            (facts(Some(on), true), Level::Ok, "arrives"),
+        ] {
+            let c = otel_receiver(&f);
+            assert_eq!(c.level, level, "{}", c.summary);
+            assert!(c.summary.contains(says), "{}", c.summary);
+        }
     }
 }

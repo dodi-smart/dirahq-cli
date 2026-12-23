@@ -36,8 +36,10 @@ use human_signal_kinds;
 mod compat;
 mod history;
 mod meetings;
+mod otel;
 pub use history::{agent_seconds, Compacted, HumanSignal, SessionHistory};
 pub use meetings::{wire_str, DetectionConfidence, MeetingState, NewMeeting, StoredMeeting};
+pub use otel::{OtelCursor, OtelWritten};
 
 impl Store {
     /// Refuse a store file dira 1.0 did not write (DIRASH-0080). Reads a few
@@ -690,6 +692,7 @@ impl Store {
             "DELETE FROM session_history",
             "DELETE FROM otel_api_requests",
             "DELETE FROM otel_tool_calls",
+            "DELETE FROM otel_metric_points",
             "DELETE FROM session_facts",
             "DELETE FROM session_paths",
             "DELETE FROM day_intervals",
@@ -6305,12 +6308,17 @@ mod v2_tests {
         for (table, want) in [
             (
                 "otel_api_requests",
-                "id at session_id harness prompt_id request_id model outcome status_code attempt \
-                 duration_ms input output cache_read cache_create cost_usd",
+                "seq id at session_id harness prompt_id request_id model source outcome \
+                 status_code attempt duration_ms input output cache_read cache_create \
+                 cache_create_1h fast cost_usd",
             ),
             (
                 "otel_tool_calls",
-                "id at session_id harness prompt_id tool outcome decision_source duration_ms",
+                "seq id at session_id harness prompt_id tool outcome decision_source duration_ms",
+            ),
+            (
+                "otel_metric_points",
+                "seq id at started_at session_id harness metric kind model value",
             ),
             ("analytics_queue", "id day name props"),
         ] {

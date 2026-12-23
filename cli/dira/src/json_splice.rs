@@ -12,7 +12,9 @@
 //! [`merge`] instead splices: it locates each changed value in the original
 //! text and replaces only that span, recursing into objects so an unchanged
 //! sibling (a hook event dira did not touch, a `permissions` block) keeps its
-//! bytes. Keys new to an object are appended after its last entry. Anything
+//! bytes. Keys new to an object are appended after its last entry, and a removed
+//! one takes its line with it, so adding a key and removing it again gives back
+//! the same bytes. Anything
 //! that is re-rendered keeps the original's key order where the original had
 //! that key, and the original's indent unit.
 
@@ -22,8 +24,8 @@ use serde_json::{Map, Value};
 /// Unchanged spans keep their bytes; the result always parses to `new`.
 pub(crate) fn merge(original: &str, old: &Value, new: &Value) -> String {
     splice(original, old, new).unwrap_or_else(|| {
-        // Not spliceable (minified, duplicate keys, a non-object root, a key
-        // removed): re-render the whole document, still in the original's key
+        // Not spliceable (minified, duplicate keys, a non-object root, no
+        // original key left): re-render the whole document, still in the original's key
         // order where it has one.
         let root = parse(original);
         let unit = root
@@ -78,19 +80,34 @@ fn splice_obj(
     let Kind::Obj(entries) = &node.kind else {
         return false;
     };
-    // Duplicate keys (serde keeps the last) and removed keys have no
-    // well-defined in-place edit.
+    // Duplicate keys (serde keeps the last) have no well-defined in-place
+    // edit, and an object that keeps none of its keys has nothing to edit.
     let mut seen = std::collections::HashSet::new();
     if entries.is_empty()
         || !entries.iter().all(|e| seen.insert(e.key.as_str()))
-        || old.keys().any(|k| !new.contains_key(k))
+        || !old.keys().any(|k| new.contains_key(k))
     {
         return false;
     }
 
-    for e in entries {
-        let (Some(ov), Some(nv)) = (old.get(&e.key), new.get(&e.key)) else {
+    let first_kept = entries.iter().position(|e| new.contains_key(&e.key));
+    for (i, e) in entries.iter().enumerate() {
+        let (Some(ov), nv) = (old.get(&e.key), new.get(&e.key)) else {
             return false;
+        };
+        let Some(nv) = nv else {
+            // With the comma before it, or for a leading key the one after.
+            let (start, end) = if first_kept.is_some_and(|k| i > k) {
+                (entries[i - 1].value.end, e.value.end)
+            } else {
+                (e.key_start, entries[i + 1].key_start)
+            };
+            edits.push(Edit {
+                start,
+                end,
+                text: String::new(),
+            });
+            continue;
         };
         if ov == nv {
             continue;

@@ -17,6 +17,7 @@ mod init;
 mod json_splice;
 mod loop_cmd;
 mod onboard;
+mod otel_cmd;
 mod render;
 mod session_titles;
 #[cfg(test)]
@@ -671,6 +672,28 @@ Examples:
     Zavet {
         #[command(subcommand)]
         action: ZavetAction,
+    },
+    /// Claude Code's telemetry: receive it, compare it, forward it.
+    #[command(
+        long_about = "\
+Claude Code can report every model request it makes, with real token counts and
+cost. `dira otel on` sends that to the dira daemon on this machine. dira keeps
+numbers, model and tool names and ids, and drops everything else before it is
+stored: prompts, code, tool input, email and account ids.
+
+It stays on this machine. The dira cloud never gets it. If you run your own
+collector, dira can forward to it.",
+        after_help = "\
+Examples:
+  dira otel on                  start; keeps an endpoint you already use
+  dira otel status              is it arriving?
+  dira otel compare             tokens and cost against the transcripts
+  dira otel target add local --endpoint http://localhost:4318
+  dira otel off                 stop, and restore your settings"
+    )]
+    Otel {
+        #[command(subcommand)]
+        action: otel_cmd::OtelCmd,
     },
     /// Bot-less meeting detection: what it sees, and suggestions to review.
     #[command(after_help = "\
@@ -1413,6 +1436,7 @@ async fn main() -> Result<()> {
             });
         }
         Command::Nuke { yes } => return nuke(&config, *yes).await,
+        Command::Otel { action } => return otel_cmd::run(&config, action).await,
         Command::Version { json } => {
             // `--json`: one object on stdout. The breadcrumb goes to stderr;
             // the update notice is skipped, as `dira doctor --json` does.
@@ -1715,6 +1739,7 @@ async fn main() -> Result<()> {
         | Command::Config { .. }
         | Command::Hook { .. }
         | Command::Nuke { .. }
+        | Command::Otel { .. }
         | Command::Completions { .. }
         | Command::Loop { .. }
         | Command::Version { .. }

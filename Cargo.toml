@@ -121,6 +121,8 @@ serde_jcs = "0.4"
 # Contract 2.0 ingest bodies are zstd when the cloud advertises it (DIRASH-0052).
 # Pure Rust, so no extra C toolchain on the musl and windows-arm64 legs.
 ruzstd = "0.9"
+# Unpacks gzip'd telemetry (DIRASH-0090). Pure Rust backend, for the same reason.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 base64 = "0.23"
 
 # Config + ids + logging

@@ -321,9 +321,30 @@ pub(crate) fn set_quiet(config: &Config, key: &str, raw: &str) -> Result<PathBuf
     set_quiet_at(&path, config, key, raw)
 }
 
+/// Change `config.toml` in place, keeping everything `change` does not touch.
+/// For settings that are a table, which one `dira config set` cannot hold.
+pub(crate) fn edit(change: impl FnOnce(&mut DocumentMut)) -> Result<PathBuf> {
+    let path = config_path()?;
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let mut doc: DocumentMut = existing
+        .parse()
+        .with_context(|| format!("parse existing {}", path.display()))?;
+    change(&mut doc);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create config dir {}", parent.display()))?;
+    }
+    std::fs::write(&path, doc.to_string()).with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
+}
+
 /// Write `item` at `key` in the document, where a dotted key (`modules.zavet`)
 /// addresses a nested table — toml_edit creates intermediate tables implicitly.
-fn assign(doc: &mut DocumentMut, key: &str, item: toml_edit::Item) {
+pub(crate) fn assign(doc: &mut DocumentMut, key: &str, item: toml_edit::Item) {
     let mut segs: Vec<&str> = key.split('.').collect();
     let last = segs.pop().expect("knob keys are non-empty");
     let mut cur = doc.as_item_mut();

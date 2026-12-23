@@ -21,6 +21,12 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Line tables keep file:line in panics and backtraces but drop variable
+  # debug info, which nobody reads from a CI log. Less to link and a smaller
+  # rust-cache entry to save and restore.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   # Lint the shell that puts a binary on someone's PATH: POSIX-only shellcheck
   # plus canonical shfmt formatting. Both scripts here are install-path logic
@@ -97,10 +103,10 @@ jobs:
   # lane is the slowest check (~12 min median), and about half of all PRs touch
   # no Rust: docs, .zavet/, tool pins, bot syncs. Anything under cli/ or contract/
   # counts, not just *.rs: templates and test fixtures there are compiled in or
-  # read by the tests. A push to develop and a dispatch always say yes, so the
-  # cache stays warm and a docs-only branch can still get a Windows run on demand
-  # (Actions > CI > Run workflow). It fails open: if the file list can't be read,
-  # Windows runs.
+  # read by the tests. So does install.ps1, which only that lane can run. A push to
+  # develop and a dispatch always say yes, so the cache stays warm and a docs-only
+  # branch can still get a Windows run on demand (Actions > CI > Run workflow). It
+  # fails open: if the file list can't be read, Windows runs.
   changes:
     name: Changed paths
     runs-on: ubuntu-latest
@@ -110,6 +116,7 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      targets: ${{ steps.filter.outputs.targets }}
     steps:
       - name: Filter
         id: filter
@@ -122,20 +129,28 @@ jobs:
           set -uo pipefail
           if [ "$EVENT" != pull_request ]; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
+            # Nothing restores a cache from the target builds, so a push skips them.
+            [ "$EVENT" = push ] || echo "targets=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           if ! files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename'); then
             echo "::warning::could not list this PR's files; running the Windows lane anyway"
             echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "targets=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          pattern='^(cli|contract)/|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain|^\.github/workflows/ci\.yml$'
+          # What decides whether a release target still builds: the dependencies
+          # (one is a C and assembly build, DIRASH-0075) and how they are built.
+          if printf '%s\n' "$files" | grep -Eq '^Cargo\.(toml|lock)$|/Cargo\.toml$|^\.cargo/|^\.github/workflows/(ci|build-release)\.yml$'; then
+            echo "targets=true" >> "$GITHUB_OUTPUT"
+          fi
+          pattern='^(cli|contract)/|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain|^install\.ps1$|^\.github/workflows/ci\.yml$'
           if printf '%s\n' "$files" | grep -Eq "$pattern"; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "Windows lane runs: this PR changes Rust or its build inputs."
           else
             echo "rust=false" >> "$GITHUB_OUTPUT"
-            echo "Windows lane skipped: nothing under cli/, contract/, Cargo.*, .cargo/ or ci.yml changed."
+            echo "Windows lane skipped: nothing under cli/, contract/, Cargo.*, .cargo/, install.ps1 or ci.yml changed."
           fi
 
   # Windows build/test lane (native, not WSL): validates the named-pipe IPC transport
@@ -153,10 +168,6 @@ jobs:
     timeout-minutes: 30
     env:
       RUST_BACKTRACE: "1"
-      # Line tables keep file:line in panics and backtraces but drop variable
-      # debug info, which nobody reads from a CI log. Less to link and a smaller
-      # rust-cache entry to save and restore.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     permissions:
       contents: read
     steps:
@@ -212,3 +223,77 @@ jobs:
             throw "dynamic CRT -- these would need the VC++ Redistributable: $($bad -join '; ')"
           }
           Write-Host "both binaries link the CRT statically"
+
+  # Two instances side by side on macOS (DIRASH-0072), where the paths, the service
+  # manager and the socket directory differ from the Linux lane's. The rest of the
+  # suite is covered there and on Windows.
+  instances-macos:
+    name: Instances (macos)
+    runs-on: macos-latest
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true' && github.event_name != 'push'
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Both steps name both packages: that gives them the same features, so the
+      # second one reuses what the first compiled.
+      - name: instance names and paths
+        # One at a time: some of these change environment variables, which belong to
+        # the whole process, and others read them.
+        run: cargo test -p dira-core -p dirad --lib -- --test-threads=1 instance config
+      - name: daemons side by side
+        run: cargo test -p dira-core -p dirad --test instances
+
+  # Every release target still builds and can hold a TLS handshake. build-release.yml
+  # only ever builds a tag, so without this a dependency that breaks one target is
+  # found after the release is public. x86_64 Windows is the lane above.
+  release-targets:
+    name: Target ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    needs: [changes]
+    if: needs.changes.outputs.targets == 'true'
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          # The other half of the universal binary, cross-built as the release does.
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+            cross: true
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - name: Set up musl cross toolchain
+        if: contains(matrix.target, 'musl')
+        uses: taiki-e/setup-cross-toolchain-action@v1
+        with:
+          target: ${{ matrix.target }}
+      - name: build dira + dirad
+        run: cargo build --locked -p dira -p dirad --target ${{ matrix.target }}
+      - name: negotiate X25519MLKEM768
+        if: ${{ !matrix.cross }}
+        run: cargo test --locked -p dira-core --lib --target ${{ matrix.target }} -- httpclient

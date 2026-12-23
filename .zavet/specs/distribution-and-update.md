@@ -27,6 +27,7 @@ checks:
   - update --check --json agrees with the text verdict and always parses :: cargo test -p dira --bin dira -- update::tests::check_json_has_the_documented_shape
   - version --json names both builds and both comparisons :: cargo test -p dira --bin dira -- daemon::probe_tests::version_json_has_the_documented_shape
   - uninstalling or replacing a second copy leaves the main install's service and daemon alone :: cargo test -p dira --test install_sh_e2e
+  - every release job works on the commit that was checked :: cargo test -p dira-release --test release_workflow
   - daemon status --json keeps the install.sh running contract :: cargo test -p dira --bin dira -- daemon::probe_tests::status_json_has_the_documented_shape
 ---
 
@@ -74,6 +75,16 @@ both executables and restarts whatever is supervising the daemon.
   its own daemon is left running.
 - **Installing a copy gives it the service.** That is the default of DIRASH-0051,
   also for a second copy. `--no-service` leaves the service where it is.
+- **One commit per release.** `resolve` refuses a tag on a commit that was never
+  merged. Every later job checks out the commit it looked at, not the tag, which
+  can be moved while the workflow runs.
+- **What gets signed.** The `sign` job signs the archives that the build jobs
+  of the same run hand to it, never the release's copies, which anyone who can
+  write to the release could replace. It then downloads those copies and
+  publishes the manifest only if they match it.
+- **Taking a release off offer fails loudly.** A rebuild first deletes the
+  manifest, and a GitHub call that fails there fails the job, so no archive is
+  replaced under a manifest that is still on offer.
 - **Only release builds update (DIRASH-0074).** `dira_core::RELEASE_BUILD` is
   set by the release workflow alone. `--auto` also does nothing in a named
   instance (DIRASH-0072), whose binaries belong to the default one.

@@ -43,6 +43,7 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     outputs:
       tag: ${{ steps.pick.outputs.tag }}
+      sha: ${{ steps.pick.outputs.sha }}
       version: ${{ steps.pick.outputs.version }}
       proceed: ${{ steps.pick.outputs.proceed }}
     steps:
@@ -54,6 +55,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DISPATCH_TAG: ${{ inputs.tag }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           if [ -n "$DISPATCH_TAG" ]; then
             tag="$DISPATCH_TAG"
@@ -70,7 +72,7 @@ jobs:
           # private repo; the repo is public, every leg is GitHub-hosted (D-0015),
           # and GitHub-hosted minutes are free for public repositories.
           # The idempotency check below is now the only guard against rebuilding
-          # a release that already has assets — keep it.
+          # a finished release — keep it.
           # Only build for a tag that semantic-release actually published as a GitHub
           # Release. A bare tag with no Release object (e.g. the v0.1.0 baseline tag)
           # is not a real release — skip it so we never publish binaries prematurely.
@@ -79,17 +81,61 @@ jobs:
             echo "proceed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # Idempotency: skip if this release already has archive assets -- .tar.gz for
-          # the unix legs, .zip for the Windows legs (D-0010).
-          count=$(gh release view "$tag" --json assets -q '[.assets[] | select((.name | endswith(".tar.gz")) or (.name | endswith(".zip")))] | length' 2>/dev/null || echo 0)
-          if [ "${count:-0}" -gt 0 ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
-            echo "Release $tag already has $count artifact(s) — skipping."
-            echo "proceed=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          # Only code that was merged gets built, and signed, as a release. A tag can
+          # be pushed at any commit, and the signing environment's branch rule looks
+          # at the branch this run is on, not at the tag it checks out.
+          if ! git merge-base --is-ancestor "$tag^{commit}" origin/develop &&
+            ! git merge-base --is-ancestor "$tag^{commit}" origin/main; then
+            echo "::error::$tag is on neither develop nor main — refusing to build it."
+            exit 1
+          fi
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            # Build only the tag the Release run that started us just made: it sits on
+            # top of the commit that run was for. Without this, a merge that releases
+            # nothing would pick the newest old tag, even one still being built.
+            if ! git merge-base --is-ancestor "$RELEASE_SHA" "$tag^{commit}"; then
+              echo "Tag $tag is older than this Release run — nothing new to build."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # Idempotency: never replace the archives of a release that has some. One
+            # that was left incomplete is rebuilt by hand.
+            count=$(gh release view "$tag" --json assets -q '[.assets[] | select((.name | endswith(".tar.gz")) or (.name | endswith(".zip")))] | length' 2>/dev/null || echo 0)
+            if [ "${count:-0}" -gt 0 ]; then
+              echo "Release $tag already has $count archive(s) — skipping."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse "$tag^{commit}")" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "proceed=true" >> "$GITHUB_OUTPUT"
+
+  # A manual rebuild replaces the archives of a release that may already be on
+  # offer. Take its manifest away first, so nobody is offered a half-replaced one.
+  # The release stays off offer until the rebuild succeeds and is signed.
+  withdraw:
+    name: Withdraw the manifest
+    needs: [resolve]
+    if: needs.resolve.outputs.proceed == 'true' && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete the manifest, then its signatures
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Not inside the `if`: there a failed call would read as "no such asset",
+          # and the old manifest would stay on offer over the new archives.
+          assets=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          for name in release-manifest.json release-manifest.sig; do
+            if grep -qxF "$name" <<<"$assets"; then
+              gh release delete-asset "$TAG" "$name" --repo "$GITHUB_REPOSITORY" --yes
+            fi
+          done
 
   # NOTE: there is deliberately no `check-runners` job any more (D-0015). The
   # org's Default runner group sets `allows_public_repositories: false`, so once
@@ -114,9 +160,14 @@ jobs:
   # smoke leg possible; the label only resolves because the repo is public.
   build:
     name: Build ${{ matrix.target }}
-    needs: [resolve]
-    if: needs.resolve.outputs.proceed == 'true'
+    needs: [resolve, withdraw]
+    # `withdraw` is skipped on a dry run, which must not skip the build.
+    if: ${{ !cancelled() && needs.resolve.outputs.proceed == 'true' && needs.withdraw.result != 'failure' }}
     timeout-minutes: 45
+    env:
+      # Compiled into the binary: only a build that has it may replace an install
+      # (`dira_core::RELEASE_BUILD`). Set nowhere else.
+      DIRA_RELEASE_BUILD: "1"
     # Every leg names its runner directly — no self-hosted fallback (D-0015).
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -148,7 +199,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ needs.resolve.outputs.tag }}
+          # The commit `resolve` checked, not the tag, which could have moved since.
+          ref: ${{ needs.resolve.outputs.sha }}
           fetch-depth: 0
       # Set up the Rust toolchain directly instead of via mise: the self-hosted
       # `build` runner (used for x86_64-linux-musl) doesn't ship rustup, so mise's
@@ -193,7 +245,9 @@ jobs:
         with:
           bin: dira,dirad
           target: ${{ matrix.target }}
-          archive: dira-${{ needs.resolve.outputs.version }}-$target
+          # The `v` keeps 0.x updaters off 1.x archives. `dira_release::archive_name`
+          # is the other half of this name (DIRASH-0072).
+          archive: dira-v${{ needs.resolve.outputs.version }}-$target
           ref: refs/tags/${{ needs.resolve.outputs.tag }}
           tar: unix
           zip: windows
@@ -229,6 +283,18 @@ jobs:
             throw "dynamic CRT detected -- these binaries need the VC++ Redistributable: $($bad -join '; ')"
           }
           Write-Host "both binaries are free of VCRUNTIME140 / api-ms-win-crt-* imports"
+      # For `sign`. The copy on the release can be replaced by anyone who may write
+      # to it; this one belongs to the run.
+      - name: Hand the archive to the signing job
+        uses: actions/upload-artifact@v7
+        with:
+          name: archive-${{ matrix.target }}
+          path: |
+            dira-v*.tar.gz
+            dira-v*.zip
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
 
   # Attach the contract artifacts (schemas + signing and loop-lint fixtures) and both installers to the
   # release so the cloud repo's `just contract-pull` and
@@ -243,7 +309,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ needs.resolve.outputs.tag }}
+          # The commit `resolve` checked, not the tag, which could have moved since.
+          ref: ${{ needs.resolve.outputs.sha }}
           fetch-depth: 0
       - name: Upload release assets
         env:
@@ -263,8 +330,8 @@ jobs:
             install.ps1 \
             --clobber
 
-  # Human-facing convenience only — install.sh verifies each download against
-  # its own per-asset .sha256 file, it never reads checksums.txt.
+  # Human-facing convenience only. The installers and `dira update` use the digests
+  # in the release manifest.
   checksums:
     name: Publish checksums.txt
     needs: [resolve, build]
@@ -285,6 +352,60 @@ jobs:
           cat "$dir"/*.sha256 | sort -k2 > "$dir/checksums.txt"
           gh release upload "$tag" "$dir/checksums.txt" --repo "${{ github.repository }}" --clobber
 
+  # Sign the release and put it on offer (DIRASH-0073). Last of all uploads: until
+  # the manifest is there, no installer or updater touches this release. A missing
+  # key fails the job, which leaves the release unoffered rather than unsigned.
+  # docs/release-signing.md has the keys and how to rotate them.
+  sign:
+    name: Sign the release
+    needs: [resolve, build, release-assets, checksums]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Holds the signing keys, so its rules decide which branches may use them.
+    environment: release-signing
+    if: needs.resolve.outputs.proceed == 'true' && inputs.dry_run != true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The commit `resolve` checked, not the tag, which could have moved since.
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      # Before the keys are in any step's environment: build scripts run here.
+      - name: Build the signing tool
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --release -p dira-release
+      - name: Take the archives from the build jobs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: built
+      # Refuses unless all five archives are there and the key is one this tag pins.
+      - name: Sign
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_ED25519_KEY: ${{ secrets.RELEASE_ED25519_KEY }}
+          RELEASE_SLH_DSA_KEY: ${{ secrets.RELEASE_SLH_DSA_KEY }}
+          RELEASE_ED25519_KEY_NEXT: ${{ secrets.RELEASE_ED25519_KEY_NEXT }}
+          RELEASE_SLH_DSA_KEY_NEXT: ${{ secrets.RELEASE_SLH_DSA_KEY_NEXT }}
+        run: ./target/release/dira-release sign "$VERSION" built
+      - name: Verify as a client does, then publish the manifest last
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The release's own copies, which are what a client downloads.
+          mkdir release
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release \
+            --pattern 'dira-v*.tar.gz' --pattern 'dira-v*.zip'
+          cp built/release-manifest.json built/release-manifest.sig release/
+          ./target/release/dira-release verify "$VERSION" release
+          gh release upload "$TAG" release/release-manifest.sig --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" release/release-manifest.json --repo "$GITHUB_REPOSITORY" --clobber
+
   # The acceptance gate: install.sh, for real, against the just-built release,
   # on every platform shape it claims to support. GITHUB_TOKEN is what makes
   # this work while the repo is private (install.sh's authenticated asset
@@ -292,7 +413,7 @@ jobs:
   # that turns "the pipeline compiled" into "the pipeline actually installs".
   smoke:
     name: Smoke ${{ matrix.leg }}
-    needs: [resolve, build]
+    needs: [resolve, sign]
     if: needs.resolve.outputs.proceed == 'true' && inputs.dry_run != true
     timeout-minutes: 20
     runs-on: ${{ matrix.runner }}
@@ -339,7 +460,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ needs.resolve.outputs.tag }}
+          # The commit `resolve` checked, not the tag, which could have moved since.
+          ref: ${{ needs.resolve.outputs.sha }}
       - name: Install curl, tar, jq (alpine has none of them by default)
         if: matrix.leg == 'alpine'
         run: apk add --no-cache curl tar jq
@@ -368,6 +490,14 @@ jobs:
           # "up to date". Exits 0 even offline, so a network blip here is a
           # real failure signal, not flake.
           dira update --check
+          # The signature check for real: this only says so once the release's own
+          # manifest verified against the keys in the binary.
+          checked=$(dira update --check --version "$DIRA_VERSION")
+          echo "$checked"
+          case "$checked" in
+          *"up to date"*) ;;
+          *) echo "the release did not verify" && exit 1 ;;
+          esac
           dira daemon restart && dira daemon stop
       # Runs between install and uninstall, deliberately: the binary must
       # still be on disk to inspect it.
@@ -436,6 +566,9 @@ jobs:
           # signal, not flake -- same rationale as the unix legs above.
           dira update --check
           if ($LASTEXITCODE -ne 0) { throw "dira update --check failed" }
+          # The signature check for real, as on the unix legs.
+          $check = (& dira update --check --version $env:DIRA_VERSION) -join "`n"
+          if ($check -notmatch 'up to date') { throw "the release did not verify: $check" }
           dira daemon restart
           if ($LASTEXITCODE -ne 0) { throw "dira daemon restart failed" }
           dira daemon stop

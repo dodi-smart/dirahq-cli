@@ -56,6 +56,7 @@ a file fetched once per check.
 
 - Never upload anything to a release after the manifest. Withdraw the manifest before replacing
   an archive.
+- Sign only the archives that the build jobs of the same run made, never the release's copies.
 - Never add a path that reads a manifest without `dira_release::verify`.
 - Never commit, print or generate a production signing key. docs/release-signing.md is the
   owner's procedure.

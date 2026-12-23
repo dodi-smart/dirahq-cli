@@ -618,7 +618,7 @@ async fn a_dead_collector_holds_up_nothing_and_no_header_shows() {
     // Accepts connections and never answers.
     let hole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hole_url = format!("http://{}", hole.local_addr().unwrap());
-    let (denied, denied_url) = Collector::start(&[401; 50]).await;
+    let (_denied, denied_url) = Collector::start(&[401; 50]).await;
     let key = Target {
         headers: vec!["x-api-key".into()],
         ..target(&up_url)
@@ -661,8 +661,15 @@ async fn a_dead_collector_holds_up_nothing_and_no_header_shows() {
         let got = up.got.lock().unwrap();
         assert!(got.iter().all(|g| g.1["x-api-key"] == "hunter2-secret"));
     }
-    until("the refusal", || async {
-        !denied.bodies("/v1/logs").is_empty()
+    // A collector has the data a moment before the lane has its answer.
+    until("every lane's outcome", || async {
+        let view = d.view().await;
+        let settled = |name: &str| {
+            let t = view.targets.iter().find(|t| t.name == name).unwrap();
+            let logs = t.signals.iter().find(|l| l.signal == Signal::Logs);
+            logs.is_some_and(|l| l.error.is_some() || (l.sent > 0 && l.waiting == 0))
+        };
+        ["up", "denied", "no-secret"].into_iter().all(settled)
     })
     .await;
 
@@ -763,6 +770,10 @@ async fn a_busy_collector_is_retried_and_a_refusal_is_counted() {
     until("a retry", || async { busy.bodies("/v1/logs").len() == 2 }).await;
     let sent = busy.bodies("/v1/logs");
     assert_eq!(sent[0], sent[1]);
+    until("the count", || async {
+        d.view().await.targets[1].signals[0].dropped > 0
+    })
+    .await;
     let view = d.view().await;
     assert_eq!(view.targets[1].name, "strict");
     assert_eq!(view.targets[1].signals[0].dropped, 5);

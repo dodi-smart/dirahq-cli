@@ -35,18 +35,16 @@ libc = "0.2"
 axum = "0.8"
 tower = "0.5"
 
-# HTTP client (daemon → cloud ingest, CLI → device claim). rustls so we never
-# depend on a system OpenSSL; json for (de)serializing envelope/claim bodies.
-# HELD at 0.12 — this is not a cosmetic bump. 0.13 renamed `rustls-tls` → `rustls`
-# and, behind that rename, changed both halves of our TLS posture: the crypto
-# provider becomes aws-lc-rs (a C/asm build, new toolchain weight in the static
-# musl cross-compile — D-0002) and cert validation moves from the bundled Mozilla
-# roots to `rustls-platform-verifier`, i.e. the HOST trust store. A static musl
-# binary shipped to an arbitrary Linux box must carry its own roots; 0.13 has no
-# feature that restores them (0.12's webpki-roots path is gone), so the migration
-# needs an explicit root store + `ring` provider install and a release-matrix
-# build to prove it. Tracked separately — do not bump this line in a batch PR.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# HTTP client (daemon → cloud ingest, CLI → device claim). reqwest is compiled
+# with rustls but WITHOUT a crypto provider or roots: `dira_core::httpclient`
+# builds the whole `rustls::ClientConfig` (aws-lc-rs, X25519MLKEM768 first, the
+# bundled Mozilla roots) and hands it over. See D-0011 and DIRASH-0075.
+# Still HELD at 0.12: 0.13 moves certificate validation to
+# `rustls-platform-verifier`, i.e. the HOST trust store, which a static binary
+# shipped to an arbitrary box must not depend on. Do not bump it in a batch PR.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-manual-roots-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging", "aws_lc_rs"] }
+webpki-roots = "1"
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }
@@ -167,6 +165,8 @@ windows-sys = "0.61"
 criterion = "0.8"
 proptest = "1"
 tempfile = "3"
+# Throwaway CA + leaf for the test that checks the negotiated TLS group.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 # Faster incremental dev builds; release stays optimized.
 [profile.dev]

@@ -80,7 +80,11 @@ mod tests {
             ("SessionStart", false),
             ("PreToolUse", false),
             ("PostToolUse", false),
+            ("PostToolUseFailure", false),
             ("Stop", false),
+            ("StopFailure", false),
+            ("SubagentStart", false),
+            ("PostCompact", false),
             ("SessionEnd", false),
         ];
         for (event, human) in cases {

@@ -33,6 +33,7 @@ pub mod meeting_sync;
 pub mod meetings;
 pub mod probe;
 pub mod quarantine;
+mod refused;
 pub mod spool;
 pub mod state;
 pub mod supervisor;
@@ -391,13 +392,18 @@ pub async fn run() -> anyhow::Result<()> {
     // already existed (the HTTP bind and hydrate spawn sit inside it) and is
     // only extended here by the store open.
     let sock = config.socket_path.clone();
-    let (listener, _socket_lock) = bind_control_socket(&sock).await?;
+    let (mut listener, _socket_lock) = bind_control_socket(&sock).await?;
     tracing::info!(sock = %sock.display(), "control socket ready");
     // Only now, holding the single-instance guard, does this process own the
     // pidfile. A supervised daemon (launchd, systemd, the logon task, the Run
     // key) had none before, so `dira daemon stop`/`restart` could not find it.
     let _pidfile = PidfileGuard::write(config.pidfile_path());
 
+    if !refused::until_usable(&config, &mut listener, &mut shutdown_signals).await {
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&sock);
+        return Ok(());
+    }
     let store = Store::open(&config.db_path).await?;
     let (state, rx, sync_rx, knowledge_rx) = build_state(store, config).await?;
 
@@ -498,7 +504,7 @@ pub async fn run() -> anyhow::Result<()> {
     meetings::spawn(state.clone());
 
     // Block until shutdown. The accept loop runs detached in `serve_control`.
-    wait_for_shutdown_signal(&state, &mut shutdown_signals).await;
+    wait_for_shutdown_signal(&state.shutdown, &mut shutdown_signals).await;
     // Teardown is timed and its completion is logged. The control listener is a
     // detached accept loop that nothing cancels, so the pipe/socket keeps
     // answering `Ping` for this whole window — "still answering" therefore says
@@ -601,7 +607,7 @@ impl ShutdownSignals {
 }
 
 #[cfg(unix)]
-async fn wait_for_shutdown_signal(state: &AppState, signals: &mut ShutdownSignals) {
+async fn wait_for_shutdown_signal(shutdown: &tokio::sync::Notify, signals: &mut ShutdownSignals) {
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}
         _ = async {
@@ -610,7 +616,7 @@ async fn wait_for_shutdown_signal(state: &AppState, signals: &mut ShutdownSignal
                 None => std::future::pending::<()>().await,
             }
         } => {}
-        _ = state.shutdown.notified() => {}
+        _ = shutdown.notified() => {}
     }
 }
 
@@ -663,7 +669,7 @@ impl ShutdownSignals {
 }
 
 #[cfg(windows)]
-async fn wait_for_shutdown_signal(state: &AppState, signals: &mut ShutdownSignals) {
+async fn wait_for_shutdown_signal(shutdown: &tokio::sync::Notify, signals: &mut ShutdownSignals) {
     tokio::select! {
         _ = async {
             match signals.ctrl_c.as_mut() {
@@ -683,7 +689,7 @@ async fn wait_for_shutdown_signal(state: &AppState, signals: &mut ShutdownSignal
                 None => std::future::pending::<()>().await,
             }
         } => {}
-        _ = state.shutdown.notified() => {}
+        _ = shutdown.notified() => {}
     }
 }
 
@@ -867,12 +873,12 @@ pub async fn maintenance_sweep(
     }
     match state
         .store
-        .compact(cursor.as_deref(), cutoff, state.config.idle())
+        .compact(cursor.as_deref(), cutoff, state.config.agent_policy())
         .await
     {
         Ok(0) => {}
         Ok(deleted) => {
-            tracing::info!(deleted, "compacted old synced events into daily rollup");
+            tracing::info!(deleted, "compacted old synced events");
             outcome.deleted = deleted;
             *dirty_since_vacuum = true;
         }

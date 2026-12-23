@@ -63,7 +63,7 @@ windows-sys = { workspace = true, features = [
 figment.workspace = true
 # `update_e2e`'s mock GitHub.
 axum.workspace = true
-# The mock cloud and mock keychain shared with `dirad`'s tests.
+# The mock cloud, mock keychain and 0.x store shared with `dirad`'s tests.
 dira-testkit.workspace = true
 # `dira update`'s unit tests (`discover_install`, `swap_in`) and its
 # `tests/update_e2e.rs` integration test build every fixture — fake installs,

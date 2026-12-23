@@ -269,6 +269,7 @@ async fn status_carries_token_totals_and_cached_billing() {
     // Record a token turn "now" (inside today's window) and seed the billing cache
     // the way the billing task does.
     let turn = TokenTurn {
+        request_id: None,
         id: "turn-1".into(),
         at: OffsetDateTime::now_utc().format(&Rfc3339).unwrap(),
         model: "claude-sonnet-4-5".into(),

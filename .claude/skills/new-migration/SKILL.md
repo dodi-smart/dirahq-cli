@@ -28,8 +28,10 @@ deployed to `main`.
 ## sqlx (local capture store)
 
 - Migrations are plain SQL, applied by `sqlx::migrate!("./migrations")` in
-  `cli/core/src/store.rs` at daemon startup. Naming is zero-padded sequential:
-  `0001_init.sql`, `0002_token_usage.sql`, → next is `0003_<snake_name>.sql`.
+  `cli/core/src/store.rs` at daemon startup. Naming is zero-padded sequential.
+- `0001_store.sql` is the dira 1.0 baseline. Until 1.0.0 is on `main`, edit it in place; after
+  that the next one is `0002_<snake_name>.sql`. A 0.x database is refused, never migrated
+  (DIRASH-0080), so nothing has to repair older rows.
 - SQLite dialect. No live DB is needed to build (runtime queries only).
 - After writing: `just test` (the store tests run migrations against a temp DB) and, if you
   added a column the daemon reads/writes, update the corresponding `Store` methods.

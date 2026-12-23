@@ -66,6 +66,7 @@ async fn zavet_why_answers_knowledge_and_cost() {
     }
     // Tokens for s1.
     let turn = dira_core::tokens::TokenTurn {
+        request_id: None,
         id: "u1".into(),
         at: (t0 + Duration::seconds(90))
             .format(&time::format_description::well_known::Rfc3339)

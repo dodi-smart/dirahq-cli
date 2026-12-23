@@ -29,6 +29,10 @@ impl HarnessSource for ClaudeCodeSource {
             {
                 obj.remove("tool_response");
             }
+            // The `PreToolUse` of the same call already said where it worked.
+            if obj.get("hook_event_name").and_then(|e| e.as_str()) == Some("PostToolUseFailure") {
+                obj.remove("tool_input");
+            }
         }
         let hook: ClaudeHook = serde_json::from_value(payload).ok()?;
         normalize(&hook)
@@ -89,9 +93,13 @@ pub fn normalize(hook: &ClaudeHook) -> Option<Normalized> {
         "SessionStart" => EventKind::SessionStart,
         "SessionEnd" => EventKind::SessionEnd,
         "UserPromptSubmit" => EventKind::UserPrompt,
-        "Stop" | "SubagentStop" => EventKind::Stop,
+        // `StopFailure` replaces `Stop` when an API error ends the turn.
+        "Stop" | "StopFailure" | "SubagentStop" => EventKind::Stop,
+        "SubagentStart" => EventKind::SubagentStart,
         "PreToolUse" => EventKind::PreTool,
-        "PostToolUse" => EventKind::PostTool,
+        // A failed call sends this one instead of `PostToolUse`.
+        "PostToolUse" | "PostToolUseFailure" => EventKind::PostTool,
+        "PostCompact" => EventKind::Compacted,
         "PermissionRequest" => EventKind::PermissionDecision,
         // A notification counts only when it asks the person something. Claude
         // Code also fires it as `idle_prompt` ("waiting for input" after 60 s)
@@ -126,10 +134,12 @@ pub fn normalize(hook: &ClaudeHook) -> Option<Normalized> {
 /// that is then dropped. Only `PreToolUse` is counted, so a call is never
 /// counted twice: lines a file tool adds and removes (an `Edit` replaces
 /// `old_string`'s lines with `new_string`'s), and a hash of the file it names.
-/// A `SessionStart` with `source = compact` is a context compaction.
+/// A compaction is announced by `PostCompact` and by the `SessionStart` that
+/// follows it; the store counts the pair once.
 fn facts(hook: &ClaudeHook, kind: EventKind) -> crate::HookFacts {
     let mut f = crate::HookFacts {
-        compaction: kind == EventKind::SessionStart && hook.source.as_deref() == Some("compact"),
+        compaction: kind == EventKind::Compacted
+            || (kind == EventKind::SessionStart && hook.source.as_deref() == Some("compact")),
         ..Default::default()
     };
     if kind != EventKind::PreTool {
@@ -298,6 +308,24 @@ mod tests {
     }
 
     #[test]
+    fn failures_and_subagent_starts_map_to_what_they_end_or_begin() {
+        for (event, kind) in [
+            ("StopFailure", EventKind::Stop),
+            ("PostToolUseFailure", EventKind::PostTool),
+            ("SubagentStart", EventKind::SubagentStart),
+            ("SubagentStop", EventKind::Stop),
+        ] {
+            let hook: ClaudeHook = serde_json::from_value(serde_json::json!({
+                "hook_event_name": event, "session_id": "s", "tool_name": "Bash",
+            }))
+            .unwrap();
+            let n = normalize(&hook).unwrap();
+            assert_eq!(n.kind, kind, "{event}");
+            assert!(!n.kind.is_human_signal(), "{event}");
+        }
+    }
+
+    #[test]
     fn unknown_hook_is_ignored() {
         let hook: ClaudeHook =
             serde_json::from_str(r#"{"hook_event_name":"PreCompact","session_id":"x"}"#).unwrap();
@@ -422,13 +450,22 @@ mod facts_tests {
     }
 
     #[test]
-    fn a_compact_start_is_a_compaction() {
-        let n = ClaudeCodeSource
-            .normalize(serde_json::json!({
-                "hook_event_name": "SessionStart", "session_id": "s", "source": "compact"
-            }))
-            .unwrap();
-        assert!(n.facts.compaction);
+    fn a_compaction_is_reported_as_ended_then_resumed() {
+        let said = |payload| ClaudeCodeSource.normalize(payload).unwrap();
+        let ended = said(serde_json::json!({
+            "hook_event_name": "PostCompact", "session_id": "s", "trigger": "auto"
+        }));
+        assert_eq!(ended.kind, EventKind::Compacted);
+        assert!(ended.facts.compaction);
+        let resumed = said(serde_json::json!({
+            "hook_event_name": "SessionStart", "session_id": "s", "source": "compact"
+        }));
+        assert_eq!(resumed.kind, EventKind::SessionStart);
+        assert!(resumed.facts.compaction);
+        let plain = said(serde_json::json!({
+            "hook_event_name": "SessionStart", "session_id": "s", "source": "startup"
+        }));
+        assert!(!plain.facts.compaction);
     }
 }
 

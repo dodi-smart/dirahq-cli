@@ -15,6 +15,8 @@ node_modules
 # blanket `*.sql`, which silently drops these — re-include them explicitly.
 # sqlx needs them at build/runtime.
 !cli/core/migrations/*.sql
+# The 0.x store the refusal tests rebuild.
+!cli/testkit/testdata/*.sql
 
 # Local capture store (never commit captured data)
 *.db

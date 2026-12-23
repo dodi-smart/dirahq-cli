@@ -1,5 +1,8 @@
-//! Test helpers `dira` and `dirad` share: a mock cloud and a mock OS keychain.
-//! Only ever a dev-dependency.
+//! Test helpers `dira`, `dirad` and `dira-core` share: a mock cloud, a mock OS
+//! keychain and a dira 0.x store. Only ever a dev-dependency.
+
+mod old_store;
+pub use old_store::{create_old_store, store_files, StoreFiles};
 
 use axum::body::Bytes;
 use axum::http::StatusCode;

@@ -143,6 +143,12 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0073 — A release is offered only with its signed manifest, and never across a major in the background (active)
 - DIRASH-0074 — Only a binary the release workflow built may replace an install (active)
 - DIRASH-0075 — TLS uses aws-lc-rs and prefers X25519MLKEM768; the bundled roots stay (active)
+- DIRASH-0080 — A dira 0.x store is refused before anything opens it, and never touched (active)
+- DIRASH-0081 — The store starts from one baseline migration and carries no upgrade code (active)
+- DIRASH-0082 — Compaction keeps the human signals, so it never changes a report (active)
+- DIRASH-0083 — Claude Code failures, subagent starts and compactions are captured as metadata, by version (active)
+- DIRASH-0084 — Token usage counts each API request once, not each transcript line (active)
+- DIRASH-0085 — The telemetry and analytics tables have no column that could hold content (active)
 
 ### Living specs (.zavet/specs/ — keep current while you work)
 

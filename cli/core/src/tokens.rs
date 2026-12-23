@@ -1,9 +1,11 @@
 //! Token-usage capture from harness transcripts + a bundled cost estimator.
 //!
 //! Claude Code writes a JSONL transcript per session; each assistant turn carries
-//! a `message.usage` block with input/output and cache token counts. We parse
-//! those into [`TokenTurn`]s, keyed by the turn's transcript `uuid` so capture is
-//! idempotent (re-reading the transcript never double-counts).
+//! a `message.usage` block with input/output and cache token counts. A response
+//! is written as one line per content block, each repeating the usage of the
+//! whole request, so we parse them into one [`TokenTurn`] per API request
+//! (DIRASH-0084). Capture is idempotent: re-reading the transcript never
+//! double-counts.
 //!
 //! Cost is **always an estimate** from the bundled per-model pricing table — a
 //! label, never a billing base (the contract keeps compute out of money).
@@ -12,11 +14,16 @@ use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-/// One assistant turn's token usage. `id` is the transcript message uuid, used as
-/// the idempotency key when persisting.
+/// One API request's token usage. `id` is the uuid of the first transcript line
+/// seen for it, and the wire id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TokenTurn {
     pub id: String,
+    /// The provider's request id (`req_…`), or the message id (`msg_…`) where
+    /// the transcript records no request id. `None` when the harness has
+    /// neither, and then `id` alone identifies the row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub at: String,
     pub model: String,
     pub input: u64,
@@ -33,6 +40,15 @@ pub struct TokenTurn {
 }
 
 impl TokenTurn {
+    /// Merge another reading of the same request. Usage only grows while a
+    /// response streams, so the larger count of each kind is the later one.
+    pub fn absorb(&mut self, other: &TokenTurn) {
+        self.input = self.input.max(other.input);
+        self.output = self.output.max(other.output);
+        self.cache_read = self.cache_read.max(other.cache_read);
+        self.cache_create = self.cache_create.max(other.cache_create);
+    }
+
     /// Estimated USD cost for this turn under the bundled pricing table.
     pub fn est_cost_usd(&self) -> f64 {
         let p = pricing_for(&self.model);
@@ -109,12 +125,12 @@ pub fn pricing_for(model: &str) -> ModelPricing {
         .unwrap_or(FALLBACK)
 }
 
-/// Parse a Claude Code transcript (JSONL) into per-turn token usage, one record
-/// per assistant message that carries a `usage` block. Lines that don't parse,
-/// aren't assistant turns, or lack usage are skipped. De-duplicated by uuid.
+/// Parse a Claude Code transcript (JSONL) into token usage, one record per API
+/// request, in the order the requests first appear. Lines that don't parse,
+/// aren't assistant turns, or lack usage are skipped.
 pub fn parse_transcript_usage(jsonl: &str) -> Vec<TokenTurn> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out: Vec<TokenTurn> = Vec::new();
     for line in jsonl.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -138,9 +154,12 @@ pub fn parse_transcript_usage(jsonl: &str) -> Vec<TokenTurn> {
             Some(s) => s.to_string(),
             None => continue,
         };
-        if !seen.insert(id.clone()) {
-            continue;
-        }
+        let text = |v: Option<&serde_json::Value>| {
+            v.and_then(|s| s.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let request_id = text(v.get("requestId")).or_else(|| text(msg.get("id")));
         let at = v
             .get("timestamp")
             .and_then(|t| t.as_str())
@@ -161,8 +180,9 @@ pub fn parse_transcript_usage(jsonl: &str) -> Vec<TokenTurn> {
             .and_then(|c| c.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        out.push(TokenTurn {
+        let turn = TokenTurn {
             id,
+            request_id,
             at,
             model,
             input: u("input_tokens"),
@@ -170,7 +190,19 @@ pub fn parse_transcript_usage(jsonl: &str) -> Vec<TokenTurn> {
             cache_read: u("cache_read_input_tokens"),
             cache_create: u("cache_creation_input_tokens"),
             cwd,
-        });
+        };
+        let key = turn.request_id.as_ref().unwrap_or(&turn.id).clone();
+        match seen.entry(key) {
+            std::collections::hash_map::Entry::Occupied(at) if turn.request_id.is_some() => {
+                out[*at.get()].absorb(&turn);
+            }
+            // The same line again.
+            std::collections::hash_map::Entry::Occupied(_) => {}
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(out.len());
+                out.push(turn);
+            }
+        }
     }
     out
 }
@@ -352,6 +384,7 @@ pub fn parse_grok_updates_usage(jsonl: &str) -> Vec<TokenTurn> {
                 let cache_read = u64_of(m, "cachedReadTokens");
                 out.push(TokenTurn {
                     id: format!("{id}:{model}"),
+                    request_id: None,
                     at: at.clone(),
                     model: model.clone(),
                     input: input_tokens.saturating_sub(cache_read),
@@ -370,6 +403,7 @@ pub fn parse_grok_updates_usage(jsonl: &str) -> Vec<TokenTurn> {
             let cache_read = u64_of(usage, "cachedReadTokens");
             out.push(TokenTurn {
                 id,
+                request_id: None,
                 at,
                 model: "grok".to_string(),
                 input: input_tokens.saturating_sub(cache_read),
@@ -408,6 +442,49 @@ not-json
         assert_eq!(turns[1].model, "claude-sonnet-4-6");
     }
 
+    /// Claude Code writes one line per content block and repeats the request's
+    /// usage on each (DIRASH-0084). Shapes are from a real transcript, values
+    /// synthetic. Keyed by line, this counted request `a` three times.
+    #[test]
+    fn a_request_written_as_several_lines_counts_once() {
+        let line = |uuid: &str, ids: &str, msg: &str, output: u64| {
+            format!(
+                r#"{{"type":"assistant","uuid":"{uuid}",{ids}"timestamp":"2026-12-23T10:00:00Z","message":{{{msg}"model":"claude-opus-5","usage":{{"input_tokens":2,"output_tokens":{output},"cache_read_input_tokens":1000,"cache_creation_input_tokens":10}}}}}}"#
+            )
+        };
+        let jsonl = [
+            line("a1", r#""requestId":"req_a","#, r#""id":"msg_a","#, 539),
+            line("a2", r#""requestId":"req_a","#, r#""id":"msg_a","#, 539),
+            line("b1", r#""requestId":"req_b","#, r#""id":"msg_b","#, 1),
+            line("a3", r#""requestId":"req_a","#, r#""id":"msg_a","#, 539),
+            // Usage that grew while the response streamed: the last word wins.
+            line("b2", r#""requestId":"req_b","#, r#""id":"msg_b","#, 80),
+            // No request id recorded: the message id does the same job.
+            line("c1", "", r#""id":"msg_c","#, 5),
+            line("c2", "", r#""id":"msg_c","#, 5),
+            // Neither: every line stands alone.
+            line("d1", "", "", 4),
+            line("d2", "", "", 4),
+        ]
+        .join("\n");
+        let turns = parse_transcript_usage(&jsonl);
+        let got: Vec<(&str, Option<&str>, u64)> = turns
+            .iter()
+            .map(|t| (t.id.as_str(), t.request_id.as_deref(), t.output))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a1", Some("req_a"), 539),
+                ("b1", Some("req_b"), 80),
+                ("c1", Some("msg_c"), 5),
+                ("d1", None, 4),
+                ("d2", None, 4),
+            ]
+        );
+        assert_eq!(turns.iter().map(|t| t.cache_read).sum::<u64>(), 5000);
+    }
+
     /// Issue #93: the transcript's own per-line `cwd` must be parsed, absent
     /// and empty-string both collapse to `None`, and everything else on the
     /// line is unaffected by whether `cwd` is present.
@@ -437,6 +514,7 @@ not-json
     fn opus_cost_uses_opus_pricing() {
         let t = TokenTurn {
             id: "x".into(),
+            request_id: None,
             at: "t".into(),
             model: "claude-opus-4-8".into(),
             input: 1_000_000,
@@ -558,6 +636,7 @@ not-json
     fn cache_tokens_are_priced() {
         let t = TokenTurn {
             id: "x".into(),
+            request_id: None,
             at: "t".into(),
             model: "claude-opus-4-8".into(),
             input: 0,
@@ -657,6 +736,7 @@ not-json
 
         let t = TokenTurn {
             id: "x".into(),
+            request_id: None,
             at: "t".into(),
             model: "grok".into(),
             input: 0,

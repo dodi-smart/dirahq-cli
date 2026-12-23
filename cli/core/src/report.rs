@@ -4,8 +4,8 @@
 
 use crate::accounting;
 use crate::model::RawEvent;
-use crate::store::RollupLine;
-use std::collections::BTreeMap;
+use crate::store::{self, Compacted, SessionHistory};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use time::Duration;
 
 /// Per-project rollup line.
@@ -57,18 +57,51 @@ pub fn build_with_meetings(
     idle: Duration,
     agent: accounting::AgentPolicy,
 ) -> Report {
+    build_merged(events, &Compacted::default(), meetings, idle, agent, None)
+}
+
+/// The report over the live events plus what compaction kept of the older ones.
+///
+/// Compaction is invisible here: for any log, the report before a sweep equals
+/// the report after it. Human time is computed over every signal at once, live
+/// and compacted. Agent time continues each session from where its history
+/// stopped, and a session's first repo and orchestrator verdict come from its
+/// whole life, not from the part still in the log.
+///
+/// `compacted` belongs to the unbounded report only. A window like `--week`
+/// passes none: retention never reaches into one (`Config::retention`).
+///
+/// `only` keeps one project's lines and counts the sessions that contributed to
+/// them. Its time is still de-duplicated against every other project's, so
+/// the figures are the project's lines in the full report.
+pub fn build_merged(
+    events: &[RawEvent],
+    compacted: &Compacted,
+    meetings: &[crate::sync::meetings::CountedMeeting],
+    idle: Duration,
+    agent: accounting::AgentPolicy,
+    only: Option<&str>,
+) -> Report {
+    let wanted = |project: &Option<String>| only.is_none() || project.as_deref() == only;
+    let histories: HashMap<&str, &SessionHistory> = compacted
+        .sessions
+        .iter()
+        .map(|h| (h.session_id.as_str(), h))
+        .collect();
     // Sessions whose lineage makes them orchestrators — the same rule the
     // rollup and the live registry fold. Their repo-less time is the
     // orchestration bucket, not "unresolved".
-    let mut lineages: std::collections::HashMap<&str, crate::orchestration::SessionLineage> =
-        std::collections::HashMap::new();
+    let mut lineages: HashMap<&str, crate::orchestration::SessionLineage> = histories
+        .iter()
+        .map(|(s, h)| (*s, h.lineage.clone()))
+        .collect();
     for e in events {
         lineages
             .entry(e.session_id.as_str())
             .or_default()
             .observe(e);
     }
-    let orchestrators: std::collections::HashSet<&str> = lineages
+    let orchestrators: HashSet<&str> = lineages
         .into_iter()
         .filter_map(|(s, l)| l.orchestrator.then_some(s))
         .collect();
@@ -82,10 +115,12 @@ pub fn build_with_meetings(
     // --- human time: dedup across the whole concurrent set ---
     // Keyed per opening signal exactly as `per_project_seconds` would, with
     // the orchestration flag riding along on repo-less signals.
-    let signals: Vec<(time::OffsetDateTime, LineKey)> = events
+    let live = events.iter().filter(|e| e.kind.is_human_signal());
+    let signals: Vec<(time::OffsetDateTime, LineKey)> = compacted
+        .signals
         .iter()
-        .filter(|e| e.kind.is_human_signal())
-        .map(|e| (e.at, key(&e.project, &e.session_id)))
+        .map(|s| (s.at, key(&s.project, &s.session_id)))
+        .chain(live.clone().map(|e| (e.at, key(&e.project, &e.session_id))))
         .collect();
     let mut meeting_by_project: BTreeMap<Option<String>, i64> = BTreeMap::new();
     let human_by_project = if meetings.is_empty() {
@@ -128,9 +163,9 @@ pub fn build_with_meetings(
     // timestamps ([`accounting::agent_active_seconds`]), NOT the raw `last - first`
     // lifetime: a session left open for hours between bursts of work reads as the
     // time it was actually active, so dead spans can't inflate it. This is the same
-    // measure the sync/rollup path (`sync::batch`) and the cloud already use, so the
-    // local report, the historical rollups folded in by [`build_merged`], and the
-    // synced totals all agree.
+    // measure the sync/rollup path (`sync::batch`) and the cloud already use. Those
+    // see live events only, so a session older than retention can sync less than
+    // this report shows.
     //
     // "Clamped", not "idle-trimmed": a gap opened by a `PreTool` is a tool call in
     // flight and is credited in FULL up to `agent_max_span_seconds`; any other gap
@@ -138,37 +173,43 @@ pub fn build_with_meetings(
     // gaps the way human time does is what used to bank zero seconds for a
     // two-hour build — human silence means absence, agent silence usually means
     // work.
-    let mut sessions: BTreeMap<&str, (Option<String>, Vec<accounting::AgentSample>, bool)> =
-        BTreeMap::new();
+    let mut sessions: BTreeMap<&str, Vec<&RawEvent>> =
+        histories.keys().map(|s| (*s, Vec::new())).collect();
     for e in events {
-        let entry = sessions
-            .entry(e.session_id.as_str())
-            .or_insert_with(|| (e.project.clone(), Vec::new(), false));
-        entry.1.push(accounting::AgentSample {
-            at: e.at,
-            opens_span: e.kind.opens_agent_span(),
-        });
-        if e.kind.is_agent_activity() {
-            entry.2 = true;
-        }
-        if entry.0.is_none() && e.project.is_some() {
-            entry.0 = e.project.clone();
-        }
+        sessions.entry(e.session_id.as_str()).or_default().push(e);
     }
 
+    // A session that only started and ended did nothing and is not counted
+    // (issue #74), whether or not compaction has already dropped it.
+    let mut worked: HashSet<&str> = compacted
+        .signals
+        .iter()
+        .map(|s| (&s.project, s.session_id.as_str()))
+        .chain(live.map(|e| (&e.project, e.session_id.as_str())))
+        .filter_map(|(project, session)| wanted(project).then_some(session))
+        .collect();
+
     let mut agent_by_project: BTreeMap<LineKey, i64> = BTreeMap::new();
-    for (session, (project, samples, had_activity)) in &sessions {
-        if *had_activity {
-            // An orchestrator's agent time is coordination as a whole: no
-            // single repo describes the session, whatever it touched first.
-            let k = if orchestrators.contains(session) {
-                (None, true)
-            } else {
-                (project.clone(), false)
-            };
-            *agent_by_project.entry(k).or_insert(0) +=
-                accounting::agent_active_seconds(samples, agent);
+    for (session, events) in &sessions {
+        let history = histories.get(session);
+        let seconds = store::agent_seconds(history.copied(), events, agent);
+        let Some(seconds) = seconds else {
+            continue;
+        };
+        // An orchestrator's agent time is coordination as a whole: no
+        // single repo describes the session, whatever it touched first.
+        let k = if orchestrators.contains(session) {
+            (None, true)
+        } else {
+            let first = history
+                .and_then(|h| h.project.as_ref())
+                .or_else(|| events.iter().find_map(|e| e.project.as_ref()));
+            (first.cloned(), false)
+        };
+        if wanted(&k.0) {
+            worked.insert(session);
         }
+        *agent_by_project.entry(k).or_insert(0) += seconds;
     }
 
     // --- merge into per-project lines ---
@@ -202,72 +243,14 @@ pub fn build_with_meetings(
             }),
     );
 
+    projects.retain(|p| wanted(&p.project));
+
     Report {
         total_human_seconds: projects.iter().map(|p| p.human_seconds).sum(),
         total_agent_seconds: projects.iter().map(|p| p.agent_wall_seconds).sum(),
-        session_count: sessions.len(),
+        session_count: worked.len(),
         projects,
     }
-}
-
-/// Build a report over the *recent* raw events, then fold in the compacted
-/// historical rollup so totals survive retention/compaction.
-///
-/// Compaction (`Store::compact`) only ever removes events older than the
-/// retention window and replaces them with per-project daily rollup lines holding
-/// the *same* human/active seconds (computed with the same accounting code). So
-/// `raw report + rollup lines` reconstructs the totals the raw log would have
-/// produced before compaction — no data is lost from `report --all` after a
-/// sweep. The rollup window must match the report range: callers pass only the
-/// rollup lines for days inside the report's lower bound, so `--today/--week`
-/// (inside retention, so normally no matching rollups) stay exactly raw.
-///
-/// Rollups are summed *into* the matching per-project line (additive), keeping
-/// the per-project breakdown summing to the grand total. `rollup_sessions` is the
-/// distinct session count captured in those rollups, added to the live count.
-pub fn build_merged(
-    events: &[RawEvent],
-    meetings: &[crate::sync::meetings::CountedMeeting],
-    idle: Duration,
-    agent: accounting::AgentPolicy,
-    rollups: &[RollupLine],
-    rollup_sessions: usize,
-) -> Report {
-    let mut report = build_with_meetings(events, meetings, idle, agent);
-    if rollups.is_empty() {
-        return report;
-    }
-
-    // Meeting lines stay as they are: compacted rollups predate meetings.
-    let (meeting_lines, work_lines): (Vec<ProjectReport>, Vec<ProjectReport>) =
-        report.projects.into_iter().partition(|p| p.meeting);
-    let mut by_project: BTreeMap<LineKey, ProjectReport> = work_lines
-        .into_iter()
-        .map(|p| ((p.project.clone(), p.orchestration), p))
-        .collect();
-    // Compacted rollups predate the orchestration split and carry none: their
-    // repo-less time stays on the unresolved line.
-    for line in rollups {
-        let entry = by_project
-            .entry((line.project.clone(), false))
-            .or_insert_with(|| ProjectReport {
-                project: line.project.clone(),
-                human_seconds: 0,
-                agent_wall_seconds: 0,
-                orchestration: false,
-                meeting: false,
-            });
-        entry.human_seconds += line.human_seconds;
-        entry.agent_wall_seconds += line.agent_wall_seconds;
-    }
-
-    let mut projects: Vec<ProjectReport> = by_project.into_values().collect();
-    projects.extend(meeting_lines);
-    report.total_human_seconds = projects.iter().map(|p| p.human_seconds).sum();
-    report.total_agent_seconds = projects.iter().map(|p| p.agent_wall_seconds).sum();
-    report.session_count += rollup_sessions;
-    report.projects = projects;
-    report
 }
 
 #[cfg(test)]
@@ -430,82 +413,49 @@ mod tests {
         assert_eq!(r.total_agent_seconds, two_hours);
     }
 
-    /// Compaction is lossless for reports: the full raw report equals the merged
-    /// report after the old portion is summarized into rollup lines and removed.
-    #[tokio::test]
-    async fn merged_report_matches_raw_before_compaction() {
-        use crate::store::Store;
-        use time::OffsetDateTime;
+    /// `SubagentStart` lands inside the call that spawned the subagent. It must
+    /// not cut that call short: 20 minutes to the subagent's first tool are 20
+    /// minutes, with the event or without it. Human time never sees it.
+    #[test]
+    fn a_subagent_start_takes_nothing_from_the_call_it_belongs_to() {
+        let with = [
+            ev("s", 0, EventKind::PreTool, "p"),
+            ev("s", 1, EventKind::SubagentStart, "p"),
+            ev("s", 1201, EventKind::PreTool, "p"),
+            ev("s", 1203, EventKind::Stop, "p"),
+        ];
+        let without = [with[0].clone(), with[2].clone(), with[3].clone()];
+        let report = |e: &[RawEvent]| build(e, Duration::minutes(5), Default::default());
+        assert_eq!(report(&with).total_agent_seconds, 1203);
+        assert_eq!(report(&with), report(&without));
+    }
+
+    /// One project's report is its lines in the full one, not a recount of its
+    /// own events: here the web prompt takes over from the api one.
+    #[test]
+    fn a_projects_report_is_its_lines_in_the_full_report() {
+        let events = [
+            ev("s1", 0, EventKind::UserPrompt, "api"),
+            ev("s2", 120, EventKind::UserPrompt, "web"),
+            ev("s2", 150, EventKind::PreTool, "web"),
+            ev("s1", 240, EventKind::UserPrompt, "api"),
+        ];
+        let policy = accounting::AgentPolicy::default();
         let idle = Duration::minutes(5);
-        let store = Store::open_in_memory().await.unwrap();
-        let now = OffsetDateTime::UNIX_EPOCH + Duration::days(30);
-
-        // Old session (synced + past retention) + a recent one.
-        let mut all = Vec::new();
-        for i in 0..4 {
-            all.push(RawEvent {
-                id: format!("01OLD{i}"),
-                at: now - Duration::days(20) + Duration::seconds(60 * i),
-                session_id: "s_old".into(),
-                harness: Harness::ClaudeCode,
-                kind: EventKind::UserPrompt,
-                cwd: None,
-                project: Some("p".into()),
-                identity_email: None,
-                branch: None,
-                tool: None,
-                label: None,
-                activity: None,
-                note: None,
-                spec: None,
-                lineage: Default::default(),
-            });
-        }
-        for i in 0..3 {
-            all.push(RawEvent {
-                id: format!("01NEW{i}"),
-                at: now + Duration::seconds(30 * i),
-                session_id: "s_new".into(),
-                harness: Harness::ClaudeCode,
-                kind: EventKind::UserPrompt,
-                cwd: None,
-                project: Some("p".into()),
-                identity_email: None,
-                branch: None,
-                tool: None,
-                label: None,
-                activity: None,
-                note: None,
-                spec: None,
-                lineage: Default::default(),
-            });
-        }
-        for e in &all {
-            store.append(e).await.unwrap();
-        }
-        let raw_report = build(&all, idle, accounting::AgentPolicy::default());
-
-        // Compact the old, synced portion, then merge rollups with the survivors.
-        store
-            .compact(Some("01OLD3"), now - Duration::days(14), idle)
-            .await
-            .unwrap();
-        let survivors = store.events_since(None).await.unwrap();
-        let rollups = store.rollup_totals_since(None).await.unwrap();
-        let rollup_sessions = store.rollup_session_count(None).await.unwrap();
-        let merged = build_merged(
-            &survivors,
+        let full = build(&events, idle, policy);
+        let api = build_merged(
+            &events,
+            &Compacted::default(),
             &[],
             idle,
-            accounting::AgentPolicy::default(),
-            &rollups,
-            rollup_sessions,
+            policy,
+            Some("api"),
         );
-
-        assert_eq!(merged.total_human_seconds, raw_report.total_human_seconds);
-        assert_eq!(merged.total_agent_seconds, raw_report.total_agent_seconds);
-        assert_eq!(merged.session_count, raw_report.session_count);
-        assert_eq!(merged.projects, raw_report.projects);
+        assert_eq!((full.total_human_seconds, full.session_count), (240, 2));
+        assert_eq!((api.total_human_seconds, api.session_count), (120, 1));
+        assert_eq!(api.total_agent_seconds, 0);
+        assert_eq!(api.projects.len(), 1);
+        assert!(full.projects.contains(&api.projects[0]));
     }
 
     #[test]

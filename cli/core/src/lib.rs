@@ -60,6 +60,22 @@ pub enum Error {
          (`dira update --version <that version>`)."
     )]
     SchemaNewer { version: i64, db: String },
+    /// A store file 1.0 did not write (DIRASH-0080). It was not touched.
+    #[error(
+        "{db} was created by dira 0.x. dira 1.0 starts a new store and never touches that file. \
+         Move it somewhere else with its -wal and -shm files, then run `dira daemon restart` (or \
+         `dira daemon start` if none is running). The new store needs `dira device link` again, \
+         and `dira init opencode` if you use OpenCode. To keep using the old history, stay on \
+         dira 0.15."
+    )]
+    PreV1Store { db: String },
+    /// The main file is gone and a sidecar is not (DIRASH-0080).
+    #[error(
+        "{db} is gone, but its -wal or -shm file is still there. Those belong to the store that \
+         was moved. Move them away too, then run `dira daemon restart` (or `dira daemon start` if \
+         none is running)."
+    )]
+    OrphanedStoreFiles { db: String },
     #[error("time formatting error: {0}")]
     Time(String),
     #[error("time parse error: {0}")]
@@ -85,6 +101,14 @@ impl From<sqlx::migrate::MigrateError> for Error {
 }
 
 impl Error {
+    /// Is this a store file dira leaves alone until the user has moved it?
+    pub fn is_store_refusal(&self) -> bool {
+        matches!(
+            self,
+            Error::PreV1Store { .. } | Error::OrphanedStoreFiles { .. }
+        )
+    }
+
     pub(crate) fn time(e: time::error::Format) -> Self {
         Error::Time(e.to_string())
     }

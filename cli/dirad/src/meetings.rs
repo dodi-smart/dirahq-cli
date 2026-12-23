@@ -175,17 +175,15 @@ fn row(m: &StoredMeeting) -> MeetingRowView {
 }
 
 /// Recorded or confirmed meetings since `since` (all of them for `None`), for
-/// the local report's overlay (DIRASH-0063). Spans are clipped to the range,
-/// and to the days whose raw events are still kept: compacted days hold work
-/// that was never clipped around a meeting, so overlaying one there would count
-/// its minutes twice.
+/// the local report's overlay (DIRASH-0063), clipped to the range. Not limited
+/// by retention: compaction keeps the human signals a meeting is overlaid on
+/// (DIRASH-0082), so an old meeting takes its minutes from work as a new one does.
 pub async fn counted_since(
     state: &AppState,
     since: Option<OffsetDateTime>,
 ) -> Vec<dira_core::sync::meetings::CountedMeeting> {
     let now = OffsetDateTime::now_utc();
-    let retained = now - state.config.retention();
-    let from = since.unwrap_or(OffsetDateTime::UNIX_EPOCH).max(retained);
+    let from = since.unwrap_or(OffsetDateTime::UNIX_EPOCH);
     match state.store.meetings_between(from, now).await {
         Ok(rows) => rows
             .iter()

@@ -1,11 +1,9 @@
 //! The local store: an append-only SQLite event log plus a small meta table.
 //!
-//! WAL mode lets the daemon write while the CLI reads concurrently. Derived state
-//! is intentionally *not* persisted in Phase 1 — reports are computed from the log
-//! on demand, which keeps the source of truth singular and corruption recovery
-//! trivial (just replay).
+//! WAL mode lets the daemon write while the CLI reads concurrently. Reports are
+//! computed on demand from the log, plus what compaction kept of events it
+//! deleted ([`history`]).
 
-use crate::accounting;
 use crate::model::{EventKind, RawEvent, PROBE_LIKE_PATTERN};
 use crate::project::CapturedCommit;
 use crate::stored_at::{display_at, RawAt, StoredAt};
@@ -21,199 +19,48 @@ use std::path::Path;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-/// Meta key set once every time column holds the canonical [`StoredAt`] form.
-pub const META_STORED_AT_CANONICAL: &str = "stored_at_canonical_v1";
-
-/// The TEXT time columns that are compared and ordered as text, and so must
-/// hold [`StoredAt`]'s fixed-width form (DIRASH-0043).
-const TIME_COLUMNS: [(&str, &str); 3] = [
-    ("events", "at"),
-    ("token_usage", "at"),
-    ("artifacts", "authored_at"),
-];
-
-/// One-shot data migration: rewrite every [`TIME_COLUMNS`] value written
-/// before the canonical form (`time`'s trimming `Rfc3339`, git's `%aI` with
-/// the author's offset) into it. Gated by [`META_STORED_AT_CANONICAL`] and done
-/// in one `BEGIN IMMEDIATE` transaction, so a concurrent opener waits and then
-/// sees the flag.
-///
-/// This is Rust, not a SQL migration, so the format exists once
-/// ([`StoredAt::canonical`]); a SQL copy would need its own offset folding and
-/// its own guard against SQLite's millisecond rounding. Text that is not RFC
-/// 3339 is left untouched. The indexes on these columns are dropped for the
-/// bulk rewrite and recreated from their own `sqlite_master` definitions.
-async fn normalize_stored_at(pool: &SqlitePool) -> Result<(), Error> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let done = sqlx::query("SELECT 1 FROM meta WHERE key = ?1")
-        .bind(META_STORED_AT_CANONICAL)
-        .fetch_optional(&mut *tx)
-        .await?
-        .is_some();
-    if done {
-        return Ok(());
-    }
-    let mut indexes: Vec<(String, String)> = Vec::new();
-    for (table, col) in TIME_COLUMNS {
-        let rows = sqlx::query(
-            "SELECT m.name AS name, m.sql AS sql FROM sqlite_master m \
-             WHERE m.type = 'index' AND m.tbl_name = ?1 AND m.sql IS NOT NULL \
-             AND EXISTS (SELECT 1 FROM pragma_index_info(m.name) WHERE name = ?2)",
-        )
-        .bind(table)
-        .bind(col)
-        .fetch_all(&mut *tx)
-        .await?;
-        for r in rows {
-            indexes.push((r.get("name"), r.get("sql")));
-        }
-    }
-    for (name, _) in &indexes {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP INDEX \"{name}\"")))
-            .execute(&mut *tx)
-            .await?;
-    }
-    for (table, col) in TIME_COLUMNS {
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT rowid, {col} AS v FROM {table} WHERE {col} IS NOT NULL"
-        )))
-        .fetch_all(&mut *tx)
-        .await?;
-        for r in rows {
-            let raw: String = r.get("v");
-            let Some(canon) = StoredAt::canonical(&raw) else {
-                continue;
-            };
-            if canon != raw {
-                sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "UPDATE {table} SET {col} = ?1 WHERE rowid = ?2"
-                )))
-                .bind(canon)
-                .bind(r.get::<i64, _>("rowid"))
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
-    }
-    for (_, sql) in indexes {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
-            .execute(&mut *tx)
-            .await?;
-    }
-    sqlx::query("INSERT INTO meta (key, value) VALUES (?1, '1')")
-        .bind(META_STORED_AT_CANONICAL)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Meta key set once every `session_rollup_daily` row written before
-/// compaction filled the token columns has been recomputed.
-pub const META_ROLLUP_TOKENS_BACKFILLED: &str = "rollup_tokens_backfill_v1";
-
-/// `input`, `output` and estimated cost of one session's `token_usage` rows
-/// dated within the UTC day `day` (`YYYY-MM-DD`). `TOTAL` keeps the cost a
-/// REAL even when every `est_cost` is NULL.
-///
-/// The day is matched as `substr(at, 1, 10)`, the same key
-/// [`Store::zavet_session_totals`] uses to tell which days still have live
-/// rows. A text range would agree on canonical rows, but a non-RFC 3339 `at`
-/// kept verbatim (DIRASH-0043) could land in one day here and another there,
-/// and be counted twice.
-async fn day_token_sums(
-    conn: &mut sqlx::SqliteConnection,
-    day: &str,
-    session_id: &str,
-) -> Result<(i64, i64, f64), Error> {
-    let r = sqlx::query(
-        "SELECT COALESCE(SUM(input), 0) AS i, COALESCE(SUM(output), 0) AS o, \
-         TOTAL(est_cost) AS c FROM token_usage \
-         WHERE session_id = ?1 AND substr(at, 1, 10) = ?2",
-    )
-    .bind(session_id)
-    .bind(day)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok((r.get("i"), r.get("o"), r.get("c")))
-}
-
-/// One-shot data migration: fill the token columns of rollup rows that
-/// compaction wrote before it summed `token_usage` into them (every such row
-/// is all-zero). Each row gets the sums of whatever `token_usage` still holds
-/// for its day and session. A row that already carries tokens is left alone.
-///
-/// Gated by [`META_ROLLUP_TOKENS_BACKFILLED`] in one `BEGIN IMMEDIATE`
-/// transaction, as [`normalize_stored_at`] is, and run after it, because the
-/// day bounds compare against canonical `token_usage.at` text. A plain read
-/// of the flag comes first, so an open after the backfill took place takes
-/// no write lock for it.
-async fn backfill_rollup_tokens(pool: &SqlitePool) -> Result<(), Error> {
-    let flag = "SELECT 1 FROM meta WHERE key = ?1";
-    let done = sqlx::query(flag)
-        .bind(META_ROLLUP_TOKENS_BACKFILLED)
-        .fetch_optional(pool)
-        .await?
-        .is_some();
-    if done {
-        return Ok(());
-    }
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let done = sqlx::query(flag)
-        .bind(META_ROLLUP_TOKENS_BACKFILLED)
-        .fetch_optional(&mut *tx)
-        .await?
-        .is_some();
-    if done {
-        return Ok(());
-    }
-    let rows = sqlx::query(
-        "SELECT day, session_id FROM session_rollup_daily \
-         WHERE COALESCE(input_tokens, 0) = 0 AND COALESCE(output_tokens, 0) = 0 \
-         AND COALESCE(est_cost, 0.0) = 0.0",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
-    for r in rows {
-        let day: String = r.get("day");
-        let session_id: String = r.get("session_id");
-        let (i, o, c) = day_token_sums(&mut tx, &day, &session_id).await?;
-        if i == 0 && o == 0 && c == 0.0 {
-            continue;
-        }
-        sqlx::query(
-            "UPDATE session_rollup_daily \
-             SET input_tokens = ?1, output_tokens = ?2, est_cost = ?3 \
-             WHERE day = ?4 AND session_id = ?5",
-        )
-        .bind(i)
-        .bind(o)
-        .bind(c)
-        .bind(&day)
-        .bind(&session_id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    sqlx::query("INSERT INTO meta (key, value) VALUES (?1, '1')")
-        .bind(META_ROLLUP_TOKENS_BACKFILLED)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 /// Handle to the local SQLite store. Cheap to clone (wraps a pool).
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
 }
 
+/// [`EventKind::is_human_signal`] as a SQL list.
+macro_rules! human_signal_kinds {
+    () => {
+        "('user_prompt','permission_decision','manual_start','manual_tick','manual_stop')"
+    };
+}
+use human_signal_kinds;
+
+mod compat;
+mod history;
 mod meetings;
+pub use history::{agent_seconds, Compacted, HumanSignal, SessionHistory};
 pub use meetings::{wire_str, DetectionConfidence, MeetingState, NewMeeting, StoredMeeting};
 
 impl Store {
+    /// Refuse a store file dira 1.0 did not write (DIRASH-0080). Reads a few
+    /// bytes, opens nothing with SQLite and changes nothing, so any command can
+    /// ask, with or without a running daemon.
+    pub fn check_compatible(path: &Path) -> Result<(), Error> {
+        Self::classify(path).map(|_| ())
+    }
+
+    fn classify(path: &Path) -> Result<compat::StoreFile, Error> {
+        let file = compat::classify(path).map_err(sqlx::Error::Io)?;
+        let db = path.display().to_string();
+        match file {
+            compat::StoreFile::PreV1 => Err(Error::PreV1Store { db }),
+            compat::StoreFile::Orphaned => Err(Error::OrphanedStoreFiles { db }),
+            usable => Ok(usable),
+        }
+    }
+
     /// Open (creating if needed) the store at `path`, enable WAL, and migrate.
+    /// A 0.x file is refused first, before anything is created or opened.
     pub async fn open(path: &Path) -> Result<Self, Error> {
+        let file = Self::classify(path)?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
@@ -251,6 +98,17 @@ impl Store {
         #[cfg(unix)]
         restrict_to_owner_0600(path);
 
+        // Mark the file as a 1.0 store before its first table exists, so a crash
+        // half way through setup never leaves one that looks like 0.x.
+        if file == compat::StoreFile::Fresh {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "PRAGMA application_id = {}",
+                compat::APPLICATION_ID
+            )))
+            .execute(&pool)
+            .await?;
+        }
+
         // Strict migration validation is deliberate (DIRASH-0035): a database
         // last written by a NEWER binary records migrations this one has never
         // heard of, and running against that schema anyway trades a clean
@@ -268,8 +126,6 @@ impl Store {
             }
             return Err(e.into());
         }
-        normalize_stored_at(&pool).await?;
-        backfill_rollup_tokens(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -290,7 +146,10 @@ impl Store {
     /// concurrently-written row it misses is a probe answering "not linked"
     /// a beat early, not a correctness bug (`device_linked` already treats
     /// any open/read failure the same way).
+    ///
+    /// A 0.x file is refused here too: its rows are not this version's.
     pub async fn open_readonly(path: &Path) -> Result<Self, Error> {
+        Self::check_compatible(path)?;
         let opts = SqliteConnectOptions::new()
             .filename(path)
             .read_only(true)
@@ -310,8 +169,6 @@ impl Store {
             .connect_with(SqliteConnectOptions::new().in_memory(true))
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
-        normalize_stored_at(&pool).await?;
-        backfill_rollup_tokens(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -469,25 +326,6 @@ impl Store {
         rows.iter().map(row_to_event).collect()
     }
 
-    /// Whether raw events at or after `t` may already be compacted away: some
-    /// UTC day from `t`'s on has a `session_rollup_daily` row. Compaction works
-    /// in whole UTC days and writes those rows for the days it prunes, so a
-    /// by-time read from `t` is complete only when this is false.
-    pub async fn compacted_since(&self, t: OffsetDateTime) -> Result<bool, Error> {
-        let day = t
-            .to_offset(time::UtcOffset::UTC)
-            .date()
-            .format(&time::macros::format_description!("[year]-[month]-[day]"))
-            .map_err(|e| Error::Time(format!("format day: {e}")))?;
-        Ok(
-            sqlx::query("SELECT 1 FROM session_rollup_daily WHERE day >= ?1 LIMIT 1")
-                .bind(day)
-                .fetch_optional(&self.pool)
-                .await?
-                .is_some(),
-        )
-    }
-
     /// The identity on the latest event before `before` that carries one: the
     /// fallback for a meeting slice with no event around it. Bounded by time so
     /// a retry of a settled restatement picks the same one.
@@ -587,11 +425,11 @@ impl Store {
         let Some(cursor) = cursor else {
             return Ok(Vec::new());
         };
-        let rows = sqlx::query(
-            "SELECT * FROM events WHERE id <= ?1 AND kind IN \
-             ('user_prompt','permission_decision','manual_start','manual_tick','manual_stop') \
-             AND at >= ?2 AND at <= ?3 AND session_id NOT LIKE ?4 ORDER BY at ASC",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT * FROM events WHERE id <= ?1 AND kind IN ",
+            human_signal_kinds!(),
+            " AND at >= ?2 AND at <= ?3 AND session_id NOT LIKE ?4 ORDER BY at ASC"
+        ))
         .bind(cursor)
         .bind(StoredAt(at_lo))
         .bind(StoredAt(at_hi))
@@ -689,7 +527,7 @@ impl Store {
     /// Deleting rows is not a new liberty here: [`Self::compact`] already deletes
     /// summarized events. The difference is scope — this removes a specific
     /// session's rows because they never carried information, rather than because
-    /// they were rolled up. Rows already below the sync cursor are safe to drop:
+    /// they were compacted. Rows already below the sync cursor are safe to drop:
     /// [`Self::events_between`] only reads `(cursor, until]`, and a degenerate
     /// session is retained out of the batch by `assemble_batch` regardless, so
     /// nothing that ever reached the cloud is affected.
@@ -731,7 +569,7 @@ impl Store {
     /// Delete every leaked capture-probe row, returning how many went.
     ///
     /// Hygiene, not correctness. A probe row is already invisible to every read
-    /// above, so it cannot be synced, counted or rolled up however long it
+    /// above, so it cannot be synced, counted or compacted however long it
     /// survives; this exists so the table does not accumulate rows left behind
     /// by a daemon that died between the append and the reap.
     pub async fn delete_probe_events(&self) -> Result<u64, Error> {
@@ -842,15 +680,16 @@ impl Store {
         sqlx::query("DELETE FROM repo_baseline")
             .execute(&mut *tx)
             .await?;
-        // Compacted daily rollups are derived stats too — wipe them so a nuked
-        // slate reports from an empty history rather than retaining old summaries.
-        sqlx::query("DELETE FROM session_rollup_daily")
-            .execute(&mut *tx)
-            .await?;
-        // Contract 2.0 local state (0010): per-session facts and what was sent
+        // Everything else derived from capture goes too, compacted history
+        // included, so a nuked slate reports from an empty history.
+        // Contract 2.0 local state: per-session facts and what was sent
         // per day. A wipe starts the chain over (see below), so the day
         // rollups start over with it.
         for sql in [
+            "DELETE FROM human_signals",
+            "DELETE FROM session_history",
+            "DELETE FROM otel_api_requests",
+            "DELETE FROM otel_tool_calls",
             "DELETE FROM session_facts",
             "DELETE FROM session_paths",
             "DELETE FROM day_intervals",
@@ -858,7 +697,7 @@ impl Store {
             "DELETE FROM day_tokens",
             "DELETE FROM day_commits",
             "DELETE FROM day_rollup_state",
-            // Meetings (0011): detected spans are local state too, and the
+            // Meetings: detected spans are local state too, and the
             // meeting sync cursor starts over with them. The change sequence's
             // high-water mark (`meeting_seq`) is kept, so a new change is
             // always past anything sync saw before.
@@ -901,6 +740,10 @@ impl Store {
         .bind(crate::sync::META_CHAIN_EPOCH)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM meta WHERE key = ?1")
+            .bind(history::META_COMPACTED_BEFORE)
+            .execute(&mut *tx)
+            .await?;
         for key in [
             crate::sync::META_BATCH_SEQ,
             crate::sync::META_BATCH_PREV_HASH,
@@ -931,21 +774,30 @@ impl Store {
         Ok((events, tokens))
     }
 
-    /// Upsert one assistant turn's token usage. Idempotent by transcript uuid, so
-    /// re-parsing a transcript on every turn-boundary hook never double-counts.
+    /// Upsert one API request's token usage. Idempotent, so re-parsing a
+    /// transcript on every turn-boundary hook never double-counts.
+    ///
+    /// The key is the request, not the transcript line (DIRASH-0084): a request
+    /// split across two reads, or copied into a resumed session's transcript,
+    /// is still one row, owned by whoever recorded it first. If a later line
+    /// reports more tokens (usage grows while a response streams), the row
+    /// takes them and moves to the end of the rowid order, so a sync that
+    /// already passed it sends it again under the same id (D-0018).
     pub async fn upsert_token_usage(
         &self,
         turn: &TokenTurn,
         session_id: &str,
         project: Option<&str>,
     ) -> Result<(), Error> {
-        sqlx::query(
+        // No transaction: the daemon's writer is the only one to touch this table.
+        let inserted = sqlx::query(
             "INSERT INTO token_usage
-                (id, at, session_id, project, model, input, output, cache_read, cache_create, est_cost)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(id) DO NOTHING",
+                (id, request_id, at, session_id, project, model, input, output, cache_read, cache_create, est_cost)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT DO NOTHING",
         )
         .bind(&turn.id)
+        .bind(&turn.request_id)
         .bind(RawAt(&turn.at))
         .bind(session_id)
         .bind(project)
@@ -956,7 +808,44 @@ impl Store {
         .bind(turn.cache_create as i64)
         .bind(turn.est_cost_usd())
         .execute(&self.pool)
-        .await?;
+        .await?
+        .rows_affected();
+        if let (0, Some(request_id)) = (inserted, &turn.request_id) {
+            let row = sqlx::query(
+                "SELECT rowid, input, output, cache_read, cache_create FROM token_usage \
+                 WHERE request_id = ?1",
+            )
+            .bind(request_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(row) = row {
+                let n = |c: &str| row.get::<i64, _>(c) as u64;
+                let stored = TokenTurn {
+                    input: n("input"),
+                    output: n("output"),
+                    cache_read: n("cache_read"),
+                    cache_create: n("cache_create"),
+                    ..turn.clone()
+                };
+                let mut merged = stored.clone();
+                merged.absorb(turn);
+                if merged != stored {
+                    sqlx::query(
+                        "UPDATE token_usage SET input = ?1, output = ?2, cache_read = ?3, \
+                         cache_create = ?4, est_cost = ?5, \
+                         rowid = (SELECT MAX(rowid) + 1 FROM token_usage) WHERE rowid = ?6",
+                    )
+                    .bind(merged.input as i64)
+                    .bind(merged.output as i64)
+                    .bind(merged.cache_read as i64)
+                    .bind(merged.cache_create as i64)
+                    .bind(merged.est_cost_usd())
+                    .bind(row.get::<i64, _>("rowid"))
+                    .execute(&self.pool)
+                    .await?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1096,9 +985,7 @@ impl Store {
 
     /// Load token rows in the rowid window `(cursor, until]`, ordered by `rowid` —
     /// the un-synced token backlog for a flush. `cursor = None` means "from the
-    /// beginning", which is also what an install upgrading into
-    /// [`crate::sync::META_TOKEN_CURSOR`] sees, so the first flush after upgrade
-    /// drains whatever the old `at`-window selection stranded.
+    /// beginning".
     ///
     /// Bounding by a snapshot `until` (taken with [`Self::max_token_usage_rowid`])
     /// makes the window a clean cursor range, so a turn captured mid-flush ships in
@@ -1204,179 +1091,6 @@ impl Store {
             .filter(|s| !s.is_empty()))
     }
 
-    /// Roll up and prune raw events that are both **synced** (`id <= cursor`) and
-    /// **old** (`at < cutoff`), returning the number of raw event rows deleted.
-    ///
-    /// Crash-safe: the summarize + delete runs in one transaction, so the log is
-    /// never left with rows that were summarized-but-not-deleted (double counting)
-    /// or deleted-but-not-summarized (data loss). Un-synced or recent rows are
-    /// never touched — `cursor` is the last id the cloud has confirmed, and
-    /// `cutoff` keeps the recent window intact for `report --today/--week`.
-    ///
-    /// The rollup is computed with [`crate::accounting`] — the same gap model the
-    /// reports use — so the summarized totals match what `report` would have
-    /// produced over those raw rows. Time and prompts accumulate (additive
-    /// upsert), so a late, back-dated event folded in by a second pass is safe.
-    ///
-    /// Only whole UTC days are compacted. `cutoff` is aligned down to its UTC
-    /// midnight, and further down to the midnight of the oldest unsynced event's
-    /// day, so a day is never part rollup and part raw. Reports add rollup rows
-    /// for a day on top of that day's raw events, so a split day would put one
-    /// session in both halves. The selection and the delete use the same
-    /// aligned bound.
-    ///
-    /// Each rollup row also carries its day's `input`/`output` tokens and
-    /// estimated cost, summed from `token_usage` for the same UTC day and
-    /// session. Compaction never deletes `token_usage` (its rows ride their own
-    /// sync cursor, D-0018), so the sums are recomputed on every pass and kept
-    /// with `MAX`, never added: a second pass over a day cannot count it twice.
-    ///
-    /// `cursor = None` means nothing is synced yet → nothing is eligible, returns 0.
-    pub async fn compact(
-        &self,
-        cursor: Option<&str>,
-        cutoff: OffsetDateTime,
-        idle: time::Duration,
-    ) -> Result<u64, Error> {
-        let Some(cursor) = cursor else {
-            return Ok(0); // nothing synced yet — never prune un-synced data
-        };
-        let utc_midnight = |t| crate::config::start_of_day(t, time::UtcOffset::UTC);
-
-        let mut tx = self.pool.begin().await?;
-
-        // An unsynced event keeps its whole day raw, and every day after it:
-        // nothing at or past that midnight is eligible. Probe rows never sync
-        // and are never rolled up, so they cannot hold a day back.
-        let oldest_unsynced: Option<StoredAt> =
-            sqlx::query("SELECT MIN(at) AS m FROM events WHERE id > ?1 AND session_id NOT LIKE ?2")
-                .bind(cursor)
-                .bind(PROBE_LIKE_PATTERN)
-                .fetch_one(&mut *tx)
-                .await?
-                .get("m");
-        let mut cutoff = utc_midnight(cutoff);
-        if let Some(StoredAt(t)) = oldest_unsynced {
-            cutoff = cutoff.min(utc_midnight(t));
-        }
-        let cutoff_at = StoredAt(cutoff);
-
-        // Snapshot the eligible rows (synced AND old). Ordered by time so the
-        // accounting gap model sees them in timeline order.
-        // The probe exclusion matters here more than anywhere else: a rollup is
-        // permanent, and no prefix filter can reach `session_rollups` once a
-        // probe row has been folded into one.
-        let rows = sqlx::query(
-            "SELECT * FROM events WHERE id <= ?1 AND at < ?2 AND session_id NOT LIKE ?3 \
-             ORDER BY at ASC",
-        )
-        .bind(cursor)
-        .bind(cutoff_at)
-        .bind(PROBE_LIKE_PATTERN)
-        .fetch_all(&mut *tx)
-        .await?;
-        if rows.is_empty() {
-            return Ok(0);
-        }
-        let events: Vec<RawEvent> = rows.iter().map(row_to_event).collect::<Result<_, _>>()?;
-
-        // Group by (day, session_id): one rollup row per UTC day a session touches.
-        use std::collections::BTreeMap;
-        type Key = (String, String);
-        struct Acc {
-            project: Option<String>,
-            signals: Vec<accounting::Signal>,
-            activity: Vec<OffsetDateTime>,
-            prompts: i64,
-        }
-        let mut groups: BTreeMap<Key, Acc> = BTreeMap::new();
-        for ev in &events {
-            let day = ev
-                .at
-                .to_offset(time::UtcOffset::UTC)
-                .format(&time::format_description::well_known::Iso8601::DATE)
-                .map_err(Error::time)?;
-            let acc = groups
-                .entry((day, ev.session_id.clone()))
-                .or_insert_with(|| Acc {
-                    project: ev.project.clone(),
-                    signals: Vec::new(),
-                    activity: Vec::new(),
-                    prompts: 0,
-                });
-            if acc.project.is_none() && ev.project.is_some() {
-                acc.project = ev.project.clone();
-            }
-            if ev.kind.is_human_signal() {
-                acc.signals.push(accounting::Signal {
-                    at: ev.at,
-                    project: ev.project.clone(),
-                });
-                acc.prompts += 1;
-            }
-            if ev.kind.is_agent_activity() {
-                acc.activity.push(ev.at);
-            }
-        }
-
-        for ((day, session_id), acc) in &groups {
-            // Never immortalise a session that did nothing (issue #74). The
-            // writer prunes degenerate sessions when their `SessionEnd` arrives,
-            // but only when the daemon is up AND the registry still knows the
-            // session — a crashed harness never sends one, and hydrate replays
-            // just a day. Whatever escapes that reaches here, and a rollup row
-            // outlives the events it summarises, so writing an all-zero row
-            // would inflate `rollup_session_count` permanently. The raw rows are
-            // still deleted below by the ordinary retention sweep; only the
-            // summary is skipped, because there is nothing to summarise.
-            if acc.signals.is_empty() && acc.activity.is_empty() {
-                continue;
-            }
-            let human = accounting::total_human_seconds(&acc.signals, idle);
-            let active = accounting::active_seconds(&acc.activity, idle);
-            // The whole day's tokens for this session, by the same UTC day the
-            // group was keyed on. Token rows are not ULID-ordered and ride their
-            // own cursor (D-0018), so only the day bounds them.
-            let (input, output, cost) = day_token_sums(&mut tx, day, session_id).await?;
-            sqlx::query(
-                "INSERT INTO session_rollup_daily
-                    (day, session_id, project, human_seconds, active_seconds, prompts,
-                     input_tokens, output_tokens, est_cost)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(day, session_id) DO UPDATE SET
-                    human_seconds  = human_seconds  + excluded.human_seconds,
-                    active_seconds = active_seconds + excluded.active_seconds,
-                    prompts        = prompts        + excluded.prompts,
-                    input_tokens   = MAX(input_tokens,  excluded.input_tokens),
-                    output_tokens  = MAX(output_tokens, excluded.output_tokens),
-                    est_cost       = MAX(est_cost,      excluded.est_cost),
-                    project        = COALESCE(session_rollup_daily.project, excluded.project)",
-            )
-            .bind(day)
-            .bind(session_id)
-            .bind(&acc.project)
-            .bind(human)
-            .bind(active)
-            .bind(acc.prompts)
-            .bind(input)
-            .bind(output)
-            .bind(cost)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        // Delete the summarized raw rows in the same transaction.
-        let deleted = sqlx::query("DELETE FROM events WHERE id <= ?1 AND at < ?2")
-            .bind(cursor)
-            .bind(cutoff_at)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-
-        tx.commit().await?;
-        Ok(deleted)
-    }
-
     /// Run `PRAGMA wal_checkpoint(TRUNCATE)` to fold the WAL back into the main
     /// file and reset it to zero length. Best-effort: a busy checkpoint is fine
     /// (the next one catches up). Called after compaction so deletes actually
@@ -1393,69 +1107,6 @@ impl Store {
     pub async fn vacuum(&self) -> Result<(), Error> {
         sqlx::query("VACUUM").execute(&self.pool).await?;
         Ok(())
-    }
-
-    /// Sum compacted rollup rows whose `day >= since_day` (or all when `None`),
-    /// grouped per project, for the report's historical (pre-retention) window.
-    /// `since_day` is a `YYYY-MM-DD` string compared lexicographically (ISO dates
-    /// sort chronologically).
-    pub async fn rollup_totals_since(
-        &self,
-        since_day: Option<&str>,
-    ) -> Result<Vec<RollupLine>, Error> {
-        let rows = match since_day {
-            Some(d) => {
-                sqlx::query(
-                    "SELECT project, \
-                        COALESCE(SUM(human_seconds),0)  h, \
-                        COALESCE(SUM(active_seconds),0) a \
-                     FROM session_rollup_daily WHERE day >= ?1 GROUP BY project",
-                )
-                .bind(d)
-                .fetch_all(&self.pool)
-                .await?
-            }
-            None => {
-                sqlx::query(
-                    "SELECT project, \
-                        COALESCE(SUM(human_seconds),0)  h, \
-                        COALESCE(SUM(active_seconds),0) a \
-                     FROM session_rollup_daily GROUP BY project",
-                )
-                .fetch_all(&self.pool)
-                .await?
-            }
-        };
-        Ok(rows
-            .iter()
-            .map(|r| RollupLine {
-                project: r.get("project"),
-                human_seconds: r.get::<i64, _>("h"),
-                agent_wall_seconds: r.get::<i64, _>("a"),
-            })
-            .collect())
-    }
-
-    /// Count distinct sessions captured in the rollup for `day >= since_day`
-    /// (or all). Used to keep the report's `session_count` honest after compaction.
-    pub async fn rollup_session_count(&self, since_day: Option<&str>) -> Result<usize, Error> {
-        let row = match since_day {
-            Some(d) => {
-                sqlx::query(
-                    "SELECT COUNT(DISTINCT session_id) n \
-                     FROM session_rollup_daily WHERE day >= ?1",
-                )
-                .bind(d)
-                .fetch_one(&self.pool)
-                .await?
-            }
-            None => {
-                sqlx::query("SELECT COUNT(DISTINCT session_id) n FROM session_rollup_daily")
-                    .fetch_one(&self.pool)
-                    .await?
-            }
-        };
-        Ok(row.get::<i64, _>("n") as usize)
     }
 
     // ---- zavet knowledge module (all LOCAL-ONLY in M1) ----------------------
@@ -2332,47 +1983,18 @@ impl Store {
         Ok(out)
     }
 
-    /// One session's compacted-history and token contributions: the daily-rollup
-    /// sums (data whose raw events may already be pruned) plus the live
-    /// `token_usage` sums. Raw-event time for the recent window is computed by
-    /// the caller over the event log (global human attribution can't be done
-    /// per-session in SQL) and added on top — compaction deletes the raw rows
-    /// it rolls up, so the two parts never double-count.
-    ///
-    /// Tokens are different: compaction copies a day's `token_usage` sums into
-    /// the rollup but keeps the rows. A rollup row's tokens therefore count only
-    /// for a day with no `token_usage` rows left for the session. Rollup days
-    /// and stored `at` are both UTC, so the day is the first ten characters.
-    pub async fn zavet_session_totals(
-        &self,
-        session_id: &str,
-    ) -> Result<ZavetSessionTotals, Error> {
-        let r = sqlx::query(
-            "SELECT COALESCE(SUM(human_seconds), 0) AS h,
-                    COALESCE(SUM(active_seconds), 0) AS a,
-                    COALESCE(SUM(CASE WHEN live.d IS NULL THEN input_tokens END), 0) AS i,
-                    COALESCE(SUM(CASE WHEN live.d IS NULL THEN output_tokens END), 0) AS o
-             FROM session_rollup_daily r
-             LEFT JOIN (SELECT DISTINCT substr(at, 1, 10) AS d FROM token_usage
-                        WHERE session_id = ?1) live ON live.d = r.day
-             WHERE r.session_id = ?1",
-        )
+    /// One session's token totals. `token_usage` rows are never compacted, so
+    /// this is the whole of it.
+    pub async fn token_totals_for_session(&self, session_id: &str) -> Result<TokenTotals, Error> {
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            token_sum_cols!(),
+            " FROM token_usage WHERE session_id = ?1"
+        ))
         .bind(session_id)
         .fetch_one(&self.pool)
         .await?;
-        let t = sqlx::query(
-            "SELECT COALESCE(SUM(input), 0) AS i, COALESCE(SUM(output), 0) AS o
-             FROM token_usage WHERE session_id = ?1",
-        )
-        .bind(session_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(ZavetSessionTotals {
-            rollup_human_seconds: r.get::<i64, _>("h"),
-            rollup_agent_seconds: r.get::<i64, _>("a"),
-            input_tokens: (r.get::<i64, _>("i") + t.get::<i64, _>("i")) as u64,
-            output_tokens: (r.get::<i64, _>("o") + t.get::<i64, _>("o")) as u64,
-        })
+        Ok(TokenTotals::from_sum_row(&row))
     }
 
     /// Upsert a living spec captured from `commit_sha`. First-sight fields
@@ -2997,19 +2619,10 @@ fn restrict_to_owner_0600(path: &Path) {
 }
 
 /// Append a suffix to a path's file name (e.g. `dira.db` → `dira.db-wal`).
-#[cfg(unix)]
 fn with_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(suffix);
     std::path::PathBuf::from(s)
-}
-
-/// One per-project line summed from the compacted daily rollup.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RollupLine {
-    pub project: Option<String>,
-    pub human_seconds: i64,
-    pub agent_wall_seconds: i64,
 }
 
 /// Aggregate token totals over a window (for `dira report`).
@@ -3221,16 +2834,6 @@ pub struct ZavetGuardStat {
     pub kind: String,
     pub total: u64,
     pub unattributed: u64,
-}
-
-/// One session's compacted + token contributions (see
-/// [`Store::zavet_session_totals`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ZavetSessionTotals {
-    pub rollup_human_seconds: i64,
-    pub rollup_agent_seconds: i64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
 }
 
 /// Which zavet record table an operation addresses.
@@ -3596,6 +3199,22 @@ pub struct SessionFacts {
     pub files_touched: u32,
 }
 
+/// What a hook said about a context compaction. A harness can announce one
+/// compaction twice, when it ends and when the session resumes from it, so the
+/// two are counted apart and [`SessionFacts::compactions`] is the larger one
+/// (DIRASH-0083).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Compaction {
+    #[default]
+    None,
+    /// The compaction finished (Claude Code's `PostCompact`).
+    Ended,
+    /// The session started again from the compacted context
+    /// (`SessionStart` with `source = compact`).
+    Resumed,
+}
+
 /// The first `YYYY-MM-DD` of an RFC 3339 UTC timestamp, or `None`.
 fn utc_day(ts: &str) -> Option<&str> {
     let d = ts.get(..10)?;
@@ -3611,22 +3230,25 @@ impl Store {
         session_id: &str,
         lines_added: u32,
         lines_removed: u32,
-        compaction: bool,
+        compaction: Compaction,
         path_hash: Option<&str>,
     ) -> Result<(), Error> {
-        if lines_added > 0 || lines_removed > 0 || compaction {
+        if lines_added > 0 || lines_removed > 0 || compaction != Compaction::None {
             sqlx::query(
-                "INSERT INTO session_facts (session_id, lines_added, lines_removed, compactions)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO session_facts
+                   (session_id, lines_added, lines_removed, compactions_ended, compactions_resumed)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(session_id) DO UPDATE SET
                    lines_added = lines_added + excluded.lines_added,
                    lines_removed = lines_removed + excluded.lines_removed,
-                   compactions = compactions + excluded.compactions",
+                   compactions_ended = compactions_ended + excluded.compactions_ended,
+                   compactions_resumed = compactions_resumed + excluded.compactions_resumed",
             )
             .bind(session_id)
             .bind(i64::from(lines_added))
             .bind(i64::from(lines_removed))
-            .bind(i64::from(compaction))
+            .bind(i64::from(compaction == Compaction::Ended))
+            .bind(i64::from(compaction == Compaction::Resumed))
             .execute(&self.pool)
             .await?;
         }
@@ -3648,7 +3270,7 @@ impl Store {
             "SELECT
                (SELECT lines_added FROM session_facts WHERE session_id = ?1) AS la,
                (SELECT lines_removed FROM session_facts WHERE session_id = ?1) AS lr,
-               (SELECT compactions FROM session_facts WHERE session_id = ?1) AS cp,
+               (SELECT MAX(compactions_ended, compactions_resumed) FROM session_facts WHERE session_id = ?1) AS cp,
                (SELECT COUNT(*) FROM session_paths WHERE session_id = ?1) AS ft",
         )
         .bind(session_id)
@@ -3678,7 +3300,7 @@ impl Store {
         let rows = sqlx::query(
             "WITH ids(session_id) AS (SELECT value FROM json_each(?1)) \
              SELECT ids.session_id AS sid, f.lines_added AS la, f.lines_removed AS lr, \
-                    f.compactions AS cp, \
+                    MAX(f.compactions_ended, f.compactions_resumed) AS cp, \
                     (SELECT COUNT(*) FROM session_paths p WHERE p.session_id = ids.session_id) AS ft \
              FROM ids LEFT JOIN session_facts f ON f.session_id = ids.session_id",
         )
@@ -4435,11 +4057,11 @@ mod tests {
             .compact(
                 Some("01Z"),
                 OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-                time::Duration::minutes(5),
+                Default::default(),
             )
             .await
             .unwrap();
-        assert_eq!(store.rollup_session_count(None).await.unwrap(), 1);
+        assert_eq!(store.timeline().await.unwrap().1.sessions.len(), 1);
     }
 
     /// `delete_probe_events` clears leaked probe rows and nothing else.
@@ -4620,6 +4242,7 @@ mod tests {
             .await
             .unwrap();
         let turn = TokenTurn {
+            request_id: None,
             id: "tok1".to_string(),
             at: "2026-06-27T10:00:00Z".to_string(),
             model: "claude-opus-4-8".to_string(),
@@ -4902,451 +4525,9 @@ mod tests {
         assert_eq!(capped, vec!["/repo-a", "/repo-b"]);
     }
 
-    /// Issue #74's residue: the writer prune only fires when a `SessionEnd`
-    /// arrives AND the registry still knows the session, so a crashed harness or
-    /// a daemon restart leaves phantom rows behind. Compaction is where those
-    /// finally land — and a rollup row outlives the events it summarises, so an
-    /// all-zero row would inflate the session count forever.
-    #[tokio::test]
-    async fn compact_never_writes_a_rollup_for_a_session_that_did_nothing() {
-        let store = Store::open_in_memory().await.unwrap();
-        let idle = time::Duration::minutes(5);
-        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(30);
-        let old = now - time::Duration::days(20);
-
-        // A phantom: lifecycle events only, exactly what a launcher spawn leaves.
-        store
-            .append(&ev_at("01AAA0", "phantom", old, EventKind::SessionStart))
-            .await
-            .unwrap();
-        store
-            .append(&ev_at(
-                "01AAA1",
-                "phantom",
-                old + time::Duration::seconds(1),
-                EventKind::SessionEnd,
-            ))
-            .await
-            .unwrap();
-        // A real session in the same window, to prove the skip is narrow.
-        store
-            .append(&ev_at("01AAA2", "real", old, EventKind::UserPrompt))
-            .await
-            .unwrap();
-        store
-            .append(&ev_at(
-                "01AAA3",
-                "real",
-                old + time::Duration::seconds(60),
-                EventKind::UserPrompt,
-            ))
-            .await
-            .unwrap();
-
-        let deleted = store.compact(Some("01AAA9"), now, idle).await.unwrap();
-        assert_eq!(deleted, 4, "every eligible raw row is still pruned");
-
-        let rolled: Vec<String> = sqlx::query("SELECT session_id FROM session_rollup_daily")
-            .fetch_all(&store.pool)
-            .await
-            .unwrap()
-            .iter()
-            .map(|r| r.get::<String, _>("session_id"))
-            .collect();
-        assert_eq!(
-            rolled,
-            vec!["real".to_string()],
-            "the phantom leaves no permanent trace; the real session does"
-        );
-    }
-
-    #[tokio::test]
-    async fn compact_summarizes_old_synced_rows_and_keeps_the_rest() {
-        use crate::accounting;
-        let store = Store::open_in_memory().await.unwrap();
-        let idle = time::Duration::minutes(5);
-        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(30);
-        // Old window: 20 days ago, four human signals 60s apart (id <= cursor).
-        let old_base = now - time::Duration::days(20);
-        let mut old_events = Vec::new();
-        for i in 0..4 {
-            let at = old_base + time::Duration::seconds(60 * i);
-            // ULIDs sort lexicographically; "01OLD0".."01OLD3" are all < cursor.
-            old_events.push(ev_at(
-                &format!("01OLD{i}"),
-                "s_old",
-                at,
-                EventKind::UserPrompt,
-            ));
-        }
-        for e in &old_events {
-            store.append(e).await.unwrap();
-        }
-        // Recent window: today, two prompts (NOT eligible — too new).
-        let recent_a = ev_at("01REC0", "s_new", now, EventKind::UserPrompt);
-        let recent_b = ev_at(
-            "01REC1",
-            "s_new",
-            now + time::Duration::seconds(30),
-            EventKind::UserPrompt,
-        );
-        store.append(&recent_a).await.unwrap();
-        store.append(&recent_b).await.unwrap();
-        // Un-synced old row: old enough by age, but past the cursor — must be kept.
-        // It sits on a LATER day than the old window: an unsynced row holds its
-        // whole UTC day raw (see `compact_never_splits_a_day_around_an_unsynced_event`),
-        // so on the old window's own day it would keep that day raw too.
-        let unsynced_old = ev_at(
-            "01ZZZZ", // > cursor "01OLD3"
-            "s_unsynced",
-            old_base + time::Duration::days(2) + time::Duration::seconds(10),
-            EventKind::UserPrompt,
-        );
-        store.append(&unsynced_old).await.unwrap();
-
-        // Expected human time for the old session via the same accounting code.
-        let old_signals: Vec<accounting::Signal> = old_events
-            .iter()
-            .map(|e| accounting::Signal {
-                at: e.at,
-                project: e.project.clone(),
-            })
-            .collect();
-        let expected_human = accounting::total_human_seconds(&old_signals, idle);
-        assert_eq!(expected_human, 180); // 3 gaps * 60s
-
-        // Cursor at the last OLD id; cutoff 14 days ago.
-        let cutoff = now - time::Duration::days(14);
-        let deleted = store.compact(Some("01OLD3"), cutoff, idle).await.unwrap();
-        assert_eq!(deleted, 4, "only the 4 old+synced rows are pruned");
-
-        // The old rows are gone; recent + un-synced survive.
-        let remaining = store.events_since(None).await.unwrap();
-        let mut ids: Vec<&str> = remaining.iter().map(|e| e.id.as_str()).collect();
-        ids.sort_unstable();
-        assert_eq!(ids, vec!["01REC0", "01REC1", "01ZZZZ"]);
-
-        // The rollup preserves the old session's totals.
-        let lines = store.rollup_totals_since(None).await.unwrap();
-        let total_human: i64 = lines.iter().map(|l| l.human_seconds).sum();
-        assert_eq!(total_human, expected_human);
-        assert_eq!(store.rollup_session_count(None).await.unwrap(), 1);
-
-        // A second compaction with the same bounds is a no-op (idempotent).
-        let again = store.compact(Some("01OLD3"), cutoff, idle).await.unwrap();
-        assert_eq!(again, 0);
-        let total_human2: i64 = store
-            .rollup_totals_since(None)
-            .await
-            .unwrap()
-            .iter()
-            .map(|l| l.human_seconds)
-            .sum();
-        assert_eq!(total_human2, expected_human, "no double counting on re-run");
-    }
-
-    /// Insert one `token_usage` row directly, so a test controls `est_cost`
-    /// exactly instead of going through the bundled pricing table.
-    async fn put_token(
-        store: &Store,
-        id: &str,
-        session: &str,
-        at: OffsetDateTime,
-        input: i64,
-        output: i64,
-        cost: f64,
-    ) {
-        sqlx::query(
-            "INSERT INTO token_usage
-                (id, at, session_id, project, model, input, output, cache_read, cache_create, est_cost)
-             VALUES (?1, ?2, ?3, 'github.com/acme/api', 'm', ?4, ?5, 0, 0, ?6)",
-        )
-        .bind(id)
-        .bind(StoredAt(at))
-        .bind(session)
-        .bind(input)
-        .bind(output)
-        .bind(cost)
-        .execute(&store.pool)
-        .await
-        .unwrap();
-    }
-
-    /// `(input_tokens, output_tokens, est_cost)` of one rollup row.
-    async fn rollup_tokens(store: &Store, day: &str, session: &str) -> (i64, i64, f64) {
-        let r = sqlx::query(
-            "SELECT input_tokens, output_tokens, est_cost FROM session_rollup_daily \
-             WHERE day = ?1 AND session_id = ?2",
-        )
-        .bind(day)
-        .bind(session)
-        .fetch_one(&store.pool)
-        .await
-        .unwrap();
-        (
-            r.get("input_tokens"),
-            r.get("output_tokens"),
-            r.get("est_cost"),
-        )
-    }
-
-    /// The UTC days that hold a rollup row, and those that still hold raw events.
-    async fn rollup_and_raw_days(store: &Store) -> (Vec<String>, Vec<String>) {
-        let rolled = sqlx::query("SELECT DISTINCT day FROM session_rollup_daily ORDER BY day")
-            .fetch_all(&store.pool)
-            .await
-            .unwrap()
-            .iter()
-            .map(|r| r.get::<String, _>("day"))
-            .collect();
-        let raw = sqlx::query("SELECT DISTINCT substr(at, 1, 10) d FROM events ORDER BY d")
-            .fetch_all(&store.pool)
-            .await
-            .unwrap()
-            .iter()
-            .map(|r| r.get::<String, _>("d"))
-            .collect();
-        (rolled, raw)
-    }
-
-    /// A rollup row carries the tokens and estimated cost of its own UTC day and
-    /// session, summed from `token_usage`, and a second pass over the same day
-    /// never adds them twice.
-    #[tokio::test]
-    async fn compact_rollup_carries_the_days_token_usage() {
-        let store = Store::open_in_memory().await.unwrap();
-        let idle = time::Duration::minutes(5);
-        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(30);
-        let day = now - time::Duration::days(20); // 1970-01-11T00:00Z
-        for i in 0..4 {
-            store
-                .append(&ev_at(
-                    &format!("01OLD{i}"),
-                    "s_old",
-                    day + time::Duration::hours(9) + time::Duration::seconds(60 * i),
-                    EventKind::UserPrompt,
-                ))
-                .await
-                .unwrap();
-        }
-        // Two turns on that day count. A turn on the next day, one from another
-        // session, and one a nanosecond before the day starts do not.
-        let h = time::Duration::hours;
-        put_token(&store, "t1", "s_old", day + h(9), 100, 10, 0.5).await;
-        put_token(&store, "t2", "s_old", day + h(23), 200, 20, 0.25).await;
-        put_token(&store, "t3", "s_old", day + h(25), 1000, 1000, 9.0).await;
-        put_token(&store, "t4", "other", day + h(9), 7, 7, 7.0).await;
-        let before = day - time::Duration::nanoseconds(1);
-        put_token(&store, "t5", "s_old", before, 3, 3, 3.0).await;
-
-        let cutoff = now - time::Duration::days(14);
-        assert_eq!(
-            store.compact(Some("01OLD9"), cutoff, idle).await.unwrap(),
-            4
-        );
-        assert_eq!(
-            rollup_tokens(&store, "1970-01-11", "s_old").await,
-            (300, 30, 0.75)
-        );
-
-        // A late, back-dated event on the same day folds in on a second pass.
-        // Time accumulates; the day's tokens are recomputed, not added again.
-        store
-            .append(&ev_at(
-                "01OLD5",
-                "s_old",
-                day + h(10),
-                EventKind::UserPrompt,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            store.compact(Some("01OLD9"), cutoff, idle).await.unwrap(),
-            1
-        );
-        assert_eq!(
-            rollup_tokens(&store, "1970-01-11", "s_old").await,
-            (300, 30, 0.75)
-        );
-
-        // `token_usage` still holds those rows, so a reader adding rollup tokens
-        // to live tokens would count the day twice.
-        let totals = store.zavet_session_totals("s_old").await.unwrap();
-        assert_eq!(totals.input_tokens, 100 + 200 + 1000 + 3);
-        assert_eq!(totals.output_tokens, 10 + 20 + 1000 + 3);
-    }
-
-    /// Rollups written before the token columns were filled get them once, from
-    /// whatever `token_usage` still holds for that day. The recompute is gated,
-    /// and it never touches a row that already carries tokens.
-    #[tokio::test]
-    async fn backfill_rollup_tokens_recomputes_zero_rows_once() {
-        let store = Store::open_in_memory().await.unwrap();
-        let day = OffsetDateTime::UNIX_EPOCH + time::Duration::days(10);
-        for (session, input) in [("s_zero", 0_i64), ("s_set", 7)] {
-            sqlx::query(
-                "INSERT INTO session_rollup_daily
-                    (day, session_id, project, human_seconds, active_seconds, prompts,
-                     input_tokens, output_tokens, est_cost)
-                 VALUES ('1970-01-11', ?1, NULL, 60, 0, 2, ?2, ?2, 0.0)",
-            )
-            .bind(session)
-            .bind(input)
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        }
-        let h = time::Duration::hours;
-        put_token(&store, "t1", "s_zero", day + h(1), 100, 10, 0.5).await;
-        put_token(&store, "t2", "s_zero", day + h(30), 9, 9, 9.0).await; // next day
-        put_token(&store, "t3", "s_set", day + h(1), 50, 50, 5.0).await;
-
-        // `open` already ran it on an empty store; clear the flag to run it again
-        // the way an upgrading install does.
-        sqlx::query("DELETE FROM meta WHERE key = ?1")
-            .bind(META_ROLLUP_TOKENS_BACKFILLED)
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        backfill_rollup_tokens(&store.pool).await.unwrap();
-        assert_eq!(
-            rollup_tokens(&store, "1970-01-11", "s_zero").await,
-            (100, 10, 0.5)
-        );
-        assert_eq!(
-            rollup_tokens(&store, "1970-01-11", "s_set").await,
-            (7, 7, 0.0),
-            "a row that already carries tokens is left alone"
-        );
-        assert!(store
-            .meta_get(META_ROLLUP_TOKENS_BACKFILLED)
-            .await
-            .unwrap()
-            .is_some());
-
-        // Idempotent: a second run is gated, so more usage changes nothing.
-        put_token(&store, "t4", "s_zero", day + h(2), 1, 1, 1.0).await;
-        backfill_rollup_tokens(&store.pool).await.unwrap();
-        assert_eq!(
-            rollup_tokens(&store, "1970-01-11", "s_zero").await,
-            (100, 10, 0.5)
-        );
-    }
-
-    /// A mid-day cutoff compacts only the whole days before that day's UTC
-    /// midnight. Splitting a day would put one session in both the rollup and
-    /// the raw log, and reports add both for the same day.
-    #[tokio::test]
-    async fn compact_aligns_a_mid_day_cutoff_down_to_utc_midnight() {
-        let store = Store::open_in_memory().await.unwrap();
-        let idle = time::Duration::minutes(5);
-        let d = OffsetDateTime::UNIX_EPOCH + time::Duration::days(10); // 1970-01-11
-        let h = time::Duration::hours;
-        let m = time::Duration::minutes;
-        for (id, at) in [
-            ("01A0", d + h(1)),
-            ("01A1", d + h(1) + m(1)),
-            // The cutoff's own day: before the cutoff time, and after it.
-            ("01B0", d + h(24 + 3)),
-            ("01B1", d + h(24 + 3) + m(1)),
-            ("01B2", d + h(24 + 15)),
-        ] {
-            store
-                .append(&ev_at(id, "s", at, EventKind::UserPrompt))
-                .await
-                .unwrap();
-        }
-        put_token(&store, "t1", "s", d + h(24 + 3), 5, 5, 0.5).await;
-
-        let cutoff = d + h(24 + 12); // 1970-01-12T12:00Z
-        let deleted = store.compact(Some("01Z"), cutoff, idle).await.unwrap();
-        assert_eq!(deleted, 2, "only the day before the cutoff's midnight");
-
-        let (rolled, raw) = rollup_and_raw_days(&store).await;
-        assert_eq!(rolled, vec!["1970-01-11".to_string()]);
-        assert_eq!(raw, vec!["1970-01-12".to_string()]);
-        assert_eq!(
-            rollup_tokens(&store, "1970-01-11", "s").await,
-            (0, 0, 0.0),
-            "the next day's tokens stay with its raw events"
-        );
-
-        // The same cutoff again finds nothing: the day stays whole and raw.
-        assert_eq!(store.compact(Some("01Z"), cutoff, idle).await.unwrap(), 0);
-        assert_eq!(store.events_since(None).await.unwrap().len(), 3);
-    }
-
-    /// The sync cursor must not split a day either. An unsynced event keeps its
-    /// whole UTC day raw, and every day after it, until it ships.
-    #[tokio::test]
-    async fn compact_never_splits_a_day_around_an_unsynced_event() {
-        let store = Store::open_in_memory().await.unwrap();
-        let idle = time::Duration::minutes(5);
-        let d = OffsetDateTime::UNIX_EPOCH + time::Duration::days(10); // 1970-01-11
-        let h = time::Duration::hours;
-        for (id, at) in [
-            ("01A0", d + h(1)),
-            ("01A1", d + h(2)),
-            ("01B0", d + h(24 + 1)),
-            ("01B1", d + h(24 + 2)),
-            ("01C0", d + h(48 + 1)),
-            // Back-dated onto the second day, appended after the cursor.
-            ("01Z0", d + h(24 + 12)),
-        ] {
-            store
-                .append(&ev_at(id, "s", at, EventKind::UserPrompt))
-                .await
-                .unwrap();
-        }
-        let cutoff = d + time::Duration::days(5);
-        let deleted = store.compact(Some("01M"), cutoff, idle).await.unwrap();
-        assert_eq!(deleted, 2, "only the day before the unsynced event's day");
-
-        let (rolled, raw) = rollup_and_raw_days(&store).await;
-        assert_eq!(rolled, vec!["1970-01-11".to_string()]);
-        assert_eq!(
-            raw,
-            vec!["1970-01-12".to_string(), "1970-01-13".to_string()]
-        );
-
-        // Once it is synced, the rest compacts whole.
-        let deleted = store.compact(Some("01ZZ"), cutoff, idle).await.unwrap();
-        assert_eq!(deleted, 4);
-        let (rolled, raw) = rollup_and_raw_days(&store).await;
-        assert_eq!(rolled.len(), 3);
-        assert!(raw.is_empty());
-    }
-
-    #[tokio::test]
-    async fn compact_noop_without_sync_cursor() {
-        let store = Store::open_in_memory().await.unwrap();
-        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(30);
-        store
-            .append(&ev_at(
-                "01OLD0",
-                "s",
-                now - time::Duration::days(20),
-                EventKind::UserPrompt,
-            ))
-            .await
-            .unwrap();
-        // Nothing synced → nothing eligible, even though the row is old.
-        let deleted = store
-            .compact(
-                None,
-                now - time::Duration::days(14),
-                time::Duration::minutes(5),
-            )
-            .await
-            .unwrap();
-        assert_eq!(deleted, 0);
-        assert_eq!(store.events_since(None).await.unwrap().len(), 1);
-    }
-
     #[tokio::test]
     async fn events_for_sessions_after_compact_returns_remainder() {
         let store = Store::open_in_memory().await.unwrap();
-        let idle = time::Duration::minutes(5);
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(30);
         // A single long-lived session with an old, synced+aged window (eligible for
         // compaction) and a recent window (too new to prune).
@@ -5371,7 +4552,10 @@ mod tests {
 
         // Cursor covers the old rows only; cutoff prunes the old window.
         let cutoff = now - time::Duration::days(14);
-        let deleted = store.compact(Some("01OLD3"), cutoff, idle).await.unwrap();
+        let deleted = store
+            .compact(Some("01OLD3"), cutoff, Default::default())
+            .await
+            .unwrap();
         assert_eq!(deleted, 4, "the 4 old+synced rows are pruned");
 
         // Best-effort semantics: the compacted rows are gone, so a rebuild over the
@@ -5386,13 +4570,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nuke_clears_token_offsets_and_rollups() {
+    async fn nuke_clears_token_offsets_and_compacted_history() {
         let store = Store::open_in_memory().await.unwrap();
         store
-            .append(&ev("01A", EventKind::SessionStart))
+            .append(&ev("01A", EventKind::UserPrompt))
             .await
             .unwrap();
-        // A per-session token offset (Phase 1c) and a rollup row.
+        // A per-session token offset (Phase 1c) and a compacted signal.
         store.meta_set("token_offset:s1", "1234").await.unwrap();
         store
             .meta_set("knowledge_loop_lint:github.com/acme/api", "{}")
@@ -5403,10 +4587,11 @@ mod tests {
             .compact(
                 Some("01A"),
                 OffsetDateTime::UNIX_EPOCH + time::Duration::days(1),
-                time::Duration::minutes(5),
+                Default::default(),
             )
             .await
             .unwrap();
+        assert!(!store.timeline().await.unwrap().1.signals.is_empty());
 
         store.nuke().await.unwrap();
 
@@ -5421,8 +4606,13 @@ mod tests {
                 .unwrap(),
             None
         );
-        // Rollups are wiped too.
-        assert!(store.rollup_totals_since(None).await.unwrap().is_empty());
+        // Compacted history is wiped too, and nothing counts as compacted.
+        let (events, kept) = store.timeline().await.unwrap();
+        assert!(events.is_empty() && kept.signals.is_empty() && kept.sessions.is_empty());
+        assert!(!store
+            .compacted_since(OffsetDateTime::UNIX_EPOCH - time::Duration::days(1))
+            .await
+            .unwrap());
     }
 
     #[cfg(unix)]
@@ -6090,78 +5280,6 @@ mod tests {
         assert_eq!(n, 4, "c1 x2, c2 x1, c3 x1 — no duplicates, no empties");
     }
 
-    /// A bare in-memory pool with every migration below `version` applied (and
-    /// no data migration), for a test that seeds pre-`version` rows.
-    async fn pool_before(version: i64) -> SqlitePool {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect_with(SqliteConnectOptions::new().in_memory(true))
-            .await
-            .unwrap();
-        for m in sqlx::migrate!("./migrations").iter() {
-            if m.version < version {
-                apply_migration(&pool, m.version).await;
-            }
-        }
-        pool
-    }
-
-    async fn apply_migration(pool: &SqlitePool, version: i64) {
-        let migrator = sqlx::migrate!("./migrations");
-        let m = migrator
-            .iter()
-            .find(|m| m.version == version)
-            .unwrap_or_else(|| panic!("no migration {version}"));
-        sqlx::raw_sql(sqlx::AssertSqlSafe(m.sql.as_str().to_string()))
-            .execute(pool)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn migration_0006_backfills_existing_spec_trailers_by_comma_split() {
-        // Apply 0001..0005 by hand, insert pre-0006 trailers, then run 0006:
-        // the recursive-CTE backfill must split exactly like spec_trailer_slugs.
-        let pool = pool_before(6).await;
-        for (sha, seq, key, value) in [
-            ("a", 0, "spec", " one , two ,,three"),
-            ("b", 0, "spec", "solo"),
-            ("c", 0, "spec", " , "),
-            ("d", 0, "refs", "x, y"),
-        ] {
-            sqlx::query(
-                "INSERT INTO zavet_trailers (sha, repo, key, value, seq)
-                 VALUES (?1, 'r', ?2, ?3, ?4)",
-            )
-            .bind(sha)
-            .bind(key)
-            .bind(value)
-            .bind(seq)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        apply_migration(&pool, 6).await;
-        let rows = sqlx::query("SELECT sha, value FROM zavet_trailer_values ORDER BY sha, value")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        let got: Vec<(String, String)> = rows
-            .iter()
-            .map(|r| (r.get("sha"), r.get("value")))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                ("a".to_string(), "one".to_string()),
-                ("a".to_string(), "three".to_string()),
-                ("a".to_string(), "two".to_string()),
-                ("b".to_string(), "solo".to_string()),
-            ],
-            "only `spec` trailers split; blank items vanish"
-        );
-    }
-
     fn rule(kind: &str, path: &str, oid: &str, state: &str) -> crate::zavet_specs::RuleSource {
         use crate::zavet_specs::{RuleSource, RuleSourceKind, RuleSourceState};
         RuleSource {
@@ -6265,7 +5383,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_0008_keeps_no_text_column() {
+    async fn rule_sources_keep_no_text_column() {
         let store = Store::open_in_memory().await.unwrap();
         let cols: Vec<String> =
             sqlx::query("SELECT name FROM pragma_table_info('zavet_rule_sources')")
@@ -6342,125 +5460,13 @@ mod tests {
         );
     }
 
-    /// The data migration rewrites every time column written before the
-    /// canonical form, folds offsets into UTC, leaves non-RFC 3339 text alone,
-    /// recreates the indexes it dropped, and runs once.
-    #[tokio::test]
-    async fn normalize_stored_at_rewrites_every_time_column_once() {
-        let pool = pool_before(i64::MAX).await;
-        let cases = [
-            (
-                "e1",
-                "2026-10-16T12:00:05.12Z",
-                "2026-10-16T12:00:05.120000000Z",
-            ),
-            (
-                "e2",
-                "2026-10-16T12:00:05.123Z",
-                "2026-10-16T12:00:05.123000000Z",
-            ),
-            (
-                "e3",
-                "2026-10-16T12:00:05Z",
-                "2026-10-16T12:00:05.000000000Z",
-            ),
-            (
-                "e4",
-                "2026-10-16T12:00:05.123456789Z",
-                "2026-10-16T12:00:05.123456789Z",
-            ),
-            (
-                "e5",
-                "2026-10-16T14:00:59.9999999+02:00",
-                "2026-10-16T12:00:59.999999900Z",
-            ),
-            (
-                "e6",
-                "2026-10-16T09:30:00-02:30",
-                "2026-10-16T12:00:00.000000000Z",
-            ),
-            ("e7", "not a time", "not a time"),
-            ("e8", "", ""),
-        ];
-        for (id, at, _) in cases {
-            for sql in [
-                "INSERT INTO events (id, at, session_id, harness, kind)
-                 VALUES (?1, ?2, 's', 'claude_code', 'user_prompt')",
-                "INSERT INTO token_usage
-                    (id, at, session_id, model, input, output, cache_read, cache_create)
-                 VALUES (?1, ?2, 's', 'm', 1, 0, 0, 0)",
-                "INSERT INTO artifacts (sha, kind, authored_at) VALUES (?1, 'commit', ?2)",
-            ] {
-                sqlx::query(sql)
-                    .bind(id)
-                    .bind(at)
-                    .execute(&pool)
-                    .await
-                    .unwrap();
-            }
-        }
-        sqlx::query("INSERT INTO artifacts (sha, kind) VALUES ('null-date', 'commit')")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let index_names = || async {
-            let mut v: Vec<String> = sqlx::query(
-                "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap()
-            .iter()
-            .map(|r| r.get("name"))
-            .collect();
-            v.sort();
-            v
-        };
-        let before = index_names().await;
-        assert!(before.contains(&"idx_events_session_at".to_string()));
-
-        normalize_stored_at(&pool).await.unwrap();
-
-        for (table, col) in TIME_COLUMNS {
-            let key = if table == "artifacts" { "sha" } else { "id" };
-            for (id, _, want) in cases {
-                let got: String = sqlx::query(sqlx::AssertSqlSafe(format!(
-                    "SELECT {col} AS v FROM {table} WHERE {key} = ?1"
-                )))
-                .bind(id)
-                .fetch_one(&pool)
-                .await
-                .unwrap()
-                .get("v");
-                assert_eq!(got, want, "{table}.{col} {id}");
-            }
-        }
-        assert_eq!(
-            index_names().await,
-            before,
-            "indexes recreated as they were"
-        );
-
-        // Gated: a row written trimmed after the flag is set is not touched.
-        sqlx::query("UPDATE events SET at = '2026-10-16T12:00:05Z' WHERE id = 'e1'")
-            .execute(&pool)
-            .await
-            .unwrap();
-        normalize_stored_at(&pool).await.unwrap();
-        let e1: String = sqlx::query("SELECT at FROM events WHERE id = 'e1'")
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-            .get("at");
-        assert_eq!(e1, "2026-10-16T12:00:05Z");
-    }
-
     /// The per-session split sums each session's rows inside the window and
     /// leaves out rows before it and probe rows (DIRASH-0023).
     #[tokio::test]
     async fn token_totals_by_session_split_the_window_per_session() {
         let store = Store::open_in_memory().await.unwrap();
         let turn = |id: &str, at: &str, input: u64| TokenTurn {
+            request_id: None,
             id: id.to_string(),
             at: at.to_string(),
             model: "m".to_string(),
@@ -6497,6 +5503,7 @@ mod tests {
     async fn token_and_commit_times_are_stored_canonical_and_read_back_rfc3339() {
         let store = Store::open_in_memory().await.unwrap();
         let turn = |id: &str, at: &str| TokenTurn {
+            request_id: None,
             id: id.to_string(),
             at: at.to_string(),
             model: "m".to_string(),
@@ -7216,43 +6223,19 @@ mod v2_tests {
     }
 
     #[tokio::test]
-    async fn compacted_since_sees_a_rollup_day_at_or_after_the_read_start() {
-        use time::macros::datetime;
-        let store = Store::open_in_memory().await.unwrap();
-        let t = datetime!(2026-10-20 23:50 UTC);
-        assert!(!store.compacted_since(t).await.unwrap());
-        sqlx::query(
-            "INSERT INTO session_rollup_daily (day, session_id) VALUES ('2026-10-19', 's')",
-        )
-        .execute(&store.pool)
-        .await
-        .unwrap();
-        // A compacted day before the read's own day leaves the read complete.
-        assert!(!store.compacted_since(t).await.unwrap());
-        sqlx::query(
-            "INSERT INTO session_rollup_daily (day, session_id) VALUES ('2026-10-20', 's')",
-        )
-        .execute(&store.pool)
-        .await
-        .unwrap();
-        // Its own day was compacted: events before `t` that day are gone.
-        assert!(store.compacted_since(t).await.unwrap());
-    }
-
-    #[tokio::test]
     async fn session_facts_accumulate_and_count_distinct_files() {
         let store = Store::open_in_memory().await.unwrap();
         assert_eq!(store.session_facts("s").await.unwrap(), None);
         store
-            .record_hook_facts("s", 3, 1, false, Some("aa"))
+            .record_hook_facts("s", 3, 1, Compaction::None, Some("aa"))
             .await
             .unwrap();
         store
-            .record_hook_facts("s", 2, 0, false, Some("aa"))
+            .record_hook_facts("s", 2, 0, Compaction::None, Some("aa"))
             .await
             .unwrap();
         store
-            .record_hook_facts("s", 0, 0, true, Some("bb"))
+            .record_hook_facts("s", 0, 0, Compaction::Ended, Some("bb"))
             .await
             .unwrap();
         let f = store.session_facts("s").await.unwrap().unwrap();
@@ -7272,5 +6255,163 @@ mod v2_tests {
             "one query agrees with the single lookup"
         );
         assert!(!many.contains_key("none"));
+    }
+
+    /// Claude Code says one compaction twice (`PostCompact`, then
+    /// `SessionStart`), in either order of arrival, and an older wiring says it
+    /// once. Each reads as one.
+    #[tokio::test]
+    async fn a_compaction_announced_twice_counts_once() {
+        use Compaction::{Ended, Resumed};
+        let store = Store::open_in_memory().await.unwrap();
+        for (session, said, want) in [
+            ("both", &[Ended, Resumed][..], 1),
+            ("late", &[Resumed, Ended][..], 1),
+            ("old-wiring", &[Resumed][..], 1),
+            ("not-resumed", &[Ended][..], 1),
+            (
+                "three",
+                &[Ended, Resumed, Ended, Resumed, Ended, Resumed][..],
+                3,
+            ),
+        ] {
+            for c in said {
+                store
+                    .record_hook_facts(session, 0, 0, *c, None)
+                    .await
+                    .unwrap();
+            }
+            let one = store.session_facts(session).await.unwrap().unwrap();
+            assert_eq!(one.compactions, want, "{session}");
+            let many = store.session_facts_many(&[session]).await.unwrap();
+            assert_eq!(many[session].compactions, want, "{session}");
+        }
+    }
+
+    /// The tables later changes fill keep their promises: no column that could
+    /// hold content or name a person, and a queue that bounds itself.
+    #[tokio::test]
+    async fn telemetry_and_analytics_tables_hold_metadata_only() {
+        let store = Store::open_in_memory().await.unwrap();
+        for (table, want) in [
+            (
+                "otel_api_requests",
+                "id at session_id harness prompt_id request_id model outcome status_code attempt \
+                 duration_ms input output cache_read cache_create cost_usd",
+            ),
+            (
+                "otel_tool_calls",
+                "id at session_id harness prompt_id tool outcome decision_source duration_ms",
+            ),
+            ("analytics_queue", "id day name props"),
+        ] {
+            let cols: Vec<String> = sqlx::query("SELECT name FROM pragma_table_info(?1)")
+                .bind(table)
+                .fetch_all(&store.pool)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get("name"))
+                .collect();
+            assert_eq!(cols.join(" "), want, "{table}");
+        }
+        for _ in 0..620 {
+            sqlx::query("INSERT INTO analytics_queue (day, name) VALUES ('2026-12-23', 'x')")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+        let r = sqlx::query("SELECT COUNT(*) AS n, MIN(id) AS lo FROM analytics_queue")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!((r.get::<i64, _>("n"), r.get::<i64, _>("lo")), (500, 121));
+        // Acknowledged rows go, and their ids never come back.
+        sqlx::query("DELETE FROM analytics_queue")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO analytics_queue (day, name) VALUES ('2026-12-23', 'x')")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let id: i64 = sqlx::query("SELECT id FROM analytics_queue")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+            .get("id");
+        assert_eq!(id, 621);
+    }
+
+    fn request(uuid: &str, request_id: Option<&str>, output: u64) -> TokenTurn {
+        TokenTurn {
+            id: uuid.into(),
+            request_id: request_id.map(str::to_string),
+            at: "2026-12-23T10:00:00Z".into(),
+            model: "claude-opus-5".into(),
+            input: 2,
+            output,
+            cache_read: 100,
+            cache_create: 10,
+            cwd: None,
+        }
+    }
+
+    /// One request read in two passes, or copied into a resumed session's
+    /// transcript, is one row (DIRASH-0084).
+    #[tokio::test]
+    async fn a_request_is_stored_once_across_reads_and_sessions() {
+        let store = Store::open_in_memory().await.unwrap();
+        for (turn, session) in [
+            (request("line-1", Some("req_a"), 50), "s1"),
+            (request("line-2", Some("req_a"), 50), "s1"),
+            (request("copy-1", Some("req_a"), 50), "resumed"),
+            (request("line-3", Some("req_b"), 7), "s1"),
+            (request("no-request-id", None, 1), "s1"),
+            (request("no-request-id", None, 1), "s1"),
+        ] {
+            store
+                .upsert_token_usage(&turn, session, None)
+                .await
+                .unwrap();
+        }
+        let rows = store.unsynced_token_usage(None, i64::MAX).await.unwrap();
+        let ids: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|r| (r.id.as_str(), r.session_id.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [("line-1", "s1"), ("line-3", "s1"), ("no-request-id", "s1")]
+        );
+        assert_eq!(store.token_totals_since(None).await.unwrap().output, 58);
+    }
+
+    /// A row that grew after the sync cursor passed it goes out again, under
+    /// the same id. A line that adds nothing moves nothing.
+    #[tokio::test]
+    async fn a_request_that_grew_after_it_was_synced_is_sent_again() {
+        let store = Store::open_in_memory().await.unwrap();
+        for t in [
+            request("line-1", Some("req_a"), 3),
+            request("line-9", Some("req_b"), 9),
+        ] {
+            store.upsert_token_usage(&t, "s", None).await.unwrap();
+        }
+        let synced = store.max_token_usage_rowid().await.unwrap();
+
+        store
+            .upsert_token_usage(&request("line-2", Some("req_b"), 9), "s", None)
+            .await
+            .unwrap();
+        assert_eq!(store.count_token_usage_after(synced).await.unwrap(), 0);
+
+        let grown = request("line-3", Some("req_a"), 40);
+        store.upsert_token_usage(&grown, "s", None).await.unwrap();
+        let rows = store.unsynced_token_usage(synced, i64::MAX).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].id.as_str(), rows[0].output), ("line-1", 40));
+        assert_eq!(rows[0].est_cost_usd, Some(grown.est_cost_usd()));
+        assert_eq!(store.token_totals_since(None).await.unwrap().output, 49);
     }
 }

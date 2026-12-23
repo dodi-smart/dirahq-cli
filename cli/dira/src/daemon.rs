@@ -204,6 +204,13 @@ pub async fn reach(config: &Config) -> client::Reach {
 pub async fn start(config: &Config) -> Result<()> {
     if is_up(config).await {
         println!("dirad already running");
+        if let Some(line) = probe(config)
+            .await
+            .info
+            .and_then(|i| version_skew_line(env!("CARGO_PKG_VERSION"), &i.version))
+        {
+            println!("{line}");
+        }
         return Ok(());
     }
     // A daemon that refuses us is still a daemon. Spawning a second one cannot
@@ -750,6 +757,14 @@ pub(crate) fn supervision_label(s: &Supervision) -> Option<String> {
         Supervision::Socket(pid) => format!("unmanaged (pid {pid}, no pidfile)"),
         Supervision::NotRunning => return None,
     })
+}
+
+/// Say on stderr that the store is a dira 0.x file, for the commands that
+/// succeed at their own job while the daemon cannot do its (DIRASH-0080).
+pub(crate) fn warn_refused_store(config: &Config) {
+    if let Err(e) = dira_core::Store::check_compatible(&config.db_path) {
+        eprintln!("error: {e}");
+    }
 }
 
 /// `true` iff a daemon is running, healthy or degraded. install.sh (and any other

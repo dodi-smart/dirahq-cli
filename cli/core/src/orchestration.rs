@@ -186,8 +186,7 @@ impl SessionLineage {
                 self.repos.insert(p.clone());
             }
         }
-        self.orchestrator = (self.spawned || (self.scratch && !self.repos.is_empty()))
-            && !self.repo_outside_scratch;
+        self.judge();
         if self.parent_session.is_none() {
             self.parent_session.clone_from(&l.parent_session);
         }
@@ -196,6 +195,39 @@ impl SessionLineage {
         }
         self.observe_trigger(l.trigger, l.trigger_name.as_deref());
         self.shape() != before
+    }
+
+    fn judge(&mut self) {
+        self.orchestrator = (self.spawned || (self.scratch && !self.repos.is_empty()))
+            && !self.repo_outside_scratch;
+    }
+
+    /// What the orchestrator verdict rests on besides `repos`: whether the
+    /// session spawned a child, worked from a scratch workspace, and resolved a
+    /// repo outside every scratch workspace. Compaction keeps these three, and
+    /// [`Self::from_evidence`] picks the verdict up from them.
+    pub(crate) fn evidence(&self) -> (bool, bool, bool) {
+        (self.spawned, self.scratch, self.repo_outside_scratch)
+    }
+
+    /// The lineage of a session whose events are gone, enough to decide
+    /// [`Self::orchestrator`] and to keep folding later events in. `repo` is any
+    /// repo it resolved.
+    pub(crate) fn from_evidence(
+        repo: Option<String>,
+        spawned: bool,
+        scratch: bool,
+        repo_outside_scratch: bool,
+    ) -> Self {
+        let mut l = Self {
+            repos: repo.into_iter().collect(),
+            spawned,
+            scratch,
+            repo_outside_scratch,
+            ..Self::default()
+        };
+        l.judge();
+        l
     }
 
     /// Fold a trigger found outside an event (the transcript pass finds it after

@@ -95,25 +95,34 @@ pub fn register_repo_dir(state: &AppState, repo: &str, dir: &str) -> bool {
 /// `tests/daemon_stability.rs`'s direct `dispatch(&state, Request::Status)`
 /// calls.
 pub async fn handle_conn(state: AppState, mut stream: dira_ipc::Stream) {
-    let parsed = match dira_ipc::read_frame(&mut stream).await {
-        Ok(buf) => serde_json::from_slice::<Request>(&buf).map_err(|e| format!("bad request: {e}")),
-        Err(e) => Err(format!("read error: {e}")),
-    };
-    let (resp, is_shutdown) = match parsed {
+    let (resp, is_shutdown) = match read_request(&mut stream).await {
         Ok(req) => {
             let is_shutdown = matches!(req, Request::Shutdown);
             (dispatch(&state, req).await, is_shutdown)
         }
         Err(message) => (Response::Error { message }, false),
     };
-    let bytes = serde_json::to_vec(&resp).unwrap_or_default();
-    let _ = dira_ipc::write_frame(&mut stream, &bytes).await;
+    write_response(&mut stream, &resp).await;
     if is_shutdown {
         // See the field doc on `AppState::shutdown`: `notify_one` stores a
         // permit even if `run()`'s select! hasn't started waiting yet, so
         // this can never race a startup window and drop the request.
         state.shutdown.notify_one();
     }
+}
+
+/// Read one request; `Err` is the message to answer with.
+pub(crate) async fn read_request(stream: &mut dira_ipc::Stream) -> Result<Request, String> {
+    match dira_ipc::read_frame(stream).await {
+        Ok(buf) => serde_json::from_slice::<Request>(&buf).map_err(|e| format!("bad request: {e}")),
+        Err(e) => Err(format!("read error: {e}")),
+    }
+}
+
+/// Write one response, best effort: the client may already be gone.
+pub(crate) async fn write_response(stream: &mut dira_ipc::Stream, resp: &Response) {
+    let bytes = serde_json::to_vec(resp).unwrap_or_default();
+    let _ = dira_ipc::write_frame(stream, &bytes).await;
 }
 
 /// Dispatch a single control request to its handler. Public so integration tests
@@ -317,18 +326,10 @@ async fn ingest_hook(
     payload: serde_json::Value,
     observed_at: Option<String>,
 ) -> Response {
-    let (norm, harness_kind) = match dira_sources::normalize_for(&harness, payload) {
-        Some(pair) => pair,
-        None => {
-            // Distinguish a genuinely unknown harness from a known harness whose
-            // hook we don't account for (the latter is a normal, silent ignore).
-            if dira_sources::is_known_harness(&harness) {
-                return Response::Ok; // known harness, ignored/unknown hook
-            }
-            return Response::Error {
-                message: format!("unknown harness: {harness}"),
-            };
-        }
+    let (norm, harness_kind) = match parse_hook(&harness, payload) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => return Response::Ok,
+        Err(message) => return Response::Error { message },
     };
 
     let at = crate::spool::event_time(observed_at.as_deref());
@@ -337,26 +338,40 @@ async fn ingest_hook(
 
 /// Ingest a hook the shim already normalized (`Request::IngestRecord`).
 fn ingest_record(state: &AppState, record: serde_json::Value) -> Response {
-    let rec: dira_sources::spool::Record = match serde_json::from_value(record) {
-        Ok(r) => r,
-        Err(e) => {
-            return Response::Error {
-                message: format!("bad hook record: {e}"),
-            }
-        }
-    };
-    if rec.v != dira_sources::spool::VERSION {
-        return Response::Error {
-            message: format!("unknown hook record version {}", rec.v),
-        };
-    }
-    let Some(harness_kind) = dira_sources::harness_for(&rec.harness) else {
-        return Response::Error {
-            message: format!("unknown harness: {}", rec.harness),
-        };
+    let (rec, harness_kind) = match parse_record(record) {
+        Ok(parsed) => parsed,
+        Err(message) => return Response::Error { message },
     };
     let at = crate::spool::event_time(Some(&rec.observed_at));
     admit_and_enqueue(state, &rec.harness, &rec.id, rec.event, harness_kind, at)
+}
+
+/// Normalize a raw hook payload. `None` is a known harness's hook we don't
+/// account for (a normal, silent ignore); `Err` is an unknown harness.
+pub(crate) fn parse_hook(
+    harness: &str,
+    payload: serde_json::Value,
+) -> Result<Option<(dira_sources::Normalized, dira_contract::Harness)>, String> {
+    match dira_sources::normalize_for(harness, payload) {
+        None if !dira_sources::is_known_harness(harness) => {
+            Err(format!("unknown harness: {harness}"))
+        }
+        parsed => Ok(parsed),
+    }
+}
+
+/// Read a hook record the shim sent; `Err` is the message to answer with.
+pub(crate) fn parse_record(
+    record: serde_json::Value,
+) -> Result<(dira_sources::spool::Record, dira_contract::Harness), String> {
+    let rec: dira_sources::spool::Record =
+        serde_json::from_value(record).map_err(|e| format!("bad hook record: {e}"))?;
+    if rec.v != dira_sources::spool::VERSION {
+        return Err(format!("unknown hook record version {}", rec.v));
+    }
+    let harness = dira_sources::harness_for(&rec.harness)
+        .ok_or_else(|| format!("unknown harness: {}", rec.harness))?;
+    Ok((rec, harness))
 }
 
 /// The one live ingress for a normalized hook, whichever request carried it:
@@ -775,52 +790,27 @@ async fn report_cmd(state: &AppState, scope: ReportScope) -> Response {
         ReportScope::All => (None, None),
         ReportScope::Project { project } => (None, Some(project)),
     };
-    let mut events = state.store.events_since(since).await.unwrap_or_default();
-    if let Some(p) = &project_filter {
-        events.retain(|e| e.project.as_deref() == Some(p.as_str()));
-    }
+    // Only the unbounded reports reach past retention. The windows stay inside
+    // it (`Config::retention`), so they read raw events alone.
+    let (events, compacted) = match since {
+        None => state.store.timeline().await.unwrap_or_default(),
+        Some(_) => (
+            state.store.events_since(since).await.unwrap_or_default(),
+            Default::default(),
+        ),
+    };
 
-    // Fold in the compacted historical rollup so totals survive retention. The
-    // rollup window matches the report's lower bound: a `since` inside the
-    // retention window means no rollups match (they only hold older data), so
-    // `--today/--week` stay exactly raw.
-    let since_day = since.and_then(|s| {
-        s.format(&time::format_description::well_known::Iso8601::DATE)
-            .ok()
-    });
-    let mut rollups = state
-        .store
-        .rollup_totals_since(since_day.as_deref())
-        .await
-        .unwrap_or_default();
-    if let Some(p) = &project_filter {
-        rollups.retain(|l| l.project.as_deref() == Some(p.as_str()));
-    }
-    let rollup_sessions = state
-        .store
-        .rollup_session_count(since_day.as_deref())
-        .await
-        .unwrap_or(0);
-
-    // Every meeting is overlaid, and only then are meeting lines filtered, so a
-    // project's minutes inside an unassigned meeting read as meeting time here
-    // exactly as in the full report and on the cloud.
+    // The whole timeline is counted and only then filtered, so a project's
+    // figures here are its lines in the full report and on the cloud.
     let meetings = crate::meetings::counted_since(state, since).await;
-    let mut report = report::build_merged(
+    Response::Report(report::build_merged(
         &events,
+        &compacted,
         &meetings,
         state.config.idle(),
         state.config.agent_policy(),
-        &rollups,
-        rollup_sessions,
-    );
-    if let Some(p) = &project_filter {
-        report
-            .projects
-            .retain(|l| !l.meeting || l.project.as_deref() == Some(p.as_str()));
-        report.total_human_seconds = report.projects.iter().map(|l| l.human_seconds).sum();
-    }
-    Response::Report(report)
+        project_filter.as_deref(),
+    ))
 }
 
 /// Build the views for `live`, with each session's token use inside the
@@ -935,22 +925,12 @@ pub(crate) fn session_agent_evidence(
     session_id: &str,
     agent: accounting::AgentPolicy,
 ) -> (bool, i64) {
-    let mut samples = Vec::new();
-    let mut had_activity = false;
-    for e in events.iter().filter(|e| e.session_id == session_id) {
-        samples.push(accounting::AgentSample {
-            at: e.at,
-            opens_span: e.kind.opens_agent_span(),
-        });
-        if e.kind.is_agent_activity() {
-            had_activity = true;
-        }
-    }
-    if had_activity {
-        (true, accounting::agent_active_seconds(&samples, agent))
-    } else {
-        (false, 0)
-    }
+    let live: Vec<&RawEvent> = events
+        .iter()
+        .filter(|e| e.session_id == session_id)
+        .collect();
+    let seconds = dira_core::store::agent_seconds(None, &live, agent);
+    (seconds.is_some(), seconds.unwrap_or(0))
 }
 
 /// The start of "today" for report windows, as a UTC instant.
@@ -1021,6 +1001,7 @@ mod tests {
 
     fn turn(id: &str) -> TokenTurn {
         TokenTurn {
+            request_id: None,
             id: id.to_string(),
             at: "2026-06-27T10:00:00Z".to_string(),
             model: "claude-opus-4-8".to_string(),

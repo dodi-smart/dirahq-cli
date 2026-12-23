@@ -47,19 +47,27 @@ impl HarnessWiring {
 pub(crate) fn read_harness_wiring() -> Vec<HarnessWiring> {
     crate::init::harness_config_paths()
         .into_iter()
-        .filter_map(|h| {
+        .filter_map(|mut h| {
             let raw = std::fs::read_to_string(&h.path).ok()?;
             // An unparseable config is still a config: report it as fully
             // unwired rather than skipping it, or a corrupt settings.json
             // reads as "no hooks here" and the user never learns why.
             let settings: serde_json::Value =
                 serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+            let mut missing = crate::init::missing_hooks(&settings, &h.events, h.harness);
+            // Ask only for what `dira init` would write here, and ask Claude Code
+            // its version only when that could make a difference.
+            if h.harness == "claude" && !missing.is_empty() {
+                let wanted = crate::init::claude_code_events();
+                h.events.retain(|e| wanted.iter().any(|(w, _)| w == e));
+                missing.retain(|m| h.events.contains(&m.as_str()));
+            }
             Some(HarnessWiring {
                 harness: h.harness,
                 scope: h.scope,
                 path: h.path.display().to_string(),
                 expected: h.events.len(),
-                missing: crate::init::missing_hooks(&settings, &h.events, h.harness),
+                missing,
                 commands: crate::init::dira_hook_commands(&settings),
             })
         })
@@ -232,6 +240,9 @@ pub(crate) fn store_writable(f: &Facts) -> Check {
     const ID: &str = "store.writable";
     let db = f.db_path.display().to_string();
     match &f.store_write {
+        Err(e) if f.store_pre_v1 => Check::fail(ID, e.clone())
+            .remedy("move the file and its -wal and -shm files away, then `dira daemon restart`")
+            .detail(json!({ "db_path": db, "error": e, "pre_v1": true })),
         Err(e) => Check::fail(ID, format!("{db} is not usable — {e}"))
             .remedy(
                 "check ownership of the directory it lives in; a daemon started \
@@ -1283,6 +1294,7 @@ pub(crate) mod tests {
             daemon_socket: "/run/dira.sock".into(),
             supervision: Supervision::NotRunning,
             store_write: Err("no such file".into()),
+            store_pre_v1: false,
             device: None,
             db_path: std::path::PathBuf::from("/tmp/dira.db"),
             cloud_url: None,

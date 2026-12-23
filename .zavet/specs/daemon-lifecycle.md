@@ -8,12 +8,14 @@ date: 2026-12-23
 paths:
   - cli/dirad/src/lib.rs
   - cli/dirad/src/control.rs
+  - cli/dirad/src/refused.rs
+  - cli/core/src/store/compat.rs
   - cli/dira/src/daemon.rs
   - cli/core/src/config.rs
   - cli/core/src/instance.rs
   - cli/core/src/process.rs
   - cli/ipc/**
-decisions: [D-0008, D-0009, D-0010, D-0016, D-0019, DIRASH-0048, DIRASH-0072]
+decisions: [D-0008, D-0009, D-0010, D-0016, D-0019, DIRASH-0048, DIRASH-0072, DIRASH-0080]
 ---
 
 ## Overview
@@ -53,6 +55,12 @@ the interactive user entirely. That was a silent, total capture outage.
   store**, then opens the store, builds state, and binds the loopback HTTP hook
   ingress. Both binds precede hydration, so `Ping`/`Status` answer immediately
   and a status during warm-up reports `hydrating: true`.
+- A dira 0.x store is refused before SQLite opens it, and never changed
+  (DIRASH-0080). `dirad` then keeps the control channel but serves no store:
+  `Ping` and `DaemonInfo` answer, with the reason as `storage_warning`; hooks go
+  to the spool; everything else gets the reason as an error. It looks again
+  every 5 s and carries on with startup once the file has been moved. `dira`
+  makes the same check on its own, so it reports this with no daemon running.
 - Control-channel-before-store is load-bearing (D-0019). `Store::open` runs
   `sqlx::migrate!` and can both fail and block, and it used to run *before*
   the single-instance guard. So a duplicate daemon opened and migrated the

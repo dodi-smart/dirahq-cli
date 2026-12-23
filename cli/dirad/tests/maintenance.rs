@@ -83,3 +83,86 @@ async fn an_off_cadence_sweep_only_checkpoints() {
     assert!(!outcome.vacuumed);
     assert!(dirty, "the flag survives until a cadence sweep consumes it");
 }
+
+/// What the user sees: `dira report --all` and `--project` say the same before
+/// and after a real sweep, for overlapping sessions with a meeting across them,
+/// all older than retention (DIRASH-0082, issue #216).
+#[tokio::test]
+async fn a_sweep_changes_no_report_with_overlapping_sessions_and_an_old_meeting() {
+    use dira_core::model::{EventKind, RawEvent};
+    use dira_core::protocol::{ReportScope, Request, Response};
+    use dira_core::store::{DetectionConfidence, MeetingState, NewMeeting};
+    use time::{Duration, OffsetDateTime};
+
+    let state = test_state().await;
+    let day = dira_core::config::start_of_day(
+        OffsetDateTime::now_utc() - Duration::days(30),
+        time::UtcOffset::UTC,
+    );
+    let ten = day + Duration::hours(10);
+    // Two people-sized habits at once: prompts alternate between two sessions
+    // on two repos, every minute for an hour.
+    for i in 0..60 {
+        let (session, project) = [("a", "acme/api"), ("b", "acme/web")][i % 2];
+        let event = RawEvent {
+            id: format!("01{i:04}"),
+            at: ten + Duration::minutes(i as i64),
+            session_id: session.into(),
+            harness: dira_contract::Harness::ClaudeCode,
+            kind: EventKind::UserPrompt,
+            cwd: None,
+            project: Some(project.into()),
+            identity_email: None,
+            branch: None,
+            tool: None,
+            label: None,
+            activity: None,
+            note: None,
+            spec: None,
+            lineage: Default::default(),
+        };
+        state.store.append(&event).await.unwrap();
+    }
+    // It starts inside that hour and outlasts it.
+    let meeting = NewMeeting {
+        started_at: ten + Duration::minutes(30),
+        ended_at: ten + Duration::minutes(90),
+        state: MeetingState::Recorded,
+        source: dira_contract::MeetingSource::Device,
+        confidence: DetectionConfidence::High,
+        provider_class: dira_contract::ProviderClass::Zoom,
+        evidence: 0,
+    };
+    let id = state.store.insert_meeting(&meeting).await.unwrap();
+    state
+        .store
+        .assign_meeting(&id, Some("acme/api"))
+        .await
+        .unwrap();
+    state
+        .store
+        .meta_set(dira_core::sync::META_SYNC_CURSOR, "02")
+        .await
+        .unwrap();
+    state.store.meta_set("meeting_cursor", "100").await.unwrap();
+
+    let ask = |scope| dirad::control::dispatch(&state, Request::Report { scope });
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let project = ReportScope::Project {
+            project: "acme/api".into(),
+        };
+        for scope in [ReportScope::All, project] {
+            match ask(scope).await {
+                Response::Report(r) => seen.push(r),
+                other => panic!("{other:?}"),
+            }
+        }
+        if seen.len() == 2 {
+            let swept = dirad::maintenance_sweep(&state, 1, &mut false).await;
+            assert_eq!(swept.deleted, 60);
+        }
+    }
+    assert_eq!(seen[0].total_human_seconds, 90 * 60, "each minute once");
+    assert_eq!((&seen[2], &seen[3]), (&seen[0], &seen[1]));
+}

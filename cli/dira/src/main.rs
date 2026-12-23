@@ -1322,6 +1322,7 @@ async fn main() -> Result<()> {
             };
         }
         Command::Watch { interval } => {
+            dira_core::Store::check_compatible(&config.db_path)?;
             return tui::run(&config, std::time::Duration::from_millis(*interval)).await;
         }
         // Dispatched before `Config::load` above.
@@ -1333,7 +1334,12 @@ async fn main() -> Result<()> {
         }
         Command::Daemon { action } => {
             return match action {
-                DaemonAction::Start => daemon::start(&config).await,
+                DaemonAction::Start => {
+                    // Here and not in `daemon::start`: a restart that puts an
+                    // older dira back must be able to start its daemon.
+                    dira_core::Store::check_compatible(&config.db_path)?;
+                    daemon::start(&config).await
+                }
                 DaemonAction::Stop => daemon::stop(&config).await,
                 DaemonAction::Status { json } => {
                     // `--json`: stdout carries exactly one object. The
@@ -1346,6 +1352,7 @@ async fn main() -> Result<()> {
                         print_supervision(&config).await;
                         running
                     };
+                    daemon::warn_refused_store(&config);
                     hook_health::maybe_warn();
                     if !*json {
                         update::notice::maybe_print(&config);
@@ -1355,9 +1362,17 @@ async fn main() -> Result<()> {
                     }
                     Ok(())
                 }
-                DaemonAction::Install => daemon::install(&config).await,
+                DaemonAction::Install => {
+                    daemon::install(&config).await?;
+                    daemon::warn_refused_store(&config);
+                    Ok(())
+                }
                 DaemonAction::Uninstall => daemon::uninstall(&config).await,
-                DaemonAction::Restart => daemon::restart(&config).await,
+                DaemonAction::Restart => {
+                    daemon::restart(&config).await?;
+                    daemon::warn_refused_store(&config);
+                    Ok(())
+                }
             };
         }
         Command::Config { action } => {
@@ -1484,6 +1499,10 @@ async fn main() -> Result<()> {
         }
         _ => {}
     }
+
+    // Everything below asks the daemon. Say what is wrong with the store even
+    // when there is no daemon to ask (DIRASH-0080).
+    dira_core::Store::check_compatible(&config.db_path)?;
 
     // `status` renders with a client-side flag (summary vs detailed), so it
     // sends + renders here instead of the generic print path below.
@@ -1973,6 +1992,16 @@ async fn forward_hook(config: &Config, harness: &str, probe: bool) -> HookOutcom
     deliver_record(config, harness, probe, record).await
 }
 
+/// Does this answer mean the daemon did not take a hook the next one could?
+/// It is older than the request, older than the record (it knows no such event),
+/// or on its way out.
+fn not_taken(message: &str) -> bool {
+    client::is_daemon_too_old(message)
+        || message.starts_with("bad hook record")
+        || message.starts_with("unknown hook record version")
+        || message.contains("shutting down")
+}
+
 /// Send one normalized hook record to the daemon (`Request::IngestRecord`).
 /// It is kept in the spool when the daemon cannot take it: unreachable, busy,
 /// timed out, or too old to know the request (the swap-before-restart moment of
@@ -1995,9 +2024,7 @@ async fn deliver_record(
     match sent {
         // An older daemon that does not know the request, or one shutting down
         // (a restart): it did not take the hook, so keep it for the next one.
-        Ok(Ok(dira_core::protocol::Response::Error { message }))
-            if client::is_daemon_too_old(&message) || message.contains("shutting down") =>
-        {
+        Ok(Ok(dira_core::protocol::Response::Error { message })) if not_taken(&message) => {
             if probe {
                 return note_hook_failure(harness, probe, &message);
             }
@@ -2121,6 +2148,7 @@ async fn print_supervision(config: &Config) {
 /// deleting the db file directly — is deliberate: an emptied db with a running
 /// daemon would still show stale "active" sessions from in-memory state.
 async fn nuke(config: &Config, yes: bool) -> Result<()> {
+    dira_core::Store::check_compatible(&config.db_path)?;
     let db = config.db_path.display();
     if !yes {
         println!("This permanently deletes ALL local events and token usage from {db}.");
@@ -2158,6 +2186,22 @@ async fn nuke(config: &Config, yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Around an update the shim and the daemon can be different versions. What
+    /// a 0.15 daemon says to a record it cannot read must keep the hook.
+    #[test]
+    fn a_daemon_that_cannot_read_a_hook_has_not_taken_it() {
+        for kept in [
+            "bad hook record: unknown variant `subagent_start`, expected one of `session_start`",
+            "bad hook record: invalid type: string \"none\", expected a boolean",
+            "unknown hook record version 2",
+            "bad request: unknown variant `IngestRecord`",
+            "daemon shutting down",
+        ] {
+            assert!(not_taken(kept), "{kept}");
+        }
+        assert!(!not_taken("unknown harness: nope"));
+    }
 
     /// clap's built-in consistency audit: conflicting args, duplicate names,
     /// broken groups — anything that would panic at runtime panics here instead.

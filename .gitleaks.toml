@@ -26,3 +26,16 @@ paths = [
 description = "signing-vector sample meeting seriesKey"
 regexTarget = "match"
 regexes = ['''2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae''']
+
+# The signing vectors' test keys, by their first bytes: two secrets that count up
+# from 0 and from 64, and the public key of the second, which the generic rule
+# takes for an API key. Made in `sign_vector.rs` and published on purpose
+# (DIRASH-0077).
+[[allowlists]]
+description = "signing-vector test keys"
+regexTarget = "match"
+regexes = [
+  '''AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g''',
+  '''QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9g''',
+  '''wPSEhkmzuOZh3rHQ9TrIdvMr1Q64Eqq4ICH9pl8/FfpC''',
+]

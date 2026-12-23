@@ -26,11 +26,11 @@ areas:
 
   - name: store
     description: "Local SQLite store, its schema and stored time columns"
-    paths: [cli/core/src/store.rs, cli/core/src/stored_at.rs, cli/core/src/model.rs, cli/core/src/project.rs]
+    paths: [cli/core/src/store.rs, cli/core/src/store/, cli/core/migrations/, cli/core/src/stored_at.rs, cli/core/src/model.rs, cli/core/src/project.rs]
 
   - name: sync
     description: "Attestation sync to the cloud: batching, backoff, heartbeat"
-    paths: [cli/core/src/sync/, cli/dirad/src/sync.rs, cli/dirad/src/heartbeat.rs, cli/dirad/src/billing.rs, cli/core/src/httpclient.rs]
+    paths: [cli/core/src/sync/, cli/dirad/src/sync.rs, cli/dirad/src/heartbeat.rs, cli/dirad/src/billing.rs, cli/core/src/httpclient.rs, cli/testkit/]
 
   - name: identity
     description: "Device keys, signing, linking and keychain storage"
@@ -42,7 +42,7 @@ areas:
 
   - name: daemon
     description: "dirad lifecycle, control socket/pipe and IPC transport"
-    paths: [cli/dirad/src/lib.rs, cli/dirad/src/main.rs, cli/dirad/src/control.rs, cli/dirad/src/supervisor.rs, cli/dirad/src/state.rs, cli/dirad/src/http.rs, cli/dirad/src/logfile.rs, cli/dirad/src/jitter.rs, cli/ipc/, cli/dira/src/daemon.rs, cli/dira/src/client.rs]
+    paths: [cli/dirad/src/lib.rs, cli/dirad/src/refused.rs, cli/dirad/src/main.rs, cli/dirad/src/control.rs, cli/dirad/src/supervisor.rs, cli/dirad/src/state.rs, cli/dirad/src/http.rs, cli/dirad/src/logfile.rs, cli/dirad/src/jitter.rs, cli/ipc/, cli/dira/src/daemon.rs, cli/dira/src/client.rs]
 
   - name: commands
     description: "dira command surface, config, rendering and the TUI"

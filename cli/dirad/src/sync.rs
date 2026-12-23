@@ -2295,6 +2295,7 @@ mod tests {
 
         // A turn dated a month before anything in the event log.
         let turn = dira_core::tokens::TokenTurn {
+            request_id: None,
             id: "turn-backdated".into(),
             at: "2026-06-15T12:52:19Z".into(),
             model: "claude-opus-4-8".into(),
@@ -2369,6 +2370,7 @@ mod tests {
         );
         let state = linked_state_with_one_event(&cloud).await;
         let turn = dira_core::tokens::TokenTurn {
+            request_id: None,
             id: "turn-rejected".into(),
             at: "2026-06-15T12:52:19Z".into(),
             model: "claude-opus-4-8".into(),
@@ -2482,6 +2484,7 @@ mod tests {
     async fn seed_token_rows(state: &AppState, n: usize) {
         for i in 0..n {
             let turn = dira_core::tokens::TokenTurn {
+                request_id: None,
                 id: format!("turn-{i}"),
                 at: "2026-06-15T12:52:19Z".into(),
                 model: "claude-opus-4-8".into(),
@@ -2588,6 +2591,7 @@ mod tests {
 
         for i in 0..3 {
             let turn = dira_core::tokens::TokenTurn {
+                request_id: None,
                 id: format!("pre-nuke-{i}"),
                 at: "2026-06-15T12:52:19Z".into(),
                 model: "claude-opus-4-8".into(),
@@ -2620,6 +2624,7 @@ mod tests {
 
         // Re-capture: a fresh row that reuses rowid 1.
         let turn = dira_core::tokens::TokenTurn {
+            request_id: None,
             id: "post-nuke".into(),
             at: "2026-06-15T12:52:19Z".into(),
             model: "claude-opus-4-8".into(),

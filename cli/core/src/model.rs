@@ -57,6 +57,16 @@ pub struct RawEvent {
     pub lineage: Lineage,
 }
 
+impl RawEvent {
+    /// This event as a point on its session's agent timeline.
+    pub fn agent_sample(&self) -> crate::accounting::AgentSample {
+        crate::accounting::AgentSample {
+            at: self.at,
+            opens_span: self.kind.opens_agent_span(),
+        }
+    }
+}
+
 /// How an event relates to orchestration — ids only, never titles or tool
 /// arguments (D-0001, DIRASH-0041). Each column rolls up first-non-null per
 /// session, except `spawned`, which is per event (one child per spawn call).
@@ -162,6 +172,11 @@ pub enum EventKind {
     PostTool,
     /// The agent finished a turn and is waiting on the human.
     Stop,
+    /// A subagent began. It ends with a [`EventKind::Stop`].
+    SubagentStart,
+    /// A context compaction finished. Counted in the session's facts and never
+    /// stored as an event (DIRASH-0083).
+    Compacted,
 
     /// The working directory changed; triggers project re-resolution.
     CwdChanged,
@@ -186,7 +201,7 @@ impl EventKind {
     pub fn is_agent_activity(self) -> bool {
         matches!(
             self,
-            EventKind::PreTool | EventKind::PostTool | EventKind::Stop
+            EventKind::PreTool | EventKind::PostTool | EventKind::Stop | EventKind::SubagentStart
         )
     }
 
@@ -201,8 +216,12 @@ impl EventKind {
     /// Deliberately keyed on the *opening* event rather than on a matched
     /// `PreTool`/`PostTool` pair: a `PostToolUse` hook lost in transit must not
     /// zero the work it was closing.
+    ///
+    /// `SubagentStart` opens one too. It lands inside the call that spawned the
+    /// subagent, so if it did not, it would cut that call's span short and
+    /// replace a long first think with the idle ceiling.
     pub fn opens_agent_span(self) -> bool {
-        matches!(self, EventKind::PreTool)
+        matches!(self, EventKind::PreTool | EventKind::SubagentStart)
     }
 }
 

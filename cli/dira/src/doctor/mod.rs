@@ -195,6 +195,8 @@ pub(crate) struct Facts {
     pub supervision: crate::daemon::Supervision,
     /// Did the store open *and* accept a write? `Err` carries the message.
     pub store_write: Result<(), String>,
+    /// The store is a dira 0.x file, which this version leaves alone.
+    pub store_pre_v1: bool,
     pub device: Option<crate::device::DeviceProbe>,
     pub db_path: std::path::PathBuf,
     pub cloud_url: Option<String>,
@@ -431,6 +433,7 @@ async fn gather(config: &Config, args: &Args) -> Facts {
         current_exe: Some(crate::init::dira_exe_path()),
         endpoint: dira_ipc::elevation::EndpointAccess::probe(&config.socket_path),
         store_write,
+        store_pre_v1: matches!(&store, Err(e) if e.is_store_refusal()),
         device,
         spooled: dira_sources::spool::list(&dira_sources::spool::dir_for(&config.db_path)).len(),
         quarantined,

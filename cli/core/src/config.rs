@@ -15,6 +15,12 @@ use std::path::{Path, PathBuf};
 /// `cloud_url`, or the `DIRA_CLOUD_URL` env var, which wins).
 pub const DEFAULT_CLOUD_URL: &str = "https://app.dirahq.sh";
 
+/// The least number of days raw events are kept, whatever `retention_days`
+/// says. `dira report --week` starts at a local midnight up to eight days back
+/// (plus an hour across a clock change) and reads raw events only, because a
+/// compacted session cannot be cut at a window's edge.
+const MIN_RETENTION_DAYS: u64 = 9;
+
 /// Activation mode for the zavet knowledge module.
 ///
 /// `Auto` activates zavet per repo based on the presence of a `.zavet/`
@@ -242,8 +248,9 @@ pub struct Config {
     /// so a wider surviving gap is credited up to its ceiling instead of lost.
     pub coalesce_seconds: u64,
     /// Retention window in days. Raw events older than this AND already synced
-    /// (id ≤ sync cursor) are rolled up into `session_rollup_daily` and pruned
-    /// by the daemon's maintenance task. Un-synced or recent events are kept.
+    /// (id ≤ sync cursor) are compacted by the daemon's maintenance task, which
+    /// changes no report. Un-synced or recent events are kept, and so is
+    /// anything the `--week` report still reads ([`MIN_RETENTION_DAYS`]).
     pub retention_days: u64,
     /// Cloud ingest base URL. Defaults to the hosted cloud
     /// ([`DEFAULT_CLOUD_URL`]); point it elsewhere for local dev or self-host
@@ -579,7 +586,7 @@ impl Config {
     }
 
     pub fn retention(&self) -> time::Duration {
-        time::Duration::days(self.retention_days as i64)
+        time::Duration::days(self.retention_days.max(MIN_RETENTION_DAYS) as i64)
     }
 
     /// Fast (active) heartbeat cadence as a `Duration`, floored at 1s so a

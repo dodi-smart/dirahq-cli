@@ -49,5 +49,5 @@ windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 tempfile.workspace = true
 # `zavet::parse_guard_event` must never panic on arbitrary plugin input.
 proptest.workspace = true
-# The mock cloud and mock keychain shared with `dira`'s tests.
+# The mock cloud, mock keychain and 0.x store shared with `dira`'s tests.
 dira-testkit.workspace = true

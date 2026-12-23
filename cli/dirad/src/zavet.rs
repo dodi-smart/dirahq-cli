@@ -1816,8 +1816,8 @@ fn commit_views(
 
 /// Price an evidencing session set: for each session, de-duplicated human
 /// seconds (global opening-signal attribution over the raw event log — the
-/// same math `dira report` uses), idle-trimmed agent seconds, and token sums;
-/// compacted history joins from the daily rollup. Shared by decision and spec
+/// same math `dira report` uses), idle-trimmed agent seconds, and token sums,
+/// all over the live log plus what compaction kept. Shared by decision and spec
 /// why views.
 async fn price_sessions(
     state: &AppState,
@@ -1826,31 +1826,38 @@ async fn price_sessions(
     if session_ids.is_empty() {
         return Vec::new();
     }
-    let events = state.store.events_since(None).await.unwrap_or_default();
-    let idle = state.config.idle();
-    let human_signals: Vec<(OffsetDateTime, String)> = events
-        .iter()
-        .filter(|e| e.kind.is_human_signal())
-        .map(|e| (e.at, e.session_id.clone()))
+    let policy = state.config.agent_policy();
+    let (events, compacted) = state.store.timeline().await.unwrap_or_default();
+    let human_signals: Vec<(OffsetDateTime, String)> = compacted
+        .signals
+        .into_iter()
+        .map(|s| (s.at, s.session_id))
+        .chain(
+            events
+                .iter()
+                .filter(|e| e.kind.is_human_signal())
+                .map(|e| (e.at, e.session_id.clone())),
+        )
         .collect();
-    let human_by_session = dira_core::accounting::per_key_seconds(&human_signals, idle);
+    let human_by_session =
+        dira_core::accounting::per_key_seconds(&human_signals, state.config.idle());
 
     let mut lines = Vec::with_capacity(session_ids.len());
     for sid in session_ids {
-        let raw_human = human_by_session.get(sid).copied().unwrap_or(0);
-        let raw_agent =
-            crate::control::session_agent_evidence(&events, sid, state.config.agent_policy()).1;
-        let hist = state
+        let history = compacted.sessions.iter().find(|h| h.session_id == *sid);
+        let live: Vec<_> = events.iter().filter(|e| e.session_id == *sid).collect();
+        let agent_seconds = dira_core::store::agent_seconds(history, &live, policy).unwrap_or(0);
+        let tokens = state
             .store
-            .zavet_session_totals(sid)
+            .token_totals_for_session(sid)
             .await
             .unwrap_or_default();
         lines.push(dira_core::protocol::ZavetSessionCostView {
             session_id: sid.clone(),
-            human_seconds: raw_human + hist.rollup_human_seconds,
-            agent_seconds: raw_agent + hist.rollup_agent_seconds,
-            input_tokens: hist.input_tokens,
-            output_tokens: hist.output_tokens,
+            human_seconds: human_by_session.get(sid).copied().unwrap_or(0),
+            agent_seconds,
+            input_tokens: tokens.input,
+            output_tokens: tokens.output,
         });
     }
     lines

@@ -1,10 +1,10 @@
 ---
 title: Harness sources and hook ingestion
-version: 5
+version: 6
 origin: session
 verified: false
 confidence: high
-date: 2026-10-15
+date: 2026-12-23
 paths:
   - cli/sources/src/
   - cli/dira/src/init.rs
@@ -12,7 +12,7 @@ paths:
   - cli/dira/src/autostart.rs
   - cli/dirad/src/spool.rs
   - contract/src/lib.rs
-decisions: [D-0001, DIRASH-0041, DIRASH-0047, DIRASH-0049]
+decisions: [D-0001, DIRASH-0041, DIRASH-0047, DIRASH-0049, DIRASH-0083]
 ---
 
 ## Overview
@@ -61,6 +61,12 @@ a per-harness source in `cli/sources` normalizes the payload into the shared
   defense: grok-build can replay Claude/Cursor hook configs (compat layer),
   and those camelCase envelopes simply normalize to `None` in the other
   sources.
+- Claude Code reports twelve events. `StopFailure` is a stop,
+  `PostToolUseFailure` ends its tool call, `SubagentStart` opens a span that
+  the subagent's `SubagentStop` ends, and `PostCompact` is only counted. None of
+  their error text, messages, summaries or tool input is read. A Claude Code
+  older than 2.1.101 is wired with the first eight, because it ignored a whole
+  settings file over one unknown event name (DIRASH-0083).
 - `dira init grok` writes a dedicated `~/.grok/hooks/dira.json` (grok-build
   merges every `*.json` in `~/.grok/hooks/`; user scope is always trusted,
   project scope would prompt for folder trust). Grok's envelope is camelCase

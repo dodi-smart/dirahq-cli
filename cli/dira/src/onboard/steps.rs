@@ -138,6 +138,10 @@ pub(crate) async fn daemon(
     opts: &Options,
     ui: &mut dyn Ui,
 ) -> StepOutcome {
+    // Installed or not, the daemon captures nothing until this is dealt with.
+    if let Err(e) = dira_core::Store::check_compatible(&config.db_path) {
+        return StepOutcome::Failed(e.to_string());
+    }
     if opts.no_service {
         return StepOutcome::Skipped("--no-service".into());
     }

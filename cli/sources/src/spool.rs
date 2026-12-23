@@ -195,6 +195,17 @@ pub fn trim(files: &mut Vec<PathBuf>, max: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hooks a 0.15 shim left in the spool replay into the 1.0 store, and a
+    /// 0.15 daemon still running can take what a 1.0 shim sends it.
+    #[test]
+    fn the_record_format_is_the_one_0_15_wrote() {
+        let written = r#"{"v":1,"harness":"claude","observed_at":"2026-12-23T10:00:00Z","event":{"session_id":"s","kind":"session_start","cwd":"/w","tool":null,"transcript_path":null,"source":"compact","reason":null,"hints":{"host_session":null,"evidence":[],"spawned":null},"facts":{"lines_added":0,"lines_removed":0,"compaction":true}},"id":"01ABC"}"#;
+        let record: Record = serde_json::from_str(written).unwrap();
+        assert_eq!(record.v, VERSION);
+        assert!(record.event.facts.compaction);
+        assert_eq!(serde_json::to_string(&record).unwrap(), written);
+    }
     use dira_core::model::EventKind;
 
     fn event(session: &str) -> Normalized {

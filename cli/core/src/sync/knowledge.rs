@@ -4,7 +4,7 @@
 //! signing, and transport.
 //!
 //! Cursors are per-table because the tables move differently: decisions and
-//! specs are upserted (their `touched_seq` watermark, migration 0004),
+//! specs are upserted (their `touched_seq` watermark),
 //! trailers are insert-only (rowid), guard events are ULID-keyed (id). All
 //! four blank together on a `dataEpoch` change, on `nuke`, and on
 //! `dira device resync` — wipe-and-resync reproduces cloud state because the

@@ -23,8 +23,7 @@ const FORMAT: &[time::format_description::BorrowedFormatItem<'static>] = time::m
 );
 
 /// An instant bound to, or read from, a store time column in the canonical
-/// fixed-width UTC form. Decoding accepts any RFC 3339 text, so rows written
-/// before the canonical form still read.
+/// fixed-width UTC form. Decoding accepts any RFC 3339 text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoredAt(pub OffsetDateTime);
 

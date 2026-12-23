@@ -124,7 +124,8 @@ pub enum OnUnparseable {
     Refuse,
 }
 
-/// Claude Code events we hook and whether they need a tool matcher.
+/// Claude Code events we hook and whether they need a tool matcher. Not every
+/// Claude Code can be given all of them: see [`claude_code_events`].
 pub(crate) const CLAUDE_EVENTS: &[(&str, bool)] = &[
     ("SessionStart", false),
     ("SessionEnd", false),
@@ -134,7 +135,83 @@ pub(crate) const CLAUDE_EVENTS: &[(&str, bool)] = &[
     ("Notification", false),
     ("PreToolUse", true),
     ("PostToolUse", true),
+    ("PostToolUseFailure", true),
+    ("StopFailure", false),
+    ("SubagentStart", false),
+    ("PostCompact", false),
 ];
+
+/// The part of [`CLAUDE_EVENTS`] every Claude Code knows. The rest came later.
+const CLAUDE_BASE_EVENTS: &[(&str, bool)] = CLAUDE_EVENTS.split_at(8).0;
+
+/// The first Claude Code that skips a hook event it does not know. Before it,
+/// one unknown name in `settings.json` made it ignore the whole file: every
+/// hook, and the user's permissions with them.
+const CLAUDE_TOLERANT: semver::Version = semver::Version::new(2, 1, 101);
+
+/// The events to wire for the Claude Code installed here (DIRASH-0083). One too
+/// old for the newer events gets the others, and so does one that will not say
+/// its version. With no `claude` on `PATH` (the desktop app alone) it is taken to
+/// be current, because Claude Code updates itself.
+///
+/// Runs `claude --version` once per process, so never on a hook's path or in a
+/// detection pass that promises to run nothing.
+pub(crate) fn claude_code_events() -> &'static [(&'static str, bool)] {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let old = *OLD.get_or_init(|| {
+        crate::which::on_path("claude")
+            .is_some_and(|exe| version_line(&exe).is_none_or(|line| rejects_unknown_events(&line)))
+    });
+    if old {
+        CLAUDE_BASE_EVENTS
+    } else {
+        CLAUDE_EVENTS
+    }
+}
+
+/// What everyone who uses a committed `.claude/settings.json` needs to know
+/// once it holds the newer events.
+pub(crate) fn committed_claude_note() -> String {
+    format!(
+        "note: .claude/settings.json now needs Claude Code {CLAUDE_TOLERANT} or newer for \
+         everyone who works in this repo; an older one ignores the whole file."
+    )
+}
+
+/// The first line of `<exe> --version`, or `None` if it says nothing within
+/// three seconds: a wrapper that hangs must not hang `dira doctor`.
+fn version_line(exe: &Path) -> Option<String> {
+    let mut child = std::process::Command::new(exe)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // One line, not the end of the stream: a process the wrapper left behind can
+    // hold the pipe open long after the answer.
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut line);
+        let _ = tx.send(read.ok().filter(|n| *n > 0).map(|_| line));
+    });
+    let line = rx.recv_timeout(std::time::Duration::from_secs(3));
+    let _ = child.kill();
+    let _ = child.wait();
+    line.ok().flatten()
+}
+
+/// Does `claude --version` output (`2.1.357 (Claude Code)`) name a version from
+/// before [`CLAUDE_TOLERANT`], or none at all?
+fn rejects_unknown_events(version: &str) -> bool {
+    version
+        .split_whitespace()
+        .next()
+        .and_then(|v| semver::Version::parse(v).ok())
+        .is_none_or(|v| v < CLAUDE_TOLERANT)
+}
 
 /// Gemini CLI events we hook and whether they need a tool matcher. Gemini's
 /// lifecycle names differ from Claude's (`BeforeAgent`/`AfterAgent`/`BeforeTool`/
@@ -239,6 +316,7 @@ pub fn run(global: bool, print_only: bool, on_unparseable: OnUnparseable) -> Res
         PathBuf::from(".claude/settings.json")
     };
     let mut note = None;
+    let mut short = false;
     let wired = apply_json_settings(
         path,
         print_only,
@@ -246,9 +324,11 @@ pub fn run(global: bool, print_only: bool, on_unparseable: OnUnparseable) -> Res
         "Claude Code",
         &command,
         |s| {
+            let events = claude_code_events();
+            short = events.len() < CLAUDE_EVENTS.len();
             let added = inject_nested_hooks(
                 s,
-                CLAUDE_EVENTS,
+                events,
                 "*",
                 &HookWrite {
                     command_for: &|_| command.clone(),
@@ -264,6 +344,17 @@ pub fn run(global: bool, print_only: bool, on_unparseable: OnUnparseable) -> Res
             added
         },
     )?;
+    if !short && !global && wired.events_added > 0 {
+        note.get_or_insert_with(committed_claude_note);
+    }
+    if short {
+        note.get_or_insert_with(|| {
+            format!(
+                "note: this Claude Code is older than {CLAUDE_TOLERANT}, or did not say its version, so some hooks were \
+                 left out. Update it and run `dira init` again."
+            )
+        });
+    }
     Ok(Wired { note, ..wired })
 }
 
@@ -1691,6 +1782,73 @@ mod reader_tests {
         let foreign =
             json!({ "hooks": { "Stop": [ { "hooks": [ { "command": "make lint" } ] } ] } });
         assert!(dira_hook_commands(&foreign).is_empty());
+    }
+
+    /// Before 2.1.101 one unknown event name cost the user their whole settings
+    /// file, so those versions must never be given the newer events.
+    #[test]
+    fn a_claude_code_not_known_to_be_new_enough_goes_without_the_newer_events() {
+        for old in ["2.1.100 (Claude Code)", "2.0.43 (Claude Code)", "1.0.9"] {
+            assert!(rejects_unknown_events(old), "{old}");
+        }
+        for fine in ["2.1.101 (Claude Code)", "2.1.357 (Claude Code)", "3.0.0"] {
+            assert!(!rejects_unknown_events(fine), "{fine}");
+        }
+        for unknown in ["", "claude: command not found", "2.1"] {
+            assert!(rejects_unknown_events(unknown), "{unknown:?}");
+        }
+        let kept = CLAUDE_BASE_EVENTS;
+        assert_eq!(kept.last(), Some(&("PostToolUse", true)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_claude_that_hangs_is_given_up_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let good = script("good", "echo '2.1.90 (Claude Code)'");
+        assert_eq!(
+            version_line(&good).as_deref(),
+            Some("2.1.90 (Claude Code)\n")
+        );
+        let started = std::time::Instant::now();
+        // It answers and exits, but what it started keeps its stdout open.
+        let leaves_one = script("wrapper", "sleep 30 &\necho 2.1.357");
+        assert_eq!(version_line(&leaves_one).as_deref(), Some("2.1.357\n"));
+        assert_eq!(version_line(&script("stuck", "exec sleep 30")), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// Re-running `dira init` over an 0.15 wiring adds the newer events, names
+    /// them as missing until then, and leaves the rest as it was.
+    #[test]
+    fn an_existing_wiring_gains_only_the_newer_events() {
+        let kept = CLAUDE_BASE_EVENTS;
+        let mut s = json!({ "permissions": { "allow": ["Bash(ls)"] } });
+        inject_constant_nested(&mut s, CMD, LEGACY, kept, "*");
+        let before = s.clone();
+        assert_eq!(
+            missing_hooks(&s, &claude_events(), "claude"),
+            [
+                "PostToolUseFailure",
+                "StopFailure",
+                "SubagentStart",
+                "PostCompact"
+            ]
+        );
+        let added = inject_constant_nested(&mut s, CMD, LEGACY, CLAUDE_EVENTS, "*");
+        assert_eq!(added, CLAUDE_EVENTS.len() - kept.len());
+        assert_eq!(s["permissions"], before["permissions"]);
+        for (event, _) in kept {
+            assert_eq!(s["hooks"][event], before["hooks"][event], "{event}");
+        }
+        assert_eq!(s["hooks"]["PostToolUseFailure"][0]["matcher"], "*");
     }
 
     #[test]

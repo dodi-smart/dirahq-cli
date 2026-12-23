@@ -40,6 +40,10 @@ this machine's absolute path. Each command first checks that the script exists
 from one that has it (as claude-code-action does on pull requests) and never
 blocks the prompt.
 
+The committed `.claude/settings.json` needs Claude Code 2.1.101 or newer for
+everyone who works in the repo. Older versions ignore a whole settings file when
+it names a hook event they do not know.
+
 On your laptop the same files are harmless: `bootstrap.sh` detects it is not
 in a cloud runtime and skips straight to forwarding, and `hook.sh` silently
 drops events on machines with no dira installed. One committed config, correct

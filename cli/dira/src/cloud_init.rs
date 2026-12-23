@@ -32,8 +32,8 @@
 //! clobbering non-dira ones, the same posture as `dira init`.
 
 use crate::init::{
-    apply_json_settings, content_is_current, inject_flat_hooks, inject_nested_hooks, HookWrite,
-    OnUnparseable, Wired, CLAUDE_EVENTS, CURSOR_EVENTS,
+    apply_json_settings, committed_claude_note, content_is_current, inject_flat_hooks,
+    inject_nested_hooks, HookWrite, OnUnparseable, Wired, CLAUDE_EVENTS, CURSOR_EVENTS,
 };
 use crate::update;
 use anyhow::{bail, Context, Result};
@@ -347,6 +347,9 @@ pub(crate) async fn apply(root: &Path, req: &ApplyRequest<'_>) -> Result<Applied
             "cursor" => wire_cursor(root, false, req.on_unparseable)?,
             other => bail!("unknown cloud harness '{other}'"),
         });
+        if *id == "claude" && wired.last().is_some_and(|w: &Wired| w.events_added > 0) {
+            warnings.push(committed_claude_note());
+        }
     }
 
     let mut committed_paths = vec![
@@ -909,6 +912,7 @@ fn wire_claude(root: &Path, print_only: bool, on_unparseable: OnUnparseable) -> 
         "Claude Code (cloud)",
         &shown,
         |s| {
+            // Every event, whatever is installed here: this file is for others.
             inject_nested_hooks(
                 s,
                 CLAUDE_EVENTS,

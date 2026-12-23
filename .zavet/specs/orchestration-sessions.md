@@ -1,22 +1,22 @@
 ---
 title: Orchestration sessions and runs
-version: 6
+version: 7
 origin: session
 verified: false
 confidence: high
-date: 2026-10-27
+date: 2026-12-23
 paths:
   - cli/core/src/orchestration.rs
   - cli/core/src/runs.rs
   - cli/core/src/report.rs
-  - cli/core/migrations/0007_orchestration.sql
+  - cli/core/src/store/history.rs
   - cli/sources/src/claude_code.rs
   - cli/dirad/src/writer.rs
   - cli/dira/src/session_titles.rs
   - cli/dirad/src/state.rs
   - cli/dirad/src/control.rs
   - cli/dira/src/format.rs
-decisions: [D-0001, DIRASH-0027, DIRASH-0041, DIRASH-0042, DIRASH-0044]
+decisions: [D-0001, DIRASH-0027, DIRASH-0041, DIRASH-0042, DIRASH-0044, DIRASH-0082]
 ---
 
 ## Overview
@@ -83,7 +83,9 @@ links their children, and shows the whole thing as one run.
 ## Interfaces & data
 
 - Events gain `host_session`, `workspace` (16-hex FNV-1a digest of the path
-  below the scratch root), `spawned` and `parent_session` (migration 0007).
+  below the scratch root), `spawned` and `parent_session`. Compaction keeps
+  the evidence behind the orchestrator verdict in `session_history`, so a
+  session is judged by its whole life (DIRASH-0082).
 - `SessionView` gains `orchestrator`, `parent_session` and `repos`, all
   defaulted so an older daemon degrades to the flat view.
 - `SessionView` also carries `branch` (the ended rollup's `SessionBranch`

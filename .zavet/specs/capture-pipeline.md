@@ -1,10 +1,10 @@
 ---
 title: Zavet capture pipeline
-version: 11
+version: 12
 origin: session
 verified: false
 confidence: high
-date: 2026-12-22
+date: 2026-12-23
 paths:
   - cli/dirad/src/capture.rs
   - cli/dirad/src/zavet.rs
@@ -12,7 +12,7 @@ paths:
   - cli/core/src/project.rs
   - cli/core/src/zavet_specs.rs
   - cli/dirad/src/zavet_sources.rs
-decisions: [D-0001, DIRASH-0025, DIRASH-0026, DIRASH-0027, DIRASH-0028, DIRASH-0032, DIRASH-0039, DIRASH-0040, DIRASH-0046]
+decisions: [D-0001, DIRASH-0025, DIRASH-0026, DIRASH-0027, DIRASH-0028, DIRASH-0032, DIRASH-0039, DIRASH-0040, DIRASH-0046, DIRASH-0081]
 ---
 
 ## Overview
@@ -221,9 +221,9 @@ commit poll. No filesystem watcher, no extra daemon.
   overridden, first/updated/removed timestamps). `kind` and `state` are the
   closed `RuleSourceKind` / `RuleSourceState` words, `other` for anything
   unknown. `dira zavet status` lists the rows still listed.
-- Storage: `zavet_decisions`/`zavet_guards` (0002), `zavet_specs`/
-  `zavet_spec_paths`/`zavet_spec_decisions` (0003), `zavet_checks` +
-  `zavet_decisions.corrected_by` (0005), `zavet_decisions.links` (0012, every
+- Storage: `zavet_decisions`/`zavet_guards`, `zavet_specs`/
+  `zavet_spec_paths`/`zavet_spec_decisions`, `zavet_checks` +
+  `zavet_decisions.corrected_by`, `zavet_decisions.links` (every
   lineage pointer as JSON, DIRASH-0071), `zavet_trailers` keyed `(sha, seq)`.
   `zavet_checks` keys a check to either subject (`subject_kind` +
   `subject_key`) rather than splitting into two tables. The columns and

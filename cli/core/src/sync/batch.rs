@@ -406,7 +406,7 @@ fn chunk_ranges(events: &[RawEvent], idle: Duration, min_chunk: usize) -> Vec<(u
 /// than the event chunks can carry gets extra artifact-/token-only chunks appended
 /// after the last event chunk, so the whole backlog still drains within ONE flush
 /// instead of one cap-sized slice per backstop tick. That matters most right after
-/// an upgrade, when the token cursor is unset and the entire local history is
+/// a cursor reset, when the token cursor is unset and the entire local history is
 /// outstanding.
 #[allow(clippy::too_many_arguments)]
 pub fn build_chunked_batches(
@@ -871,10 +871,7 @@ fn build_sessions(
             });
         entry.lineage.observe(e);
         entry.stats.observe(e);
-        entry.event_times.push(crate::accounting::AgentSample {
-            at: e.at,
-            opens_span: e.kind.opens_agent_span(),
-        });
+        entry.event_times.push(e.agent_sample());
         entry.branch.observe(e);
         if e.at < entry.first {
             entry.first = e.at;
@@ -1215,6 +1212,7 @@ pub(crate) fn fmt(t: OffsetDateTime) -> String {
 /// turns don't need to reach into [`crate::tokens`] directly.
 pub fn est_cost(model: &str, input: u64, output: u64, cache_read: u64, cache_create: u64) -> f64 {
     let turn = tokens::TokenTurn {
+        request_id: None,
         id: String::new(),
         at: String::new(),
         model: model.to_string(),

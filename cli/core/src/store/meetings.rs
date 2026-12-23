@@ -1,4 +1,4 @@
-//! Local meeting spans (migration 0011, DIRASH-0060).
+//! Local meeting spans (DIRASH-0060).
 //!
 //! The daemon's detector writes what the tracker emits; the person confirms,
 //! dismisses or assigns through `dira meetings`. Every write bumps `version`

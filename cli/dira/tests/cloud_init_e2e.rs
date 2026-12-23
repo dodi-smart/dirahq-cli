@@ -350,6 +350,10 @@ async fn dira_init_over_a_cloud_init_repo_adds_nothing_and_global_still_writes()
         "Notification",
         "PreToolUse",
         "PostToolUse",
+        "PostToolUseFailure",
+        "StopFailure",
+        "SubagentStart",
+        "PostCompact",
     ] {
         let groups = settings["hooks"][event].as_array().unwrap_or_else(|| {
             panic!("{event} must still be wired: {after}");

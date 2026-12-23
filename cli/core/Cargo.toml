@@ -46,6 +46,8 @@ webpki-roots.workspace = true
 keyring-core.workspace = true
 
 [dev-dependencies]
+# A dira 0.x store to refuse.
+dira-testkit.workspace = true
 # `figment::Jail` (env-isolated config tests) is gated behind its `test` feature.
 figment = { workspace = true, features = ["test"] }
 proptest.workspace = true

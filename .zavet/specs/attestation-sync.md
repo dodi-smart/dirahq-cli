@@ -1,20 +1,21 @@
 ---
 title: Attestation sync and session rollups
-version: 13
+version: 14
 origin: session
 verified: false
 confidence: high
-date: 2026-11-10
+date: 2026-12-23
 paths:
   - cli/core/src/sync/batch.rs
   - cli/core/src/store.rs
+  - cli/core/src/store/history.rs
   - cli/core/src/stored_at.rs
   - cli/dirad/src/sync.rs
   - cli/dirad/src/state.rs
   - cli/dirad/src/writer.rs
   - cli/dirad/src/chain.rs
   - cli/core/src/tokens.rs
-decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0041, DIRASH-0042, DIRASH-0043, DIRASH-0045, DIRASH-0046, DIRASH-0049, DIRASH-0052, DIRASH-0062, DIRASH-0063, DIRASH-0067]
+decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0041, DIRASH-0042, DIRASH-0043, DIRASH-0045, DIRASH-0046, DIRASH-0049, DIRASH-0052, DIRASH-0062, DIRASH-0063, DIRASH-0067, DIRASH-0081, DIRASH-0082, DIRASH-0083, DIRASH-0084]
 ---
 
 ## Overview
@@ -46,8 +47,9 @@ single flush window (issue #40).
   - **zstd.** Ingest bodies are zstd only when the last `/api/v1/meta` listed
     it in `acceptEncodings`.
   - **Claude Code session facts.** The writer records lines added/removed,
-    compactions and touched-file path hashes per session at capture time,
-    before coalescing (`session_facts`, `session_paths`, migration 0010). Sync
+    compactions (once each, though announced twice, DIRASH-0083) and
+    touched-file path hashes per session at capture time,
+    before coalescing (`session_facts`, `session_paths`). Sync
     adds them to Claude Code rollups.
   - **Day rollups.** Each acknowledged batch is recorded per UTC day and repo
     in the `day_*` tables, keyed by wire id so re-sends replace themselves.
@@ -121,27 +123,21 @@ single flush window (issue #40).
   session. Best-effort: compaction prunes events that are both synced and
   past retention, so a session outliving retention rolls up from what
   remains (still a superset of the tail window).
-- Compaction (`Store::compact`) rolls synced events past retention into
-  `session_rollup_daily`, one row per UTC day and session, and deletes them.
-  It compacts whole UTC days only. The cutoff is aligned down to its UTC
-  midnight, and further down to the midnight of the oldest unsynced event's
-  day, so one bound serves both the selection and the delete. Reports add a
-  day's rollup rows to that day's raw events, so a day left part rollup and
-  part raw put one session in both. A mid-day cutoff now leaves that whole
-  day raw until the next sweep after its midnight.
-- A rollup row carries its day's `input_tokens`, `output_tokens` and
-  `est_cost`, summed from `token_usage` for the same session and UTC day
-  (`at` in `[day, day + 1)`, bound through `StoredAt`). Compaction keeps the
-  `token_usage` rows, which ride their own cursor (D-0018), so each pass
-  recomputes the sums and keeps them with `MAX`. Time and prompts still add
-  up across passes. Before this, every rollup row had zero tokens. A reader
-  that sums both tables counts a rollup's tokens only for a day with no
-  `token_usage` rows left for that session (`Store::zavet_session_totals`).
-- Rollup rows written before that are filled once at `Store::open`, after the
-  time-column rewrite, from whatever `token_usage` still holds for their day.
-  It is gated by the `meta` key `rollup_tokens_backfill_v1` in one
-  `BEGIN IMMEDIATE` transaction and only touches rows whose three token
-  columns are all zero.
+- Compaction (`Store::compact`) deletes synced events past retention and never
+  changes a report (DIRASH-0082). It keeps each human signal in
+  `human_signals` and one `session_history` row per session: agent seconds, the
+  last event, the first repo and the orchestration evidence.
+  `report::build_merged` counts human time over the kept and the live signals
+  together and continues each session's agent time from its history.
+- Compaction takes whole UTC days. The cutoff is aligned down to its midnight,
+  and further down to the day of the oldest unsynced event, so the compacted
+  part is always the log up to one instant, recorded in `meta` as
+  `compacted_before`. Retention is at least 9 days whatever `retention_days`
+  says, so `--today` and `--week` read raw events only.
+- `token_usage` rows are never compacted. One row is one API request
+  (DIRASH-0084): the lines a transcript repeats a request's usage on are
+  merged, within a read and across reads. A row whose counts grew after it was
+  sent moves to the end of the rowid order and is sent again under its id.
 - "Ended" is decided from the window slice ONLY, never from history: a live
   session's history can carry stale `SessionEnd`s (Claude Code emits one on
   compaction), and a history-derived end would fabricate a false terminal
@@ -228,7 +224,7 @@ single flush window (issue #40).
   names an existing `~/.claude/scheduled-tasks/<slug>/` directory, never prompt
   text (DIRASH-0046, an exception to D-0001 for that identifier). Both fold
   first-non-null per session through `SessionLineage`, are stamped on events
-  (`events.trigger`, `events.trigger_name`, migration 0009) and are never
+  (`events.trigger`, `events.trigger_name`) and are never
   retracted: absent means "not triggered or unknown" and a later rollup that
   omits them clears nothing. A trigger seen by the live registry counts as a
   lineage change, so a partial ships it. `LINEAGE_RULES_VERSION` is unchanged:
@@ -296,11 +292,10 @@ single flush window (issue #40).
   (DIRASH-0043). Every `ORDER BY at` and every `at` bound (hydrate replay,
   sync seeds, the compaction cutoff, token report totals) depends on this.
   Binds go through `StoredAt`/`RawAt` only. Reads for the wire go through
-  `display_at`, so the wire keeps plain RFC 3339. Rows written before this
-  are rewritten once at `Store::open`.
+  `display_at`, so the wire keeps plain RFC 3339.
 
 ## Open Questions
 
 - Sessions that outlive retention lose pre-retention prompts from the
-  terminal rollup; `session_rollup_daily` retains the counts locally and
-  could backfill them if this ever matters in practice.
+  terminal rollup. `human_signals` still holds them and could backfill the
+  count if this ever matters in practice.

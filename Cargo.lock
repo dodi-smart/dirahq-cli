@@ -1198,6 +1198,7 @@ dependencies = [
  "base64 0.23.1",
  "criterion",
  "dira-contract",
+ "dira-testkit",
  "directories",
  "ed25519-dalek",
  "figment",
@@ -1282,6 +1283,7 @@ dependencies = [
  "axum",
  "keyring",
  "keyring-core",
+ "sqlx",
  "tokio",
 ]
 

@@ -14,6 +14,7 @@ use dira_contract::Harness;
 use dira_core::model::{EventKind, Lineage, RawEvent};
 use dira_core::orchestration;
 use dira_core::project::{self, Resolved};
+use dira_core::store::Compaction;
 use futures_util::FutureExt as _;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
@@ -250,7 +251,11 @@ async fn process_message(
                     &norm.session_id,
                     f.lines_added,
                     f.lines_removed,
-                    f.compaction,
+                    match (f.compaction, norm.kind) {
+                        (false, _) => Compaction::None,
+                        (true, EventKind::Compacted) => Compaction::Ended,
+                        (true, _) => Compaction::Resumed,
+                    },
                     f.path_hash.as_deref(),
                 )
                 .await
@@ -258,6 +263,11 @@ async fn process_message(
                 tracing::debug!("recording session facts failed: {e}");
             }
         }
+    }
+    // A finished compaction is a count, not a point on the timeline.
+    if matches!(&msg, EventMsg::Hook { norm, .. } if norm.kind == EventKind::Compacted) {
+        state.progress.mark_writer();
+        return;
     }
     let (mut ev, repo_dir) = match msg {
         EventMsg::Raw(ev) => {

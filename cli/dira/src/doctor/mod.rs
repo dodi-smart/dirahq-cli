@@ -154,6 +154,7 @@ pub(crate) const CHECK_IDS: &[&str] = &[
     "cloud.reachability",
     "cloud.bootstrap",
     "zavet.spec_sources",
+    "otel.receiver",
     // Opt-in: only ever emitted with `--probe`, because it spawns a child
     // process and writes+deletes a row. Keeping the default side-effect-free
     // is what makes `dira doctor` safe to run from install.sh and CI.
@@ -230,6 +231,7 @@ pub(crate) struct Facts {
     pub quarantined: usize,
     /// Records the cloud took and could not store (`sync::gaps`).
     pub records_missing: u64,
+    pub otel: checks::OtelFacts,
 }
 
 /// Everything the three `update.*` checks judge, gathered up front like the rest.
@@ -421,6 +423,7 @@ async fn gather(config: &Config, args: &Args) -> Facts {
         meta_probe,
     };
 
+    let daemon_up = daemon.info.is_some();
     Facts {
         cwd: cwd.map(|d| d.display().to_string()),
         project,
@@ -449,6 +452,7 @@ async fn gather(config: &Config, args: &Args) -> Facts {
         spooled: dira_sources::spool::list(&dira_sources::spool::dir_for(&config.db_path)).len(),
         quarantined,
         records_missing,
+        otel: checks::gather_otel(config, daemon_up).await,
     }
 }
 
@@ -567,6 +571,7 @@ pub(crate) fn run_checks(f: &Facts, args: &Args) -> Vec<Check> {
     push(checks::cloud_reachability(&f.cloud, f.cloud_url.as_deref()));
     push(checks::cloud_bootstrap(&f.cloud));
     push(checks::zavet_spec_sources(&f.spec_sources));
+    push(checks::otel_receiver(&f.otel));
 
     out
 }

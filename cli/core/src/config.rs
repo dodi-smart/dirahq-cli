@@ -344,6 +344,9 @@ pub struct Config {
     /// Passive-update-check knobs (`[update]` table; see [`UpdateKnobs`]).
     #[serde(default)]
     pub update: UpdateKnobs,
+    /// Harness telemetry: received only when the user turned it on.
+    #[serde(default)]
+    pub otel: crate::otel::config::OtelKnobs,
 }
 
 /// Where the control socket lives by default.
@@ -465,6 +468,7 @@ impl Default for Config {
             modules: Modules::default(),
             sync: SyncKnobs::default(),
             update: UpdateKnobs::default(),
+            otel: Default::default(),
         }
     }
 }

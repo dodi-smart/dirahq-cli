@@ -505,7 +505,7 @@ fn normalize_exe_path(path: String) -> String {
 /// contains whitespace (e.g. `/Users/John Doe/.local/bin/dira`). This was
 /// broken on every platform before (not just Windows) — fixed once here for
 /// every call site that builds a hook command string.
-fn quote_if_needed(path: &str) -> String {
+pub(crate) fn quote_if_needed(path: &str) -> String {
     if path.chars().any(char::is_whitespace) {
         format!("\"{path}\"")
     } else {
@@ -1211,11 +1211,17 @@ pub async fn run_opencode(config: &Config, print_only: bool) -> Result<Wired> {
 /// Resolve the daemon's HTTP bearer the same way `dirad` does: `DIRA_BEARER`
 /// env, else the value stored in the daemon's `meta` table. Errors if neither is
 /// available (the daemon hasn't been started yet to mint one).
-async fn resolve_bearer(config: &Config) -> Result<String> {
+pub(crate) async fn resolve_bearer(config: &Config) -> Result<String> {
     if let Ok(env) = std::env::var("DIRA_BEARER") {
         if !env.is_empty() {
             return Ok(env);
         }
+    }
+    let none_yet = "no bearer token yet — run `dira daemon start` once (it mints one), \
+                    or set DIRA_BEARER, then run this again";
+    // `open` would create the store, and a missing one holds no token.
+    if !config.db_path.exists() {
+        bail!(none_yet);
     }
     let store = Store::open(&config.db_path)
         .await
@@ -1226,10 +1232,7 @@ async fn resolve_bearer(config: &Config) -> Result<String> {
         .ok()
         .flatten()
         .filter(|s| !s.is_empty())
-        .context(
-            "no bearer token yet — run `dira daemon start` once (it mints one), \
-             or set DIRA_BEARER, then re-run `dira init opencode`",
-        )
+        .context(none_yet)
 }
 
 /// The `timeout_for` field of [`HookWrite`], named so clippy's

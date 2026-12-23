@@ -69,3 +69,6 @@ agent context at session start. Keep it short and non-negotiable.
 - Sign and verify only through `dira_core::signing`, both halves, under the
   purpose's own context. Never hold a lock across a keychain call. See
   DIRASH-0077 and DIRASH-0086.
+- Harness telemetry is reduced by the allowlist in `otel::decode::KEPT` before it
+  is stored, never goes to the cloud, and is never written to disk or logged
+  unreduced. Never deduplicate it by `request_id`. See DIRASH-0090/0092/0094.

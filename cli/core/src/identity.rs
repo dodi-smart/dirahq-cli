@@ -490,6 +490,56 @@ async fn keychain_delete(account: &'static str) -> Result<(), keyring::Error> {
     in_keychain(move || keychain_entry(account)?.delete_credential()).await
 }
 
+/// Store a secret other than the device key (a forward target's headers) under
+/// `account`: the keychain first, this device's store when that is not possible,
+/// by the same rules as [`persist_secret`]. `Ok(true)` = it is in the keychain.
+pub async fn named_secret_set(store: &Store, account: &str, secret: &str) -> Result<bool, Error> {
+    let fallback = named_secret_meta(account);
+    let (name, value) = (account.to_string(), secret.to_string());
+    if !env_identity()
+        && in_keychain(move || keychain_entry(&name)?.set_password(&value))
+            .await
+            .is_ok()
+    {
+        store.meta_delete_prefix(&fallback).await?;
+        return Ok(true);
+    }
+    store.meta_set(&fallback, secret).await?;
+    Ok(false)
+}
+
+/// Read what [`named_secret_set`] stored.
+pub async fn named_secret_get(store: &Store, account: &str) -> Result<Option<String>, Error> {
+    // The store first: it only holds one when the keychain could not.
+    if let Some(s) = store.meta_get(&named_secret_meta(account)).await? {
+        return Ok(Some(s));
+    }
+    if env_identity() {
+        return Ok(None);
+    }
+    let name = account.to_string();
+    Ok(in_keychain(move || keychain_entry(&name)?.get_password())
+        .await
+        .ok())
+}
+
+/// Remove it from both places.
+pub async fn named_secret_delete(store: &Store, account: &str) -> Result<(), Error> {
+    if !env_identity() {
+        let name = account.to_string();
+        let _ = in_keychain(move || keychain_entry(&name)?.delete_credential()).await;
+    }
+    store
+        .meta_delete_prefix(&named_secret_meta(account))
+        .await
+        .map(|_| ())
+}
+
+/// The trailing `;` keeps one account from being a prefix of another.
+fn named_secret_meta(account: &str) -> String {
+    format!("secret:{account};")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1010,6 +1060,41 @@ mod tests {
         assert_eq!(
             store.meta_get(META_PUBKEY).await.unwrap().as_deref(),
             Some(key.public_base64().as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_named_secret_is_in_the_keychain_and_not_in_the_store() {
+        let _guard = env_lock().await;
+        use_mock_keychain();
+        let store = Store::open_in_memory().await.unwrap();
+        assert!(named_secret_set(&store, "otel-target:a", "k1")
+            .await
+            .unwrap());
+        assert_eq!(store.meta_get("secret:otel-target:a;").await.unwrap(), None);
+        let get = |a: &'static str| named_secret_get(&store, a);
+        assert_eq!(get("otel-target:a").await.unwrap().as_deref(), Some("k1"));
+        assert_eq!(get("otel-target:ab").await.unwrap(), None);
+        named_secret_delete(&store, "otel-target:a").await.unwrap();
+        assert_eq!(get("otel-target:a").await.unwrap(), None);
+
+        // A test identity keeps the machine's keychain out of it.
+        let _clear = ClearEnvSecret;
+        std::env::set_var(ENV_DEVICE_SECRET, "x");
+        assert!(!named_secret_set(&store, "otel-target:a", "k2")
+            .await
+            .unwrap());
+        assert!(keychain_get("otel-target:a").await.is_none());
+        named_secret_set(&store, "otel-target:ab", "k3")
+            .await
+            .unwrap();
+        named_secret_delete(&store, "otel-target:a").await.unwrap();
+        assert_eq!(
+            named_secret_get(&store, "otel-target:ab")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("k3")
         );
     }
 }

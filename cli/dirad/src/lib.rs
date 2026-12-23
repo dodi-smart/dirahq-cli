@@ -32,6 +32,7 @@ pub mod knowledge_sync;
 pub mod logfile;
 pub mod meeting_sync;
 pub mod meetings;
+pub mod otel;
 pub mod probe;
 pub mod quarantine;
 mod refused;
@@ -118,7 +119,9 @@ pub async fn build_state(
         .build()
         .map_err(|e| anyhow::anyhow!("failed to build shared http client: {e}"))?;
 
+    let otel = Arc::new(otel::Hub::new(config.otel.clone()));
     let state = AppState {
+        otel,
         store,
         tx,
         sessions,
@@ -489,6 +492,8 @@ pub async fn run() -> anyhow::Result<()> {
     autoupdate::spawn(state.clone());
     // Bot-less meeting detection, only when the person opted in (DIRASH-0060).
     meetings::spawn(state.clone());
+    // Harness telemetry: stores and forwards what the ingress accepted.
+    otel::spawn(state.clone()).await;
 
     // Block until shutdown. The accept loop runs detached in `serve_control`.
     wait_for_shutdown_signal(&state.shutdown, &mut shutdown_signals).await;
@@ -841,6 +846,11 @@ pub async fn maintenance_sweep(
     // Day-rollup state older than its 40-day window (DIRASH-0052).
     if let Err(e) = state.store.prune_day_rollups().await {
         tracing::debug!("day-rollup prune failed: {e}");
+    }
+
+    let keep_from = OffsetDateTime::now_utc() - state.config.retention();
+    if let Err(e) = state.store.prune_otel(keep_from).await {
+        tracing::debug!("telemetry prune failed: {e}");
     }
 
     // See the startup sweep in `run` for why this is hygiene rather than

@@ -636,6 +636,7 @@ mod tests {
             billing: None,
             writer_health: None,
             sync_health: None,
+            otel: None,
         };
         let h = Headline::from_status(&s);
         assert_eq!(h.human_seconds, 600);
@@ -680,6 +681,7 @@ mod tests {
             billing: None,
             writer_health: None,
             sync_health: None,
+            otel: None,
         };
         let labels: Vec<String> = lanes_with(&s, &Default::default())
             .into_iter()
@@ -721,6 +723,7 @@ mod tests {
             billing: None,
             writer_health: None,
             sync_health: None,
+            otel: None,
         };
         let titles: std::collections::HashMap<String, String> =
             [("id-o1".to_string(), "Roll out lint".to_string())].into();
@@ -773,6 +776,7 @@ mod tests {
             billing: None,
             writer_health: None,
             sync_health: None,
+            otel: None,
         };
         let lanes = lanes(&s);
         assert_eq!(lanes.len(), 2);
@@ -815,6 +819,7 @@ mod tests {
             billing: None,
             writer_health: None,
             sync_health: None,
+            otel: None,
         };
 
         let ticked = tick(&s, time::macros::datetime!(2026-06-27 10:00:45 UTC), 300);
@@ -849,6 +854,7 @@ mod tests {
             billing: None,
             writer_health: None,
             sync_health: None,
+            otel: None,
         };
         let ticked = tick(&s, time::macros::datetime!(2026-06-27 10:00:45 UTC), 300);
         assert_eq!(ticked.active[0].agent_seconds, 0);
@@ -873,6 +879,7 @@ mod tests {
             billing: None,
             writer_health: None,
             sync_health: None,
+            otel: None,
         };
         let ticked = tick(&s, time::macros::datetime!(2026-06-27 10:00:45 UTC), 300);
         assert_eq!(ticked.active[0].agent_seconds, 45);
@@ -917,6 +924,7 @@ mod tests {
             billing: None,
             writer_health: None,
             sync_health: None,
+            otel: None,
         };
         let out = tick(&s, now, 300);
         // Engaged agent grows by its 5s tail; idle session is untouched.
@@ -972,6 +980,7 @@ mod tests {
             billing: None,
             writer_health: None,
             sync_health: None,
+            otel: None,
         };
         let out = tick(&s, now, 300);
         assert_eq!(out.active[0].agent_seconds, 104, "agent tail should grow");

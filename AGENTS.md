@@ -80,6 +80,9 @@ agent context at session start. Keep it short and non-negotiable.
 - Sign and verify only through `dira_core::signing`, both halves, under the
   purpose's own context. Never hold a lock across a keychain call. See
   DIRASH-0077 and DIRASH-0086.
+- Harness telemetry is reduced by the allowlist in `otel::decode::KEPT` before it
+  is stored, never goes to the cloud, and is never written to disk or logged
+  unreduced. Never deduplicate it by `request_id`. See DIRASH-0090/0092/0094.
 
 ### Recorded decisions (read the file before changing guarded code; ask /zavet:why)
 
@@ -162,6 +165,11 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0085 — The telemetry and analytics tables have no column that could hold content (active)
 - DIRASH-0086 — The keychain is asked on its own thread with no lock held, and waiting for it is shown (active)
 - DIRASH-0087 — One-hour cache writes are counted as a part of all cache writes and priced at their own rate (active)
+- DIRASH-0090 — Harness telemetry is reduced by an allowlist while it is decoded, and stays on the machine (active)
+- DIRASH-0091 — Telemetry setup changes Claude Code's user settings only, and off puts them back (active)
+- DIRASH-0092 — Telemetry is forwarded reduced; an original goes only where asked and never to disk (active)
+- DIRASH-0093 — dira's own metrics go out under dira.*, per target, with projects hashed (active)
+- DIRASH-0094 — Telemetry events are summed, never deduplicated by request id, and a difference is explained (active)
 
 ### Living specs (.zavet/specs/ — keep current while you work)
 
@@ -176,6 +184,7 @@ agent context at session start. Keep it short and non-negotiable.
 - loop-recipe — Loop recipe v0 and dira loop lint (session, medium)
 - onboarding — Onboarding — dira onboard and the installer handoff (session, high)
 - orchestration-sessions — Orchestration sessions and runs (session, high)
+- telemetry — Harness telemetry (OpenTelemetry) (session, high)
 
 Capture bar: record non-obvious choices a future reader could not reconstruct — micro-decisions as commit trailers (Why:/Rejected:/Constraint:/Refs:), structural ones via /zavet:decide.
 Spec maintenance (do this as part of normal work, no command needed): when implementing or changing a feature, update its covering spec in .zavet/specs/ — or create one from .zavet/.spec-template.md (origin: session) for substantial new features — reference the decisions involved, and add a `Spec: <slug>` trailer to the commit.

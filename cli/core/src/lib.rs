@@ -5,6 +5,7 @@
 //! - [`report`]: on-demand local reports computed from the event log.
 //! - [`store`]: the append-only SQLite store.
 //! - [`project`]: working-dir → canonical repo + identity resolution.
+//! - [`otel`]: reducing, comparing and forwarding harness telemetry.
 //! - [`config`]: layered configuration.
 
 /// Whether build-release.yml built this binary. Every other build, whatever
@@ -22,6 +23,7 @@ pub mod instance;
 pub mod loop_recipe;
 pub mod model;
 pub mod orchestration;
+pub mod otel;
 pub mod pricing;
 pub mod process;
 pub mod project;

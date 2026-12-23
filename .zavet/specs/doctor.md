@@ -11,7 +11,7 @@ paths:
   - cli/dira/src/hook_health.rs
   - cli/dira/src/init.rs
   - cli/ipc/src/elevation.rs
-decisions: [D-0004, D-0006, D-0008, D-0009, D-0016, D-0018, D-0019, D-0020, D-0021, DIRASH-0022, DIRASH-0023, DIRASH-0029, DIRASH-0033, DIRASH-0039, DIRASH-0049, DIRASH-0080, DIRASH-0079, DIRASH-0086]
+decisions: [D-0004, D-0006, D-0008, D-0009, D-0016, D-0018, D-0019, D-0020, D-0021, DIRASH-0022, DIRASH-0023, DIRASH-0029, DIRASH-0033, DIRASH-0039, DIRASH-0049, DIRASH-0080, DIRASH-0079, DIRASH-0086, DIRASH-0090]
 checks:
   - a stale hook.sh warns and names dira onboard :: cargo test -p dira --bin dira -- doctor::checks::tests::a_stale_hook_sh_warns_with_onboard_as_the_remedy
   - a present but unwired harness config warns :: cargo test -p dira --bin dira -- doctor::checks::tests::a_present_but_unwired_harness_config_warns
@@ -212,6 +212,9 @@ or yields (see Behavior below).
   None ever returns `fail`. They share one `UpdateFacts` gather, and reuse
   `update::replace`'s own PATH-entry probe and sidecar listing rather than
   re-deriving either, so they cannot disagree with what the updater does.
+- `otel.receiver` reports whether harness telemetry arrives and whether each
+  forward target takes it. Off is a skip, because off is the default. It never
+  fails: capture does not depend on telemetry.
 - `zavet.spec_sources` reports whether the repo's spec-driven frameworks are
   linked to zavet. It `skip`s outside a git repo and when the repo has no
   `.zavet/` (nothing to judge). It `warn`s when a framework is on disk (a `stat`

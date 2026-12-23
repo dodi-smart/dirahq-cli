@@ -22,6 +22,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/hooks/{harness}", post(hook))
+        .merge(crate::otel::receive::routes())
         .with_state(state)
 }
 
@@ -67,7 +68,7 @@ async fn hook(
 /// Bearer check against the `Authorization: Bearer <token>` header, using a
 /// constant-time comparison so a timing side-channel can't be used to recover the
 /// token byte-by-byte.
-fn authorized(headers: &HeaderMap, expected: &str) -> bool {
+pub(crate) fn authorized(headers: &HeaderMap, expected: &str) -> bool {
     headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -102,7 +103,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// an `Origin` is allowed only when it points at loopback (`localhost` /
 /// `127.0.0.1` / `[::1]`, any scheme/port). Anything else is a cross-site browser
 /// request and is rejected.
-fn origin_allowed(headers: &HeaderMap) -> bool {
+pub(crate) fn origin_allowed(headers: &HeaderMap) -> bool {
     let Some(origin) = headers
         .get(axum::http::header::ORIGIN)
         .and_then(|v| v.to_str().ok())
@@ -114,7 +115,7 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
 
 /// Whether an `Origin` value's host is loopback. Parses out the host between the
 /// `scheme://` and any `:port`, tolerating IPv6 brackets.
-fn is_loopback_origin(origin: &str) -> bool {
+pub(crate) fn is_loopback_origin(origin: &str) -> bool {
     // Strip the scheme.
     let after_scheme = origin
         .split_once("://")

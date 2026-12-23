@@ -171,6 +171,8 @@ pub fn print_json(resp: &Response) -> bool {
         Response::ZavetStatus(v) => emit(v),
         Response::ZavetWhy(v) => emit(v),
         Response::ZavetSpec(v) => emit(v),
+        Response::Otel(v) => emit(v),
+        Response::OtelCompare(c) => emit(c),
         other => emit(other),
     }
 }
@@ -314,6 +316,18 @@ pub fn print_with(resp: &Response, opts: RowOpts) -> bool {
         Response::CaptureProbe(_) => {
             eprintln!("unexpected capture-probe response outside `dira doctor --probe`");
             false
+        }
+        Response::Otel(v) => {
+            for line in crate::otel_cmd::status_lines(v, true) {
+                println!("{line}");
+            }
+            true
+        }
+        Response::OtelCompare(c) => {
+            for line in crate::otel_cmd::compare_lines(c) {
+                println!("{line}");
+            }
+            true
         }
         Response::Meetings(v) => {
             print_meetings(v);
@@ -2212,6 +2226,13 @@ pub fn print_status(s: &StatusView, detailed: bool) {
             println!("\n{}", theme::paint(&line, Role::Negative));
         }
     }
+
+    if let Some(v) = &s.otel {
+        println!();
+        for line in crate::otel_cmd::status_lines(v, false) {
+            println!("{line}");
+        }
+    }
 }
 
 /// Build the `writer: …` status line for a [`WriterHealthView`], or `None`
@@ -2921,6 +2942,7 @@ mod tests {
             billing: None,
             writer_health: None,
             sync_health: None,
+            otel: None,
         }
     }
 

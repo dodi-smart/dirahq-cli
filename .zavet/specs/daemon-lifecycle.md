@@ -1,18 +1,19 @@
 ---
 title: Daemon startup and ingress lifecycle
-version: 7
+version: 8
 origin: session
 verified: false
 confidence: high
-date: 2026-10-27
+date: 2026-12-23
 paths:
   - cli/dirad/src/lib.rs
   - cli/dirad/src/control.rs
   - cli/dira/src/daemon.rs
   - cli/core/src/config.rs
+  - cli/core/src/instance.rs
   - cli/core/src/process.rs
   - cli/ipc/**
-decisions: [D-0008, D-0009, D-0010, D-0016, D-0019, DIRASH-0048]
+decisions: [D-0008, D-0009, D-0010, D-0016, D-0019, DIRASH-0048, DIRASH-0072]
 ---
 
 ## Overview
@@ -78,11 +79,8 @@ the interactive user entirely. That was a silent, total capture outage.
 - While degraded the daemon answers every control request but captures nothing
   over HTTP hooks. `dira daemon status` renders `up, DEGRADED` plus the reason;
   `dira version` prints a warning line.
-- `dira daemon restart` (and the restart inside `dira update`) detects a bare
-  pre-D-0008 daemon on the legacy `$TMPDIR` socket, kills it, removes its
-  socket and pidfile, and starts a fresh daemon on the fixed path. If its pid
-  cannot be determined, restart errors with manual instructions instead of
-  starting a second daemon beside it.
+- 1.x never looks for, stops or replaces a 0.x daemon: it uses none of its paths,
+  and the legacy `$TMPDIR` probe is gone (DIRASH-0072).
 - `dirad` writes its own pidfile (`Config::pidfile_path`) right after binding
   the control channel, and removes it on exit only if it still names this
   process. A supervised daemon therefore has one too. `dira daemon stop` stops
@@ -98,7 +96,9 @@ the interactive user entirely. That was a silent, total capture outage.
   a hook's stdout hung for as long as the daemon lived (reproduced in the VM
   run, 2026-11-10). `Stdio::inherit()` children are unaffected: Rust hands them
   a fresh inheritable duplicate.
-- The registered service supervises only the default instance. An instance
+- Every instance (`DIRA_INSTANCE`, or `dirad --instance <name>`) has its own
+  socket directory, pidfile, port and service (DIRASH-0072). A registered
+  service supervises only its own instance. A daemon
   on its own endpoint (`DIRA_SOCKET_PATH`) is never labelled as service-run,
   and on windows its pidfile sits beside its own `DIRA_DB_PATH`.
 - `dira daemon install` waits up to 10 s for the daemon to answer and says

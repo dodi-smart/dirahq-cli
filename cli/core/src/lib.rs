@@ -7,11 +7,18 @@
 //! - [`project`]: working-dir → canonical repo + identity resolution.
 //! - [`config`]: layered configuration.
 
+/// Whether build-release.yml built this binary. Every other build, whatever
+/// directory it runs from, is a development build: the updater never replaces an
+/// install from one (D-0004, DIRASH-0072). A path check alone misses a custom
+/// `CARGO_TARGET_DIR`.
+pub const RELEASE_BUILD: bool = option_env!("DIRA_RELEASE_BUILD").is_some();
+
 pub mod accounting;
 pub mod config;
 pub mod env;
 pub mod httpclient;
 pub mod identity;
+pub mod instance;
 pub mod loop_recipe;
 pub mod model;
 pub mod orchestration;

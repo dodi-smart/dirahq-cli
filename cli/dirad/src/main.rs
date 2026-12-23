@@ -15,7 +15,13 @@ fn main() -> anyhow::Result<()> {
     // Children (git, plugin scripts, the background updater) must not hold
     // whatever handles this process was started with.
     dira_core::process::disinherit_std_handles();
-    // The daemon takes no real CLI args, but answer `--version`/`-V` directly so
+    // How a service manager says which instance this is. Before anything resolves
+    // a path, and while the process is single-threaded. In the environment so the
+    // children (`dira update --auto`, plugin scripts) belong to it too.
+    if let Some(name) = instance_arg(std::env::args().skip(1)) {
+        std::env::set_var(dira_core::instance::ENV_INSTANCE, name);
+    }
+    // The daemon takes no other real CLI args, but answer `--version`/`-V` directly so
     // it can be inspected the same way as `dira` (e.g. by a service script).
     if std::env::args()
         .skip(1)
@@ -66,4 +72,36 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?
         .block_on(dirad::run())
+}
+
+/// The value of `--instance <name>` or `--instance=<name>`. A missing value
+/// becomes a name that is never valid, so a broken unit file fails to start
+/// instead of starting the default instance.
+fn instance_arg(mut args: impl Iterator<Item = String>) -> Option<String> {
+    while let Some(arg) = args.next() {
+        if arg == "--instance" {
+            return Some(args.next().filter(|v| !v.is_empty()).unwrap_or("?".into()));
+        }
+        if let Some(v) = arg.strip_prefix("--instance=") {
+            return Some(if v.is_empty() { "?".into() } else { v.into() });
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_instance_argument_is_read_and_a_missing_value_is_not_the_default() {
+        let arg = |a: &[&str]| instance_arg(a.iter().map(|s| s.to_string()));
+        assert_eq!(arg(&["--instance", "dev"]).as_deref(), Some("dev"));
+        assert_eq!(arg(&["--instance=dev"]).as_deref(), Some("dev"));
+        assert_eq!(arg(&[]), None);
+        for broken in [&["--instance"][..], &["--instance="], &["--instance", ""]] {
+            let got = arg(broken).unwrap();
+            assert!(dira_core::instance::Instance::parse(&got).is_err());
+        }
+    }
 }

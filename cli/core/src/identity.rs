@@ -32,15 +32,16 @@
 //! can't brick a device. This is read-only: `load_or_create_unlinked` does not
 //! mint or persist anything when the env seed is present.
 
+use crate::instance::Instance;
 use crate::signing::DeviceKey;
 use crate::store::Store;
 use crate::Error;
 
-/// Keychain service name for the device secret seed. Shared by `dira` and
-/// `dirad` — both read/write the same service+account pairs, which is what
-/// lets the daemon's `try_pending_key_flush` self-heal path resolve a pending
-/// key the CLI persisted (or vice versa).
-const KEYCHAIN_SERVICE: &str = "sh.dirahq.dira";
+// The keychain service name comes from [`Instance::keychain_service`], so each
+// instance has its own entries. `dira` and `dirad` of one instance read and write
+// the same service+account pairs, which is what lets the daemon's
+// `try_pending_key_flush` self-heal path resolve a pending key the CLI persisted
+// (or vice versa).
 /// Keychain account (entry) name for the ACTIVE device secret seed.
 const KEYCHAIN_ACCOUNT: &str = "device-secret";
 /// Keychain account (entry) name for the PENDING rotation key's secret seed —
@@ -90,6 +91,21 @@ fn env_key() -> Option<DeviceKey> {
     }
 }
 
+/// Whether [`ENV_DEVICE_SECRET`] supplies this process's identity, well-formed
+/// or not. Such a process never writes to or deletes from the OS keychain: the
+/// entry there belongs to the machine's real device, and a rotation run under a
+/// test identity used to overwrite it. What it must persist goes to its own
+/// store instead.
+pub fn env_identity() -> bool {
+    crate::env::non_blank(ENV_DEVICE_SECRET).is_some()
+}
+
+/// Whether [`ENV_DEVICE_SECRET`] holds a usable seed. A rotation must not run while
+/// it is set but unusable: reads fall back to the keychain, writes do not.
+pub fn env_identity_is_valid() -> bool {
+    env_key().is_some()
+}
+
 /// Load the existing device key, or `None` if this device has never generated one.
 ///
 /// Resolution order: the [`ENV_DEVICE_SECRET`] env seed (never persisted), then
@@ -107,9 +123,13 @@ pub async fn load_key(store: &Store) -> Result<Option<DeviceKey>, Error> {
     Ok(None)
 }
 
-/// Persist the device secret: keychain first, `meta` fallback if that fails.
+/// Persist the device secret: keychain first, `meta` fallback if that fails or
+/// the identity came from the environment (see [`env_identity`]).
 async fn persist_secret(store: &Store, key: &DeviceKey) -> Result<(), Error> {
     let secret = key.secret_base64();
+    if env_identity() {
+        return store.meta_set(META_SECRET_FALLBACK, &secret).await;
+    }
     if keychain_set(KEYCHAIN_ACCOUNT, &secret).is_ok() {
         // Clear any stale fallback so the keychain is the single source.
         let _ = store.meta_set(META_SECRET_FALLBACK, "").await;
@@ -186,6 +206,9 @@ pub async fn persist_pending_key(
 /// mirrors [`persist_secret`]'s ladder exactly, for the same reasons.
 async fn persist_pending_secret(store: &Store, key: &DeviceKey) -> Result<(), Error> {
     let secret = key.secret_base64();
+    if env_identity() {
+        return store.meta_set(META_PENDING_SECRET, &secret).await;
+    }
     if keychain_set(KEYCHAIN_ACCOUNT_PENDING, &secret).is_ok() {
         // Clear any stale fallback so the keychain is the single source.
         let _ = store.meta_set(META_PENDING_SECRET, "").await;
@@ -217,7 +240,12 @@ pub async fn load_pending_key(store: &Store) -> Result<Option<(DeviceKey, String
     else {
         return Ok(None);
     };
-    let secret = match keychain_get(KEYCHAIN_ACCOUNT_PENDING) {
+    let in_keychain = if env_identity() {
+        None // it would be another device's pending key
+    } else {
+        keychain_get(KEYCHAIN_ACCOUNT_PENDING)
+    };
+    let secret = match in_keychain {
         Some(secret) => Some(secret),
         None => store
             .meta_get(META_PENDING_SECRET)
@@ -263,7 +291,9 @@ pub async fn promote_pending_key(store: &Store) -> Result<(), Error> {
 /// written (the common case — most runs never fall back to meta) is a
 /// harmless no-op, same as clearing an already-empty meta key.
 pub async fn clear_pending_key(store: &Store) -> Result<(), Error> {
-    let _ = keychain_delete(KEYCHAIN_ACCOUNT_PENDING);
+    if !env_identity() {
+        let _ = keychain_delete(KEYCHAIN_ACCOUNT_PENDING);
+    }
     store.meta_set(META_PENDING_SECRET, "").await?;
     store.meta_set(META_PENDING_PUBKEY, "").await?;
     store.meta_set(META_PENDING_ROTATED_AT, "").await
@@ -295,7 +325,7 @@ pub async fn clear_device_id(store: &Store) -> Result<(), Error> {
     store.meta_set(META_DEVICE_ID, "").await
 }
 
-/// Build a keychain entry under [`KEYCHAIN_SERVICE`] + the given `account` —
+/// Build a keychain entry under this instance's keychain service + the given `account` —
 /// [`KEYCHAIN_ACCOUNT`] for the active key, [`KEYCHAIN_ACCOUNT_PENDING`] for
 /// an in-flight rotation's pending key. Both `dira` and `dirad` resolve the
 /// same service+account pairs, so either process can read what the other
@@ -314,7 +344,7 @@ pub async fn clear_device_id(store: &Store) -> Result<(), Error> {
 /// surfaces as `NoDefaultStore` from `keyring_core`.
 fn keychain_entry(account: &str) -> Result<keyring_core::Entry, keyring::Error> {
     let _ = keyring::Entry::store_status();
-    keyring_core::Entry::new(KEYCHAIN_SERVICE, account)
+    keyring_core::Entry::new(&Instance::current().keychain_service(), account)
 }
 
 /// Read a secret seed from the OS keychain under `account`; `None` on any
@@ -477,6 +507,59 @@ mod tests {
         let key2 = load_or_create_unlinked(&store2).await.unwrap();
         assert_ne!(key2.public_base64(), injected_pub);
         // `_clear` removes DIRA_DEVICE_SECRET on drop (even on panic).
+    }
+
+    /// Two instances on one machine hold two device keys in one keychain.
+    #[tokio::test]
+    async fn each_instance_has_its_own_keychain_entries() {
+        let _lock = env_lock().await;
+        use_mock_keychain();
+        let secret = |instance: &str| {
+            let service = Instance::parse(instance).unwrap().keychain_service();
+            keyring_core::Entry::new(&service, KEYCHAIN_ACCOUNT)
+                .unwrap()
+                .get_password()
+                .ok()
+        };
+        keychain_set(KEYCHAIN_ACCOUNT, "default").unwrap();
+        assert_eq!(secret("").as_deref(), Some("default"));
+        assert_eq!(secret("dev"), None);
+    }
+
+    /// `rotate-key` under a test identity used to replace the real device's key
+    /// in the OS keychain.
+    #[tokio::test]
+    async fn an_env_identity_never_touches_the_keychain() {
+        let _lock = env_lock().await;
+        let _clear = ClearEnvSecret;
+        use_mock_keychain();
+        // The machine's real device, mid-rotation.
+        keychain_set(KEYCHAIN_ACCOUNT, "live").unwrap();
+        keychain_set(KEYCHAIN_ACCOUNT_PENDING, "live-pending").unwrap();
+
+        std::env::set_var(ENV_DEVICE_SECRET, DeviceKey::generate().secret_base64());
+        let store = Store::open_in_memory().await.unwrap();
+        let new = DeviceKey::generate();
+        persist_pending_key(&store, &new, "2026-01-01T00:00:00Z")
+            .await
+            .unwrap();
+        let (pending, _) = load_pending_key(&store).await.unwrap().unwrap();
+        assert_eq!(pending.public_base64(), new.public_base64());
+        promote_pending_key(&store).await.unwrap();
+        assert!(load_pending_key(&store).await.unwrap().is_none());
+
+        // A malformed value still marks the process as not the real device.
+        std::env::set_var(ENV_DEVICE_SECRET, "typo");
+        assert!(env_identity() && !env_identity_is_valid());
+        install_rotated_key(&store, &DeviceKey::generate())
+            .await
+            .unwrap();
+
+        assert_eq!(keychain_get(KEYCHAIN_ACCOUNT).as_deref(), Some("live"));
+        assert_eq!(
+            keychain_get(KEYCHAIN_ACCOUNT_PENDING).as_deref(),
+            Some("live-pending")
+        );
     }
 
     #[tokio::test]
@@ -754,7 +837,7 @@ mod tests {
 
         // A fresh entry for the SAME service+account (as a second process
         // attaching to the same OS keychain would use) reads it back.
-        let reattached = keyring_core::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT_PENDING)
+        let reattached = keychain_entry(KEYCHAIN_ACCOUNT_PENDING)
             .unwrap()
             .get_password()
             .unwrap();

@@ -28,10 +28,9 @@ const JITTER_FRAC: f64 = 30.0 / 360.0;
 /// `update.log` is truncated past this size before each run.
 const LOG_CAP: u64 = 1 << 20;
 
-/// Start the schedule, unless auto-update is off, or this is a debug build
-/// (a development daemon must never replace itself with a release).
+/// Start the schedule, unless auto-update is off or this is a development build.
 pub fn spawn(state: AppState) {
-    if cfg!(debug_assertions) || !dira_core::config::auto_update_enabled(&state.config) {
+    if !dira_core::RELEASE_BUILD || !dira_core::config::auto_update_enabled(&state.config) {
         tracing::debug!("auto-update disabled");
         return;
     }

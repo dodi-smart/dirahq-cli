@@ -433,16 +433,24 @@ pub async fn rotate_key(config: &Config) -> Result<()> {
     let base = cloud_url(config)?;
 
     // Issue #22: `identity::load_key` gives the env seed absolute precedence,
-    // but rotation installs the NEW key into the keychain/meta only — with the
-    // env var still set, every later load returns the OLD key and each
+    // but rotation installs the NEW key into this instance's store only (never
+    // the keychain, which holds another identity's key) — with the env var still set, every later load returns the OLD key and each
     // signature is rejected, with the pending key already promoted away. The
     // rotation is only safe when the operator updates the var themselves, so
     // warn up front and print the new secret at the end (see below).
-    let env_seeded = std::env::var(identity::ENV_DEVICE_SECRET).is_ok();
+    let env_seeded = identity::env_identity();
+    if env_seeded && !identity::env_identity_is_valid() {
+        // Signing would fall back to the keychain's key, but the new key could not
+        // be saved there, so the device would keep a key the cloud no longer takes.
+        anyhow::bail!(
+            "{env} is set but is not a valid key. Fix or unset it, then rotate again",
+            env = identity::ENV_DEVICE_SECRET,
+        );
+    }
     if env_seeded {
         eprintln!(
             "WARNING: {env} is set and takes precedence over the stored device key.\n\
-             The rotated key is installed to the keychain only — the daemon keeps\n\
+             The rotated key is saved in this instance's database only — the daemon keeps\n\
              signing with the OLD key from {env} until you update the variable.\n\
              The new secret is printed after the rotation completes; update {env}\n\
              and restart dirad immediately, or Ctrl-C now to abort.",
@@ -1618,7 +1626,7 @@ mod tests {
         cloud.push(ROTATE_PATH, MockResp::ok(r#"{"deviceId":"01TESTDEVICE"}"#));
 
         resume_rotation(
-            &reqwest::Client::new(),
+            &http_client().unwrap(),
             cloud.base_url(),
             &store,
             DEVICE_ID,
@@ -1663,7 +1671,7 @@ mod tests {
         cloud.push(ROTATE_PATH, MockResp::status(500, "upstream timeout"));
 
         let err = resume_rotation(
-            &reqwest::Client::new(),
+            &http_client().unwrap(),
             cloud.base_url(),
             &store,
             DEVICE_ID,
@@ -1688,7 +1696,7 @@ mod tests {
         // the rotation itself.
         cloud.push(PROBE_PATH, MockResp::ok("{}"));
         resume_rotation(
-            &reqwest::Client::new(),
+            &http_client().unwrap(),
             cloud.base_url(),
             &store,
             DEVICE_ID,
@@ -1730,7 +1738,7 @@ mod tests {
         cloud.push(PROBE_PATH, MockResp::ok("{}")); // pending IS active already
 
         resume_rotation(
-            &reqwest::Client::new(),
+            &http_client().unwrap(),
             cloud.base_url(),
             &store,
             DEVICE_ID,
@@ -1780,7 +1788,7 @@ mod tests {
         );
 
         let err = resume_rotation(
-            &reqwest::Client::new(),
+            &http_client().unwrap(),
             cloud.base_url(),
             &store,
             DEVICE_ID,
@@ -1845,7 +1853,7 @@ mod tests {
             cloud.push(PROBE_PATH, MockResp::status(status, body));
 
             let err = resume_rotation(
-                &reqwest::Client::new(),
+                &http_client().unwrap(),
                 cloud.base_url(),
                 &store,
                 DEVICE_ID,
@@ -1876,7 +1884,7 @@ mod tests {
             // POST needed.
             cloud.push(PROBE_PATH, MockResp::ok("{}"));
             resume_rotation(
-                &reqwest::Client::new(),
+                &http_client().unwrap(),
                 cloud.base_url(),
                 &store,
                 DEVICE_ID,
@@ -1915,7 +1923,7 @@ mod tests {
         cloud.push(ROTATE_PATH, MockResp::status(503, "service unavailable"));
 
         let err = resume_rotation(
-            &reqwest::Client::new(),
+            &http_client().unwrap(),
             cloud.base_url(),
             &store,
             DEVICE_ID,
@@ -1956,7 +1964,7 @@ mod tests {
         );
         cloud.push(ROTATE_PATH, MockResp::status(500, "boom again"));
 
-        let client = reqwest::Client::new();
+        let client = http_client().unwrap();
         for _ in 0..2 {
             let _ = resume_rotation(
                 &client,

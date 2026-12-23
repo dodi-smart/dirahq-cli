@@ -28,5 +28,3 @@ postinstall = { run = '[ -n "$CI" ] || hk install --mise', shell = "sh -c" }
 
 [env]
 RUST_BACKTRACE = "1"
-# Local-only default; the daemon falls back to XDG paths when unset.
-DIRA_SOCKET = "{{ env.TMPDIR | default(value='/tmp/') }}dira.sock"

@@ -205,6 +205,17 @@ pub async fn wire(
     print_only: bool,
     on_unparseable: OnUnparseable,
 ) -> Result<Wired> {
+    let instance = dira_core::instance::Instance::current();
+    if let (Some(name), false) = (instance.name(), print_only) {
+        // A harness has one config, and it belongs to the default instance:
+        // rewriting it from a dev copy would point live capture at that copy.
+        bail!(
+            "instance `{name}` does not wire harnesses, because their config is shared with \
+             the default instance. A harness started with DIRA_INSTANCE={name} already reports \
+             to this instance through the wired `dira hook`. OpenCode is the exception: its \
+             plugin holds one instance's port. Use --print to see the config."
+        );
+    }
     match id {
         "claude" => run(global, print_only, on_unparseable),
         "codex" => run_codex(print_only),

@@ -2095,10 +2095,7 @@ async fn print_version(config: &Config) -> Result<()> {
             }
         }
         _ if probe.unexpected => println!("dirad   (unexpected daemon response)"),
-        _ => println!(
-            "{}",
-            daemon::version_not_running_message(probe.legacy.as_deref())
-        ),
+        _ => println!("dirad   not running"),
     }
     Ok(())
 }

@@ -13,7 +13,7 @@ paths:
   - cli/core/src/httpclient.rs
   - cli/dira/src/device.rs
   - cli/dira/src/json_splice.rs
-decisions: [D-0001, D-0009, D-0011, DIRASH-0029, DIRASH-0033, DIRASH-0037, DIRASH-0038, DIRASH-0047]
+decisions: [D-0001, D-0009, D-0011, DIRASH-0029, DIRASH-0033, DIRASH-0037, DIRASH-0038, DIRASH-0047, DIRASH-0073, DIRASH-0075]
 checks:
   - a committed hook command exits 0 without its script and passes the script's status through with it; refresh upgrades the unguarded spelling :: cargo test -p dira --bin dira -- cloud_init::tests::guarded_commands_exit_zero_without_the_script_and_run_it_with cloud_init::tests::replace_mode_upgrades_the_unguarded_spelling
   - status: freshness/pin/per-harness judgment matches what apply would do :: cargo test -p dira --bin dira -- cloud_init::tests::status_

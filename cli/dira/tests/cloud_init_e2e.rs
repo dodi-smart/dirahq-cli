@@ -12,12 +12,12 @@
 //! --show-toplevel` (repo-root anchoring) and fetches release digests unless
 //! `--no-pin` is passed, so every test here `git init`s its tempdir first and
 //! points `DIRA_DOWNLOAD_URL` at a local mock — never the real network — via
-//! [`common::MockGitHub`] (moved there from `update_e2e.rs` for this reuse).
+//! [`common::mock_release`].
 
 #![cfg(unix)]
 
 mod common;
-use common::{isolate_user_dirs, output_staged, MockGitHub};
+use common::{isolate_user_dirs, mock_release, output_staged, sha256, trust_release_key, LINUX};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -34,30 +34,13 @@ fn git_init(dir: &Path) {
     assert!(status.success(), "git init failed in {}", dir.display());
 }
 
-/// A mock release server seeded with `.sha256` assets for both musl targets,
-/// at the version this test binary was built with — the same version
-/// `cloud init`'s own `CARGO_PKG_VERSION` pin uses, so a real `dira cloud
-/// init` run resolves against it deterministically.
-async fn mock_release() -> MockGitHub {
-    let mock = MockGitHub::start().await;
-    let version = env!("CARGO_PKG_VERSION");
-    for (target, digest) in [
-        ("x86_64-unknown-linux-musl", "a".repeat(64)),
-        ("aarch64-unknown-linux-musl", "b".repeat(64)),
-    ] {
-        let archive = format!("dira-{version}-{target}.tar.gz");
-        let sha_name = format!("dira-{version}-{target}.sha256");
-        mock.put_asset(&sha_name, format!("{digest}  {archive}\n").into_bytes());
-    }
-    mock
-}
-
 fn run_cloud_init(dir: &Path, args: &[&str], download_base: &str) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dira"));
     cmd.arg("cloud").arg("init").args(args).current_dir(dir);
     isolate_user_dirs(&mut cmd, dir);
     // Set on every run — including --print — so nothing here ever reaches
     // the real network (see the module doc).
+    trust_release_key(&mut cmd);
     cmd.env("DIRA_DOWNLOAD_URL", download_base);
     output_staged(&mut cmd).expect("spawn dira cloud init")
 }
@@ -143,8 +126,8 @@ async fn writes_portable_artifacts_and_is_idempotent() {
     );
     assert!(!bootstrap.contains("{{VERSION}}"));
     // Digests fetched from the mock are embedded, not the unpinned form.
-    assert!(bootstrap.contains(&"a".repeat(64)), "{bootstrap}");
-    assert!(bootstrap.contains(&"b".repeat(64)), "{bootstrap}");
+    assert!(bootstrap.contains(&sha256(LINUX[0])), "{bootstrap}");
+    assert!(bootstrap.contains(&sha256(LINUX[1])), "{bootstrap}");
 
     // The hook configs carry only portable commands — nothing machine-specific.
     let settings = std::fs::read_to_string(dir.join(".claude/settings.json")).unwrap();
@@ -523,6 +506,7 @@ async fn cloud_refresh_bumps_an_older_pin_and_lists_other_stale_repos() {
         .arg("--after-update")
         .current_dir(dir_a);
     isolate_user_dirs(&mut cmd, home.path());
+    trust_release_key(&mut cmd);
     cmd.env("DIRA_DOWNLOAD_URL", mock.download_base());
     let out = output_staged(&mut cmd).expect("spawn dira cloud refresh --after-update");
     assert!(out.status.success(), "{out:?}");
@@ -611,6 +595,7 @@ async fn cloud_refresh_never_lowers_a_newer_pin() {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_dira"));
     cmd.arg("cloud").arg("refresh").current_dir(dir);
     isolate_user_dirs(&mut cmd, home.path());
+    trust_release_key(&mut cmd);
     cmd.env("DIRA_DOWNLOAD_URL", mock.download_base());
     let out = output_staged(&mut cmd).expect("spawn dira cloud refresh");
     assert!(out.status.success(), "{out:?}");

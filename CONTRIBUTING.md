@@ -64,9 +64,11 @@ a prerelease (`…-develop.N`) on `develop`, a clean `x.y.z` on `main`.
 the actual binaries across five matrix legs: `x86_64-unknown-linux-musl`,
 `aarch64-unknown-linux-musl`, `universal-apple-darwin` (a `lipo` fat binary covering both
 Apple Silicon and Intel), `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc` (native
-on `windows-11-arm`, D-0014). Each produces `dira-<version>-<target>` plus a matching
+on `windows-11-arm`, D-0014). Each produces `dira-v<version>-<target>` plus a matching
 `.sha256` — `.tar.gz` on unix, **`.zip` on Windows** — with an aggregate `checksums.txt`,
-both installers, and the contract artifacts attached to the release. Seven smoke legs then
+both installers, and the contract artifacts attached to the release. The **Sign the release**
+job then uploads the signed manifest, which is what puts the release on offer
+([docs/release-signing.md](docs/release-signing.md)). Seven smoke legs then
 install each artifact for real and exercise the daemon lifecycle.
 
 **Prereleases build automatically** (D-0013). A `develop` merge tags a prerelease and the

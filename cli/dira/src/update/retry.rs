@@ -188,6 +188,18 @@ impl Policy {
             ..Self::download()
         }
     }
+
+    /// The policy for a page of the release list.
+    ///
+    /// Not a small response: 100 releases are 3.7 MB, which [`API_TIMEOUT`] would cut
+    /// off below 1 Mbps. This fits them down to 0.25 Mbps. [`READ_TIMEOUT`] still ends
+    /// a stalled one after 30 s.
+    pub(super) const fn release_list() -> Self {
+        Self {
+            timeout: Duration::from_secs(120),
+            ..Self::api()
+        }
+    }
 }
 
 /// A failed attempt, tagged with whether another one could plausibly succeed.

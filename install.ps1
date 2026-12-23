@@ -52,6 +52,9 @@
 .PARAMETER Force
     Overwrite a dev-build symlink; skip the -Uninstall confirmation.
 
+.PARAMETER AllowMajor
+    Replace an install of a different major version. Same as DIRA_ALLOW_MAJOR=1.
+
 .PARAMETER Uninstall
     Remove dira + dirad (never touches config or data -- see `dira nuke`).
 
@@ -62,9 +65,9 @@
     Environment variables (flags always beat their matching environment variable):
         DIRA_VERSION, DIRA_CHANNEL, DIRA_BIN_DIR, DIRA_TARGET, DIRA_REPO, DIRA_API_URL,
         DIRA_DOWNLOAD_URL, GH_TOKEN / GITHUB_TOKEN (GH_TOKEN wins if both are set),
-        DIRA_START_DAEMON, DIRA_INSTALL_SERVICE, DIRA_DEBUG.
+        DIRA_START_DAEMON, DIRA_INSTALL_SERVICE, DIRA_ALLOW_MAJOR, DIRA_DEBUG.
 
-    Every download is sha256-verified before anything is installed -- there is no
+    Every download is checked against the release manifest (sha256) before anything is installed -- there is no
     -SkipVerify escape hatch. See docs/install.md for manual checksum verification and
     troubleshooting.
 
@@ -114,6 +117,7 @@ param(
     [switch]$NoDaemon,
     [switch]$NoInteractive,
     [switch]$Force,
+    [switch]$AllowMajor,
     [switch]$Uninstall,
     [Alias('h')]
     [switch]$Help
@@ -237,6 +241,21 @@ function Invoke-BestEffort {
     return $code
 }
 
+# What $Exe prints, or '' if it does not run. Resets $LASTEXITCODE for the reason
+# Invoke-BestEffort does.
+function Get-ExeOutput {
+    param([string]$Exe, [string[]]$Arguments)
+    $text = ''
+    $ErrorActionPreference = 'Continue'
+    try {
+        $text = @(& $Exe @Arguments 2>$null) -join "`n"
+    } catch {
+        Write-DebugLog "could not run '$Exe $($Arguments -join ' ')': $($_.Exception.Message)"
+    }
+    Set-Variable -Name LASTEXITCODE -Value 0 -Scope Global
+    return $text
+}
+
 # ---------------------------------------------------------------------------
 # usage
 # ---------------------------------------------------------------------------
@@ -271,6 +290,7 @@ FLAGS:
     -NoInteractive              Never prompt, even on a console
     -Force                      Overwrite a dev-build symlink; skip the -Uninstall
                                   confirmation
+    -AllowMajor                   Replace an install of a different major version
     -Uninstall                    Remove dira + dirad (never touches config or data --
                                     see `dira nuke`)
     -Help                          Show this help and exit
@@ -289,11 +309,12 @@ ENVIRONMENT:
     DIRA_INSTALL_SERVICE                       Same as -Service        (set to 1)
     DIRA_NO_SERVICE                            Same as -NoService      (set to 1)
     DIRA_NO_INTERACTIVE                          Same as -NoInteractive (set to 1)
+    DIRA_ALLOW_MAJOR                             Same as -AllowMajor    (set to 1)
     DIRA_DEBUG                                   Verbose debug output on stderr (set to 1)
 
     Flags always beat their matching environment variable.
 
-Every download is sha256-verified before anything is installed -- there is no
+Every download is checked against the release manifest (sha256) before anything is installed -- there is no
 -SkipVerify escape hatch. See docs/install.md for manual checksum verification,
 air-gapped installs, and troubleshooting.
 '@ -split "`n" | ForEach-Object { [Console]::Error.WriteLine($_) }
@@ -564,6 +585,11 @@ function Save-AssetById {
 # version + asset resolution
 # ---------------------------------------------------------------------------
 
+function Get-NoManifestMessage {
+    param([string]$Tag)
+    return "release $Tag has no release-manifest.json. It is still being built (try again in a few minutes), or it predates signed releases (install a 0.x release with the install.ps1 attached to it)."
+}
+
 # Unauthenticated path: builds the download URLs directly rather than trusting
 # browser_download_url, so DIRA_DOWNLOAD_URL keeps working as an override -- this is the
 # path every real end user takes against a public repo.
@@ -574,7 +600,8 @@ function Resolve-ReleaseUnauthenticated {
         [string]$Repo,
         [string]$ApiUrl,
         [string]$DownloadUrl,
-        [string]$Target
+        [string]$Target,
+        [string]$ManifestName
     )
     if ($VersionPin -ne 'latest') {
         $version = Get-BareVersion $VersionPin
@@ -595,16 +622,14 @@ function Resolve-ReleaseUnauthenticated {
         $version = Get-BareVersion $tag
     }
 
-    $archiveName = "dira-$version-$Target.zip"
-    $shaName = "dira-$version-$Target.sha256"
+    $archiveName = "dira-v$version-$Target.zip"
     $base = if ($DownloadUrl) { $DownloadUrl.TrimEnd('/') } else { "https://github.com/$Repo/releases/download/$tag" }
     return [PSCustomObject]@{
         Version     = $version
         Tag         = $tag
         ArchiveName = $archiveName
-        ShaName     = $shaName
         ArchiveUrl  = "$base/$archiveName"
-        ShaUrl      = "$base/$shaName"
+        ManifestUrl = "$base/$ManifestName"
     }
 }
 
@@ -617,7 +642,8 @@ function Resolve-ReleaseAuthenticated {
         [string]$Repo,
         [string]$ApiUrl,
         [string]$Token,
-        [string]$Target
+        [string]$Target,
+        [string]$ManifestName
     )
     if ($VersionPin -ne 'latest') {
         $version = Get-BareVersion $VersionPin
@@ -644,20 +670,19 @@ function Resolve-ReleaseAuthenticated {
         $assets = $body.assets
     }
 
-    $archiveName = "dira-$version-$Target.zip"
-    $shaName = "dira-$version-$Target.sha256"
+    $archiveName = "dira-v$version-$Target.zip"
     $archiveAsset = $assets | Where-Object { $_.name -eq $archiveName } | Select-Object -First 1
-    $shaAsset = $assets | Where-Object { $_.name -eq $shaName } | Select-Object -First 1
+    # Uploaded last, so without it the archive may be missing too.
+    $manifestAsset = $assets | Where-Object { $_.name -eq $ManifestName } | Select-Object -First 1
+    if (-not $manifestAsset) { Write-Err (Get-NoManifestMessage $tag) }
     if (-not $archiveAsset) { Write-Err "release $tag has no asset named $archiveName -- was it built for this target?" }
-    if (-not $shaAsset) { Write-Err "release $tag has no checksum asset named $shaName" }
 
     return [PSCustomObject]@{
         Version     = $version
         Tag         = $tag
         ArchiveName = $archiveName
-        ShaName     = $shaName
         ArchiveId   = $archiveAsset.id
-        ShaId       = $shaAsset.id
+        ManifestId  = $manifestAsset.id
     }
 }
 
@@ -665,26 +690,21 @@ function Resolve-ReleaseAuthenticated {
 # checksum verification (mandatory -- there is no -SkipVerify)
 # ---------------------------------------------------------------------------
 
-# The .sha256 asset holds one line per asset built in that release job (raw sha256sum
-# output), so this must pick the line whose filename field matches our archive -- not just
-# read the first line. Mirrors install.sh's _extract_expected_digest.
+# Checks the archive against the release manifest. This script does not check the
+# manifest's signatures: Windows PowerShell 5.1 has nothing that can, and the script is
+# itself trusted only as far as the HTTPS connection it came over. `dira update` checks
+# them from then on. Mirrors install.sh's verify_checksum.
 function Test-Checksum {
-    param([string]$ShaFile, [string]$WantName, [string]$FilePath)
-    $expected = $null
-    foreach ($line in Get-Content -Path $ShaFile) {
-        if (-not $line) { continue }
-        $parts = $line -split '\s+', 2
-        if ($parts.Count -lt 2) { continue }
-        # A leading '*' on the filename marks sha256sum "binary mode" -- strip it.
-        $fname = $parts[1].TrimStart('*').Trim()
-        if ($fname.ToLowerInvariant() -eq $WantName.ToLowerInvariant()) {
-            $expected = $parts[0]
-            break
-        }
+    param([string]$ManifestFile, [string]$Version, [string]$WantName, [string]$FilePath)
+    $manifest = Get-Content -Path $ManifestFile -Raw | ConvertFrom-Json
+    if ($manifest.version -ne $Version) {
+        Write-Err "the release manifest is not for dira $Version -- aborting"
     }
-    if (-not $expected) {
-        Write-Err "checksum file has no entry for $WantName"
+    $artifact = $manifest.artifacts | Where-Object { $_.name -eq $WantName } | Select-Object -First 1
+    if (-not $artifact) {
+        Write-Err "release $Version has no file named $WantName"
     }
+    $expected = [string]$artifact.sha256
     $actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash
     $expectedLower = $expected.ToLowerInvariant()
     $actualLower = $actual.ToLowerInvariant()
@@ -715,7 +735,21 @@ function Test-DevInstall {
     $item = Get-Item -Path $Path -Force -ErrorAction SilentlyContinue
     if (-not $item -or -not $item.LinkType) { return $false }
     $targetStr = @($item.Target) -join ';'
+    # Cargo's own marker files, for a build outside a directory called target\.
+    foreach ($t in @($item.Target)) {
+        if (-not $t) { continue }
+        $full = if ([IO.Path]::IsPathRooted($t)) { $t } else { Join-Path (Split-Path $Path) $t }
+        $dir = Split-Path $full
+        if ((Test-Path (Join-Path $dir '.cargo-lock')) -or (Test-Path (Join-Path $dir '.fingerprint'))) { return $true }
+    }
     return ($targetStr -match '[\\/]target[\\/](release|debug)[\\/]')
+}
+
+# The major version of the dira.exe at $Exe, or '' if it does not say.
+function Get-InstalledMajor {
+    param([string]$Exe)
+    if ((Get-ExeOutput -Exe $Exe -Arguments @('--version')) -match '^dira (\d+)\.') { return $Matches[1] }
+    return ''
 }
 
 # Move-IntoPlace <name> <source-file> <dest-dir> -- stages into a same-directory temp file,
@@ -826,6 +860,163 @@ function Add-UserPath {
 # uninstall (binaries + scheduled task only -- never config or data)
 # ---------------------------------------------------------------------------
 
+# The logon task or Run key that the dira.exe at $Exe registers. Its settings folder ends
+# the way that name does: dira and DiraDaemon in 0.x, dira-v1-work and DiraDaemon-v1-work
+# here. The version number does not tell. DIRA_CONFIG_DIR would put another folder in its
+# place.
+function Get-ServiceName {
+    param([string]$Exe)
+    $configDir = $env:DIRA_CONFIG_DIR
+    try {
+        $env:DIRA_CONFIG_DIR = $null
+        $config = Get-ExeOutput -Exe $Exe -Arguments @('config', 'path')
+    } finally {
+        $env:DIRA_CONFIG_DIR = $configDir
+    }
+    if ($config -match '[\\/]dirahq[\\/]dira([^\\/]*)[\\/]') { return "DiraDaemon$($Matches[1])" }
+    return 'DiraDaemon'
+}
+
+# True if $Path is $BinDir, however it is spelled. A junction, a mapped drive and a short
+# name all give one folder another name, so this puts a file in the one and looks for it in
+# the other.
+function Test-IsBinDir {
+    param([string]$Path, [string]$BinDir)
+    if ($Path.TrimEnd('\', '/') -eq $BinDir.TrimEnd('\', '/')) { return $true }
+    $name = ".dira-probe.$([guid]::NewGuid().ToString('N'))"
+    try {
+        [IO.File]::WriteAllText([IO.Path]::Combine($BinDir, $name), '')
+        return [IO.File]::Exists([IO.Path]::Combine($Path, $name))
+    } catch {
+        Write-DebugLog "could not compare '$Path' with '$BinDir': $($_.Exception.Message)"
+        return $false
+    } finally {
+        Remove-Item -LiteralPath (Join-Path $BinDir $name) -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Whose the logon task or Run key $Name is: 'own' if it starts the dirad.exe in $BinDir,
+# 'other' if it starts another install's, which keeps it, or 'none'.
+function Get-ServiceOwner {
+    param([string]$Name, [string]$BinDir)
+    $commands = @()
+    # Each on its own: where the task cannot be read, dira will have used the Run key.
+    try {
+        $commands += @(Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue |
+                ForEach-Object { $_.Actions } | ForEach-Object { "$($_.Execute)" })
+    } catch {
+        Write-DebugLog "could not read the logon task '$Name': $($_.Exception.Message)"
+    }
+    try {
+        $commands += @(Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name $Name -ErrorAction SilentlyContinue |
+                ForEach-Object { "$($_.$Name)" })
+    } catch {
+        Write-DebugLog "could not read the Run key '$Name': $($_.Exception.Message)"
+    }
+    # The Run key quotes the path and adds arguments.
+    $dirs = @($commands | ForEach-Object { if ($_ -match '^\s*"?(.+?)[\\/]dirad\.exe') { $Matches[1] } })
+    if ($dirs.Count -eq 0) { return 'none' }
+    if (@($dirs | Where-Object { Test-IsBinDir -Path $_ -BinDir $BinDir }).Count -gt 0) { return 'own' }
+    return 'other'
+}
+
+# Is a program running from the file $Path? Windows lets nobody write to one that is.
+function Test-IsRunning {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    try {
+        [System.IO.File]::Open($Path, 'Open', 'ReadWrite', 'None').Dispose()
+    } catch [System.IO.IOException] {
+        return $true
+    } catch {
+        Write-DebugLog "could not open ${Path}: $($_.Exception.Message)"
+    }
+    return $false
+}
+
+# Whose the running daemon is, from $Status, the output of `daemon status --json`: 'own' if
+# it is the dirad.exe in $BinDir, 'other', or 'none'.
+function Get-DaemonOwner {
+    param([string]$Status, [string]$BinDir)
+    if ($Status -match '"state":\s*"down"') { return 'none' }
+    $path = $null
+    if ($Status -match '"pid":\s*(\d+)') {
+        $daemonId = $Matches[1]
+        $path = (Get-Process -Id $daemonId -ErrorAction SilentlyContinue).Path
+        if (-not $path) {
+            # A 32-bit PowerShell cannot look into a 64-bit process.
+            try {
+                $path = (Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$daemonId" -ErrorAction SilentlyContinue).ExecutablePath
+            } catch {
+                Write-DebugLog "could not look up process ${daemonId}: $($_.Exception.Message)"
+            }
+        }
+    }
+    if ($path) {
+        $own = Test-IsBinDir -Path (Split-Path -Parent $path) -BinDir $BinDir
+    } else {
+        # A busy daemon gives no pid, and one started as administrator hides its file.
+        $own = Test-IsRunning -Path (Join-Path $BinDir 'dirad.exe')
+    }
+    if ($own) { return 'own' }
+    return 'other'
+}
+
+# Remove the logon task and the Run key $Name, best-effort. `dira daemon install` falls back
+# to an HKCU Run key when schtasks needs elevation, so this must sweep BOTH -- a stale Run key
+# would relaunch a binary that is gone.
+function Unregister-LogonService {
+    param([string]$Name)
+    try {
+        Unregister-ScheduledTask -TaskName $Name -Confirm:$false -ErrorAction SilentlyContinue
+    } catch {
+        Write-DebugLog "Unregister-ScheduledTask failed (ignored, best-effort): $($_.Exception.Message)"
+    }
+    try {
+        Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name $Name -ErrorAction SilentlyContinue
+    } catch {
+        Write-DebugLog "Run-key removal failed (ignored, best-effort): $($_.Exception.Message)"
+    }
+}
+
+# Stop the daemon and remove the service that the dira.exe at $Exe started, and no other
+# copy's. Says whether a daemon was stopped.
+function Invoke-TearDown {
+    param([string]$Exe, [string]$BinDir)
+    $name = Get-ServiceName -Exe $Exe
+    $service = Get-ServiceOwner -Name $name -BinDir $BinDir
+    if ($service -eq 'other') {
+        Write-Info "leaving the dirad service alone -- it belongs to another copy of dira"
+    }
+    $status = Get-ExeOutput -Exe $Exe -Arguments @('daemon', 'status', '--json')
+    if (-not $status) {
+        # Before 0.12 a dira cannot say which daemon runs.
+        if ($service -eq 'other') { return $false }
+        $code = Invoke-BestEffort -Exe $Exe -Arguments @('daemon', 'status')
+        Invoke-BestEffort -Exe $Exe -Arguments @('daemon', 'stop') | Out-Null
+        Invoke-BestEffort -Exe $Exe -Arguments @('daemon', 'uninstall') | Out-Null
+        return ($code -eq 0)
+    }
+    # `daemon stop` and `daemon uninstall` both stop whichever daemon runs.
+    $daemon = Get-DaemonOwner -Status $status -BinDir $BinDir
+    if ($daemon -eq 'own') {
+        Invoke-BestEffort -Exe $Exe -Arguments @('daemon', 'stop') | Out-Null
+    }
+    if ($service -eq 'own') {
+        if ($daemon -eq 'other') {
+            Unregister-LogonService -Name $name
+        } else {
+            Invoke-BestEffort -Exe $Exe -Arguments @('daemon', 'uninstall') | Out-Null
+        }
+    }
+    # A hook of a running agent starts a daemon that is down.
+    $status = Get-ExeOutput -Exe $Exe -Arguments @('daemon', 'status', '--json')
+    if ((Get-DaemonOwner -Status $status -BinDir $BinDir) -eq 'own') {
+        Invoke-BestEffort -Exe $Exe -Arguments @('daemon', 'stop') | Out-Null
+    }
+    return ($daemon -eq 'own')
+}
+
 function Uninstall-Dira {
     param([string]$BinDir, [bool]$Force)
     $diraExe = Join-Path $BinDir 'dira.exe'
@@ -855,32 +1046,18 @@ function Uninstall-Dira {
                 return
             }
         }
-
-        if (Test-Path -Path $diraExe) {
-            Invoke-BestEffort -Exe $diraExe -Arguments @('daemon', 'stop') | Out-Null
-        }
     }
 
     # Best-effort scheduled-task teardown, independent of whether the binaries are still
     # present -- a stray task from a previous install must still go.
-    $tornDown = $false
     if (Test-Path -Path $diraExe) {
-        $tornDown = (Invoke-BestEffort -Exe $diraExe -Arguments @('daemon', 'uninstall')) -eq 0
+        Invoke-TearDown -Exe $diraExe -BinDir $BinDir | Out-Null
     }
-    if (-not $tornDown) {
-        try {
-            Unregister-ScheduledTask -TaskName 'DiraDaemon' -Confirm:$false -ErrorAction SilentlyContinue
-        } catch {
-            Write-DebugLog "Unregister-ScheduledTask failed (ignored, best-effort): $($_.Exception.Message)"
-        }
-        # `dira daemon install` falls back to an HKCU Run key when schtasks needs
-        # elevation, so the fallback teardown must sweep BOTH artifacts -- a stale
-        # Run key would relaunch a binary this uninstall is about to delete.
-        try {
-            Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'DiraDaemon' -ErrorAction SilentlyContinue
-        } catch {
-            Write-DebugLog "Run-key removal failed (ignored, best-effort): $($_.Exception.Message)"
-        }
+    # As in cli/core/src/instance.rs. A 0.x task has another name and is not this
+    # installer's to remove.
+    $taskName = if ($env:DIRA_INSTANCE) { "DiraDaemon-v1-$env:DIRA_INSTANCE" } else { 'DiraDaemon-v1' }
+    if ((Get-ServiceOwner -Name $taskName -BinDir $BinDir) -ne 'other') {
+        Unregister-LogonService -Name $taskName
     }
 
     if (-not $installed) {
@@ -919,6 +1096,7 @@ function Invoke-Main {
         [switch]$NoDaemon,
         [switch]$NoInteractive,
         [switch]$Force,
+        [switch]$AllowMajor,
         [switch]$Uninstall,
         [switch]$Help,
         [switch]$ChannelExplicit
@@ -948,6 +1126,8 @@ function Invoke-Main {
     # 3. bin dir -- %USERPROFILE%\.local\bin is the Windows peer convention (Claude Code
     # uses exactly this path).
     $resolvedBinDir = if ($BinDir) { $BinDir } else { Join-Path $env:USERPROFILE '.local\bin' }
+    # A relative folder is relative to PowerShell's location, which .NET knows nothing of.
+    $resolvedBinDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($resolvedBinDir)
 
     # 4. auth token: GH_TOKEN wins if both are set (matches `gh`'s own precedence).
     $repo = if ($env:DIRA_REPO) { $env:DIRA_REPO } else { 'dodi-smart/dirahq-cli' }
@@ -970,6 +1150,7 @@ function Invoke-Main {
     $tmp = Join-Path $env:TEMP "dira-install.$([guid]::NewGuid().ToString('N').Substring(0, 8))"
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
     try {
+        $manifestName = 'release-manifest.json'
         # 7. version + asset resolution.
         #
         # A token is an optimization on a public repo, never a requirement: it
@@ -986,31 +1167,35 @@ function Invoke-Main {
         # rejected bearer, to the plain public asset URLs.
         if ($token) {
             try {
-                $release = Resolve-ReleaseAuthenticated -VersionPin $Version -Channel $effectiveChannel -Repo $repo -ApiUrl $apiUrl -Token $token -Target $resolvedTarget
+                $release = Resolve-ReleaseAuthenticated -VersionPin $Version -Channel $effectiveChannel -Repo $repo -ApiUrl $apiUrl -Token $token -Target $resolvedTarget -ManifestName $manifestName
             } catch {
                 if ($script:LastGhApiStatus -ne 401) { throw }
                 Write-Warn "GITHUB_TOKEN/GH_TOKEN was rejected by GitHub (401) -- ignoring it and continuing anonymously. Unset or replace that token to silence this."
                 $token = ''
-                $release = Resolve-ReleaseUnauthenticated -VersionPin $Version -Channel $effectiveChannel -Repo $repo -ApiUrl $apiUrl -DownloadUrl $downloadUrl -Target $resolvedTarget
+                $release = Resolve-ReleaseUnauthenticated -VersionPin $Version -Channel $effectiveChannel -Repo $repo -ApiUrl $apiUrl -DownloadUrl $downloadUrl -Target $resolvedTarget -ManifestName $manifestName
             }
         } else {
-            $release = Resolve-ReleaseUnauthenticated -VersionPin $Version -Channel $effectiveChannel -Repo $repo -ApiUrl $apiUrl -DownloadUrl $downloadUrl -Target $resolvedTarget
+            $release = Resolve-ReleaseUnauthenticated -VersionPin $Version -Channel $effectiveChannel -Repo $repo -ApiUrl $apiUrl -DownloadUrl $downloadUrl -Target $resolvedTarget -ManifestName $manifestName
         }
         Write-Info "installing dira $($release.Version) ($resolvedTarget)"
 
-        # 8. download
+        # 8. download. The manifest first: a release without one is not finished.
         $localArchive = Join-Path $tmp $release.ArchiveName
-        $localSha = Join-Path $tmp $release.ShaName
+        $localManifest = Join-Path $tmp $manifestName
         if ($token) {
+            Save-AssetById -ApiUrl $apiUrl -Repo $repo -AssetId $release.ManifestId -Token $token -OutFile $localManifest
             Save-AssetById -ApiUrl $apiUrl -Repo $repo -AssetId $release.ArchiveId -Token $token -OutFile $localArchive
-            Save-AssetById -ApiUrl $apiUrl -Repo $repo -AssetId $release.ShaId -Token $token -OutFile $localSha
         } else {
+            try {
+                Save-Download -Url $release.ManifestUrl -OutFile $localManifest
+            } catch {
+                Write-Err (Get-NoManifestMessage $release.Tag)
+            }
             Save-Download -Url $release.ArchiveUrl -OutFile $localArchive
-            Save-Download -Url $release.ShaUrl -OutFile $localSha
         }
 
         # 9. checksum verification is mandatory.
-        Test-Checksum -ShaFile $localSha -WantName $release.ArchiveName -FilePath $localArchive
+        Test-Checksum -ManifestFile $localManifest -Version $release.Version -WantName $release.ArchiveName -FilePath $localArchive
 
         # 10. extract; the zip root is flat (dira.exe + dirad.exe, no leading dir).
         $extractDir = Join-Path $tmp 'extract'
@@ -1030,10 +1215,17 @@ function Invoke-Main {
         # are exactly what the release published.
         Unblock-File -Path $extractedDira, $extractedDirad -ErrorAction SilentlyContinue
 
-        # 11. existing-install checks, before writing anything.
-        New-Item -ItemType Directory -Path $resolvedBinDir -Force | Out-Null
         $installedDira = Join-Path $resolvedBinDir 'dira.exe'
         $installedDirad = Join-Path $resolvedBinDir 'dirad.exe'
+
+        # 11. was a daemon already running, before we touch anything?
+        $daemonWasRunning = $false
+        if (Test-Path -Path $installedDira) {
+            $daemonWasRunning = (Invoke-BestEffort -Exe $installedDira -Arguments @('daemon', 'status')) -eq 0
+        }
+
+        # 12. existing-install checks, before writing anything.
+        New-Item -ItemType Directory -Path $resolvedBinDir -Force | Out-Null
 
         if (Test-ExistsOrLink $installedDira) {
             if (Test-DevInstall -Path $installedDira) {
@@ -1048,12 +1240,22 @@ function Invoke-Main {
                 Write-Info "dira $($release.Version) is already installed at $resolvedBinDir -- nothing to do."
                 return
             }
-        }
-
-        # 12. was a daemon already running, before we touch anything?
-        $daemonWasRunning = $false
-        if (Test-Path -Path $installedDira) {
-            $daemonWasRunning = (Invoke-BestEffort -Exe $installedDira -Arguments @('daemon', 'status')) -eq 0
+            # Another major keeps its own data and service (DIRASH-0072). Overwriting its
+            # binaries would leave that service running this version.
+            $installedMajor = Get-InstalledMajor -Exe $installedDira
+            $newMajor = ($release.Version -split '\.')[0]
+            $majorAllowed = $AllowMajor.IsPresent -or ($env:DIRA_ALLOW_MAJOR -eq '1')
+            if ($installedMajor -and ($installedMajor -ne $newMajor)) {
+                if (-not $majorAllowed) {
+                    Write-Err "$resolvedBinDir has dira $installedMajor.x, a different major version. Nothing was changed. Install this one beside it with -BinDir <DIR>, or replace it with -AllowMajor."
+                }
+                # Only the old binary knows its own task. Left behind, that task would start
+                # the new dirad beside the new one's. Step 14 starts a daemon of this version
+                # in place of one that ran.
+                if (Invoke-TearDown -Exe $installedDira -BinDir $resolvedBinDir) { $startDaemon = $true }
+                # This version cannot restart another major's daemon.
+                $daemonWasRunning = $false
+            }
         }
 
         # 13. atomic install.
@@ -1160,7 +1362,7 @@ function Invoke-Main {
     }
 }
 
-Invoke-Main -Version $Version -Channel $Channel -Prerelease:$Prerelease -BinDir $BinDir -Target $Target -Daemon:$Daemon -Service:$Service -NoService:$NoService -NoDaemon:$NoDaemon -NoInteractive:$NoInteractive -Force:$Force -Uninstall:$Uninstall -Help:$Help -ChannelExplicit:($PSBoundParameters.ContainsKey('Channel') -or [bool]$env:DIRA_CHANNEL)
+Invoke-Main -Version $Version -Channel $Channel -Prerelease:$Prerelease -BinDir $BinDir -Target $Target -Daemon:$Daemon -Service:$Service -NoService:$NoService -NoDaemon:$NoDaemon -NoInteractive:$NoInteractive -Force:$Force -AllowMajor:$AllowMajor -Uninstall:$Uninstall -Help:$Help -ChannelExplicit:($PSBoundParameters.ContainsKey('Channel') -or [bool]$env:DIRA_CHANNEL)
 # Make the contract stated at the top of this file literally true for every
 # caller: a run that reached here did not throw, so it succeeded, and it must
 # leave $LASTEXITCODE at 0 -- not merely "at 0 or untouched". `Invoke-BestEffort`

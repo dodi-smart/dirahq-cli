@@ -1,0 +1,28 @@
+[package]
+name = "dira-release"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The signed release manifest: what `dira update` verifies and the release workflow signs."
+
+# Release tooling, never shipped: build-release.yml packages `dira` and `dirad`.
+[[bin]]
+name = "dira-release"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+slh-dsa.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

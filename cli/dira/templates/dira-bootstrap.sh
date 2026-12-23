@@ -145,8 +145,8 @@ install_dira() {
       ;;
   esac
   base="https://github.com/$repo/releases/download/v$version"
-  tarball="dira-$version-$target.tar.gz"
-  shafile="dira-$version-$target.sha256"
+  tarball="dira-v$version-$target.tar.gz"
+  shafile="dira-v$version-$target.sha256"
   tmp="$(mktemp -d)" || return 1
   log "downloading $base/$tarball"
   if [ -n "$expected" ] && [ "$version" = "$pinned_version" ]; then

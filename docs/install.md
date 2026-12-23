@@ -11,7 +11,7 @@ irm https://dirahq.sh/install.ps1 | iex
 Use `install.sh` on Linux and macOS (including WSL2), and `install.ps1` on native Windows
 -- see [Windows](#windows) below. Both download from the landing site (vendored,
 byte-identical copies of the scripts at the root of this repo), do nothing until their
-very last line, and every download is **sha256-verified before anything is installed —
+very last line, and every download is **checked against the release manifest before anything is installed —
 there is no `--no-verify` escape hatch.** `install.ps1` is a section-for-section port of
 `install.sh`: same step order, same environment variables, same guarantees, translated to
 PowerShell flag syntax (`-Version` instead of `--version`, etc.) — see
@@ -51,6 +51,7 @@ universal macOS binary and the statically-linked musl binaries make both unneces
 | `--no-daemon` | — | off — never start, restart, or install the daemon, even if one is already running |
 | `--no-interactive` | `DIRA_NO_INTERACTIVE=1` | off — never prompt, even on a terminal |
 | `--force` | — | off — overwrite a `just install` dev symlink; skip the `--uninstall` confirmation |
+| `--allow-major` | `DIRA_ALLOW_MAJOR=1` | off — replace an install of a different major version ([why it refuses](#side-by-side-with-another-version)) |
 | `--uninstall` | — | off — remove `dira` + `dirad` (never config or data; see [Uninstalling](#uninstalling)) |
 | `-h`, `--help` | — | show usage and exit |
 
@@ -68,6 +69,7 @@ universal macOS binary and the statically-linked musl binaries make both unneces
 | `GITHUB_TOKEN` / `GH_TOKEN` | Bearer token for the authenticated-asset path — raises GitHub's 60/hr-per-IP anonymous rate limit; `GH_TOKEN` wins if both are set | unset — unauthenticated public path |
 | `DIRA_START_DAEMON` | Same as `--daemon` (set to `1`) | `0` |
 | `DIRA_INSTALL_SERVICE` | Same as `--service` (set to `1`) | `0` |
+| `DIRA_ALLOW_MAJOR` | Same as `--allow-major` (set to `1`) | `0` |
 | `DIRA_NO_INTERACTIVE` | Same as `--no-interactive` (set to `1`) | `0` |
 | `DIRA_ALLOW_ROOT` | Silence the "running as root" warning (set to `1`) | `0` |
 | `DIRA_DEBUG` | Verbose debug output on stderr (set to `1`) | `0` |
@@ -112,9 +114,10 @@ powershell -ExecutionPolicy Bypass -File install.ps1 [FLAGS]
 | `-BinDir <DIR>` | `DIRA_BIN_DIR` | `$env:USERPROFILE\.local\bin` |
 | `-Target <TRIPLE>` | `DIRA_TARGET` | auto-detected (`x86_64-pc-windows-msvc` / `aarch64-pc-windows-msvc`) |
 | `-Daemon` | `DIRA_START_DAEMON=1` | off — start `dirad` after installing |
-| `-Service` | `DIRA_INSTALL_SERVICE=1` | off — register a `DiraDaemon` scheduled task (`dira daemon install`) |
+| `-Service` | `DIRA_INSTALL_SERVICE=1` | off — register a `DiraDaemon-v1` scheduled task (`dira daemon install`) |
 | `-NoDaemon` | — | off — never start, restart, or install the daemon, even if one is already running |
 | `-Force` | — | off — overwrite a dev-build symlink; skip the `-Uninstall` confirmation |
+| `-AllowMajor` | `DIRA_ALLOW_MAJOR=1` | off — replace an install of a different major version |
 | `-Uninstall` | — | off — remove `dira.exe` + `dirad.exe` (never config or data) |
 | `-Help` | — | show usage and exit |
 
@@ -131,8 +134,9 @@ terminal for the change to show up elsewhere.
 
 Uninstalling mirrors [Uninstalling](#uninstalling) below: `-Uninstall` (add `-Force` to
 skip the confirmation prompt) asks for confirmation, stops the daemon, best-effort tears
-down the `DiraDaemon` scheduled task, then removes `dira.exe` + `dirad.exe`. Config and
-data are never touched.
+down the `DiraDaemon-v1` scheduled task, then removes `dira.exe` + `dirad.exe`. A task that
+starts another copy of dira is left alone, and so is another copy's daemon. Config and data
+are never touched.
 
 ### WSL2
 
@@ -143,36 +147,33 @@ run under `pwsh` on Linux or macOS (including WSL) and points back at `install.s
 
 ## Verifying checksums by hand
 
-Every release attaches one `dira-<version>-<target>.sha256` per archive, in the same
-format `sha256sum` itself produces (`<hash>  <filename>`, two spaces). If the tarball and
-its `.sha256` are in the same directory, verification is a one-liner:
+Every release attaches `release-manifest.json`, which lists the sha256 of each archive.
+`install.sh`, `install.ps1` and `dira update` all take the digest from there. The same digests
+are in `checksums.txt`, in the format `sha256sum -c` reads:
 
 ```sh
-curl -fsSLO "https://github.com/dodi-smart/dirahq-cli/releases/download/v<version>/dira-<version>-<target>.tar.gz"
-curl -fsSLO "https://github.com/dodi-smart/dirahq-cli/releases/download/v<version>/dira-<version>-<target>.sha256"
-sha256sum -c "dira-<version>-<target>.sha256"        # Linux
-shasum -a 256 -c "dira-<version>-<target>.sha256"     # macOS
+base="https://github.com/dodi-smart/dirahq-cli/releases/download/v<version>"
+curl -fsSLO "$base/dira-v<version>-<target>.tar.gz"
+curl -fsSLO "$base/checksums.txt"
+sha256sum --ignore-missing -c checksums.txt        # Linux
+shasum -a 256 --ignore-missing -c checksums.txt    # macOS
 ```
 
-`install.sh` does the equivalent internally (`_extract_expected_digest` in the script),
-matching the checksum file's filename field rather than trusting line order — a `.sha256`
-file may in principle carry more than one line, one per asset built in that release job.
-
-Each release also carries an aggregate `checksums.txt` (all legs' `.sha256` files
-concatenated, sorted by filename) purely for human convenience — `install.sh` never reads
-it; it always verifies against the per-asset `.sha256` for the exact target it downloaded.
+The manifest is signed, and `dira update` checks the signatures. The installers cannot: they
+trust the HTTPS connection they were downloaded over. To check a release's signatures by hand,
+see [release-signing.md](release-signing.md#checking-a-release-by-hand).
 
 ## Manual / air-gapped install
 
 To install without letting `install.sh` reach GitHub at all — a machine with no outbound
-network, or one you'd rather not hand a bearer token to — download the tarball and its
-checksum through whatever channel you have (another machine, a mirror, a USB stick), put
+network, or one you'd rather not hand a bearer token to — download the tarball and
+`release-manifest.json` through whatever channel you have (another machine, a mirror, a USB stick), put
 them in one directory, then point the installer at that directory with `DIRA_DOWNLOAD_URL`
 using a `file://` URL:
 
 ```sh
 mkdir -p /tmp/dira-offline
-cp dira-<version>-<target>.tar.gz dira-<version>-<target>.sha256 /tmp/dira-offline/
+cp dira-v<version>-<target>.tar.gz release-manifest.json /tmp/dira-offline/
 DIRA_DOWNLOAD_URL="file:///tmp/dira-offline" \
   DIRA_VERSION=<version> \
   DIRA_TARGET=<target> \
@@ -247,26 +248,61 @@ sh install.sh --uninstall
 ```
 
 This asks for confirmation (unless `--force`), stops the daemon, tears down any
-launchd agent (`~/Library/LaunchAgents/sh.dirahq.dirad.plist`) or systemd-user unit
-(`~/.config/systemd/user/dirad.service`) it finds — even if the binaries themselves are
-already gone — then removes `dira` and `dirad` from the bin directory. It refuses outright
-on a `just install` dev symlink; that's not its install to remove.
+launchd agent (`~/Library/LaunchAgents/sh.dirahq.dirad-v1.plist`) or systemd-user unit
+(`~/.config/systemd/user/dirad-v1.service`) it finds — even if the binaries themselves are
+already gone — then removes `dira` and `dirad` from the bin directory. A service that starts
+another copy of dira, from another directory, is left alone, and so is another copy's daemon.
+It refuses outright on a `just install` dev symlink; that's not its install to remove.
 
 **What is *not* removed:** config, local capture data, and cache. Uninstalling only ever
 touches the two binaries and the service unit. To see exactly where your config lives,
 run `dira config path` before uninstalling (the uninstaller prints it too, if `dira` is
-still runnable at that point). By default (`ProjectDirs::from("sh", "dirahq", "dira")`):
+still runnable at that point). By default:
 
 | | macOS | Linux |
 |---|---|---|
-| Config (`config.toml`) + local DB (`dira.db`) | `~/Library/Application Support/sh.dirahq.dira/` | `${XDG_CONFIG_HOME:-~/.config}/dira/`, `${XDG_DATA_HOME:-~/.local/share}/dira/` |
-| Cache (update-check cache only) | `~/Library/Caches/sh.dirahq.dira/` | `${XDG_CACHE_HOME:-~/.cache}/dira/` |
+| Config (`config.toml`) + local DB (`dira.db`) | `~/Library/Application Support/sh.dirahq.dira-v1/` | `${XDG_CONFIG_HOME:-~/.config}/dira-v1/`, `${XDG_DATA_HOME:-~/.local/share}/dira-v1/` |
+| Cache (update-check cache only) | `~/Library/Caches/sh.dirahq.dira-v1/` | `${XDG_CACHE_HOME:-~/.cache}/dira-v1/` |
 
 To remove data too: reinstall dira and run `dira nuke` (`--yes` to skip the prompt), or
 delete those directories by hand. `dira nuke` deletes every locally-stored event and token
 row — the full statistics history on this device — but **keeps the device identity, signing
 key, cloud link, and config**; it does not touch anything already synced to the cloud, and
 it does not remove the installed binaries (that's what `--uninstall` is for).
+
+## Side by side with another version
+
+dira 1.x keeps its data, settings, service and device key apart from 0.x, so an installed 0.x is
+never read or changed. The two only meet if you put them in the same directory, because both are
+called `dira`. The installer refuses to do that. Give 1.x a directory of its own:
+
+```sh
+curl -fsSL https://dirahq.sh/install | sh -s -- --bin-dir ~/.dira-1/bin
+```
+
+To replace 0.x instead, pass `--allow-major`. That removes the 0.x service, and if its daemon was
+running, a 1.x daemon is started in its place, also with `--no-service`.
+
+A harness has one hook config, so its hooks call one of the two. With 0.x already set up, they
+keep calling 0.x, and the 1.x copy records nothing from them.
+
+A 0.x install does not move to 1.x by itself. Its `dira update` reports the new version, fails
+with a 404 and changes nothing.
+
+To run several copies of the same version, give each a name in `DIRA_INSTANCE` (1 to 16
+characters of `a-z`, `0-9` and `-`). Each name has its own directories, socket, port, device key
+and service:
+
+```sh
+DIRA_INSTANCE=work dira daemon install
+DIRA_INSTANCE=work dira status
+```
+
+Harness hooks report to the instance named in the environment the harness was started from.
+OpenCode is the exception: its plugin always reports to the default instance.
+
+All instances of one install share its binaries. An update restarts the daemon of the instance
+that ran it. Restart the others yourself with `DIRA_INSTANCE=<name> dira daemon restart`.
 
 ## `dira update` semantics
 
@@ -278,24 +314,31 @@ daemon. It reuses `install.sh`'s own environment variables where they overlap
 
 | Flag | Default | Behavior |
 |---|---|---|
-| `--check` | off | Resolve only — never downloads, never touches a binary. Exits `0` in every non-error case, including offline, so it's safe to run speculatively. Also refreshes the cache behind the passive "update available" notice (see below). |
+| `--check` | off | Resolve and verify only — never downloads an archive, never touches a binary. Exits `0` in every non-error case, including offline, so it's safe to run speculatively. Also refreshes the cache behind the passive "update available" notice (see below). |
 | `--version <VERSION>` | resolve `latest` | Update **or downgrade** to this exact version — downgrading is allowed. |
 | `--channel <CHANNEL>` | `stable` | `stable` \| `prerelease` |
-| `--force` | off | Skip the dev-install guard — but only for a symlinked (`just install`) dev install. Never bypasses sha256 verification, and never overrides a build actually running out of `target/{release,debug}` (there is no "old" binary to overwrite in that case). |
+| `--force` | off | Skip the dev-install guard — but only for a symlinked (`just install`) dev install. Never bypasses signature or sha256 checks, and never lets a development build replace an install. |
+| `--allow-major` | off | Install a different major version without asking. |
 | `--no-restart` | off | Swap the binaries but leave a running daemon on the old version. |
-| `--bin-dir <DIR>` | alongside the running `dira` (`DIRA_BIN_DIR` env, or scanned off `PATH`) | Install directory for the new binaries. |
+| `--bin-dir <DIR>` | alongside the running `dira` (or `DIRA_BIN_DIR`) | Install directory for the new binaries. |
 
 **Channels and pinning.** `--channel prerelease` opts into the newest `…-develop.N`
 build; the default `stable` channel only ever resolves a clean `x.y.z` release. `--version`
 overrides channel resolution entirely and pins to (or downgrades to) that exact tag.
 
+**What makes a release installable.** Every release carries a manifest with two signatures,
+Ed25519 and SLH-DSA. Both must verify against keys built into `dira`. The manifest is uploaded
+last, so a release that is still being built is not offered.
+
+**Major versions.** Background updates stay within the installed major version. `dira update`
+tells you when a release is a new major and asks before installing it. In a script, add
+`--allow-major`.
+
 **The dev-install refusal.** `dira update` refuses to run at all against a `just install`
 setup: a `dira` that is a **symlink** into `target/{release,debug}` is refused unless
 `--force` (the symlink is just a pointer — overwriting it costs nothing real); a `dira`
-that **is itself** a `target/{release,debug}` build (running via `cargo run`, or invoking
-`./target/debug/dira update` directly) is refused *unconditionally*, `--force` included —
-there is no old binary to replace, only the build directory `cargo` is about to rebuild
-into. Use `just install` to update a contributor checkout instead.
+that **is itself** a development build, meaning any binary the release workflow did not make, is
+refused *unconditionally*, `--force` included. Use `just install` to update a contributor checkout instead.
 
 **Atomicity and rollback.** Both binaries are staged into `.{name}.new.<pid>` next to their
 final path and `rename(2)`d into place — never opened for writing at the final path, which
@@ -328,7 +371,7 @@ every 24h after a successful check (6h after a failed one). It's suppressed by:
 - `DIRA_NO_UPDATE_CHECK=1` (or any value other than `0`)
 - the `update.check` config knob set to `off` (`dira config set update.check off`, or
   `DIRA_UPDATE__CHECK=false` — the config layer's usual `__` → `.` env mapping)
-- running a `target/{release,debug}` dev build
+- running a development build
 
 The first four only suppress *printing*; the config knob and a dev build also stop the
 background refresh itself.
@@ -344,7 +387,8 @@ move backwards deliberately, or `--channel prerelease` to keep following prerele
 
 `install.sh` and `dira update`:
 
-- **Do** verify a sha256 checksum before installing anything, unconditionally.
+- **Do** check the archive against the release manifest before installing anything,
+  unconditionally. `dira update` also checks who signed the manifest.
 - **Do not** edit any dotfile — PATH hints are printed, never applied.
 - **Do** register `dirad` as a **per-user** login service (a launchd agent, a systemd
   `--user` unit, or a Windows logon task), so capture survives reboots. It needs no
@@ -366,9 +410,10 @@ move backwards deliberately, or `--channel prerelease` to keep following prerele
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `dira: command not found` right after install | The bin dir isn't on `PATH` yet | See [Adding `~/.local/bin` to PATH](#adding-localbin-to-path); start a new shell after editing your rc file |
-| `checksum mismatch for dira-<version>-<target>.tar.gz` | Corrupted download, a captive/corporate proxy rewriting the response, or a genuinely tampered mirror | Re-run the install (transient network corruption is common); if it persists behind a proxy, compare against the `.sha256` [by hand](#verifying-checksums-by-hand) from an unproxied network |
-| `dira update`/`install.sh` restart reports `could not restart the launchd agent automatically` | `launchctl kickstart` and the `launchctl stop` fallback both failed (agent not loaded, wrong user session) | Run the printed command yourself: `launchctl kickstart -k gui/$(id -u)/sh.dirahq.dirad` |
-| `dira update`/`install.sh` restart reports `could not restart the systemd-user unit automatically` | Usually a **headless box without `loginctl enable-linger`**, so `systemctl --user` can't reach the user's systemd instance outside an active login session | `sudo loginctl enable-linger "$USER"`, then retry `dira daemon restart`; or run `systemctl --user restart dirad.service` yourself once linger is enabled |
+| `checksum mismatch for dira-v<version>-<target>.tar.gz` | Corrupted download, a captive/corporate proxy rewriting the response, or a genuinely tampered mirror | Re-run the install (transient network corruption is common); if it persists behind a proxy, compare against `checksums.txt` [by hand](#verifying-checksums-by-hand) from an unproxied network |
+| `dira update`/`install.sh` restart reports `could not restart the launchd agent automatically` | `launchctl kickstart` and the `launchctl stop` fallback both failed (agent not loaded, wrong user session) | Run the printed command yourself: `launchctl kickstart -k gui/$(id -u)/sh.dirahq.dirad-v1` |
+| `dira update`/`install.sh` restart reports `could not restart the systemd-user unit automatically` | Usually a **headless box without `loginctl enable-linger`**, so `systemctl --user` can't reach the user's systemd instance outside an active login session | `sudo loginctl enable-linger "$USER"`, then retry `dira daemon restart`; or run `systemctl --user restart dirad-v1.service` yourself once linger is enabled |
 | Install refuses with `... is a 'just install' dev build symlinked at ... refusing to overwrite it` | You're installing over a contributor checkout's `just install` symlink | Pass `--force` if you really want a real install there, or `just install` to update the dev build instead |
-| `dira update` refuses even with `--force` | The **running** `dira` is itself a `target/{release,debug}` build (e.g. `cargo run -p dira -- update`) | There's no installed binary to replace — use an actual installed `dira`, or `just install` |
+| `could not get the signed manifest of release …` or `has no release-manifest.json` | The release is still being built, or it is a 0.x release, which was never signed | Try again in a few minutes. To install a 0.x version, use the installer attached to that release |
+| `dira update` refuses even with `--force` | The **running** `dira` is a development build (e.g. `cargo run -p dira -- update`) | There's no installed binary to replace — use an actual installed `dira`, or `just install` |
 | Need `jq` and don't have it | You set `GITHUB_TOKEN`/`GH_TOKEN` — the authenticated asset-resolution path requires `jq`; the normal unauthenticated path never does | Unset the token for a normal public install, or install `jq` |

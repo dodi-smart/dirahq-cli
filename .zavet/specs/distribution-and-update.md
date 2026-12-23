@@ -1,10 +1,10 @@
 ---
 title: Distribution and self-update
-version: 11
+version: 12
 origin: session
 verified: false
 confidence: high
-date: 2026-10-27
+date: 2026-12-25
 paths:
   - install.sh
   - install.ps1
@@ -12,10 +12,12 @@ paths:
   - cli/dira/src/cloud_init.rs
   - cli/dira/src/daemon.rs
   - cli/dirad/src/autoupdate.rs
+  - cli/release/**
   - cli/ipc/**
   - .github/workflows/build-release.yml
-decisions: [D-0003, D-0004, D-0006, D-0007, D-0008, D-0009, D-0011, D-0013, D-0014, D-0019, D-0021, DIRASH-0022, DIRASH-0024, DIRASH-0029, DIRASH-0031, DIRASH-0038, DIRASH-0048, DIRASH-0050]
+decisions: [D-0003, D-0004, D-0006, D-0007, D-0008, D-0009, D-0011, D-0013, D-0014, D-0019, D-0021, DIRASH-0022, DIRASH-0024, DIRASH-0029, DIRASH-0031, DIRASH-0038, DIRASH-0048, DIRASH-0050, DIRASH-0072, DIRASH-0073, DIRASH-0074, DIRASH-0075]
 checks:
+  - tampered, unsigned, replayed and half-uploaded releases are refused :: cargo test -p dira-release
   - the post-update steps honour --no-zavet and --no-cloud :: cargo test -p dira --bin dira -- update::tests::post_update_steps_honour_no_zavet_and_no_cloud
   - refresh never creates artifacts and never lowers a pin :: cargo test -p dira --bin dira -- cloud_init::tests::refresh_never_creates_artifacts_and_never_downgrades
   - distinct_event_cwds is most-recent-first and capped :: cargo test -p dira-core --lib -- store::tests::distinct_event_cwds_is_most_recent_first_and_capped
@@ -24,6 +26,7 @@ checks:
   - a newer pin is left alone :: cargo test -p dira --test cloud_init_e2e cloud_refresh_never_lowers_a_newer_pin
   - update --check --json agrees with the text verdict and always parses :: cargo test -p dira --bin dira -- update::tests::check_json_has_the_documented_shape
   - version --json names both builds and both comparisons :: cargo test -p dira --bin dira -- daemon::probe_tests::version_json_has_the_documented_shape
+  - uninstalling or replacing a second copy leaves the main install's service and daemon alone :: cargo test -p dira --test install_sh_e2e
   - daemon status --json keeps the install.sh running contract :: cargo test -p dira --bin dira -- daemon::probe_tests::status_json_has_the_documented_shape
 ---
 
@@ -36,6 +39,44 @@ Releases as the only artifact source, and an in-binary updater that swaps
 both executables and restarts whatever is supervising the daemon.
 
 ## Behavior
+
+- **What counts as a release (DIRASH-0073).** `build-release.yml` uploads
+  `release-manifest.sig`, then `release-manifest.json`, after everything else.
+  `resolve` ignores a release without them. `dira_release::verify` then needs
+  an Ed25519 and an SLH-DSA signature from one pinned key, and a manifest for
+  the version asked for. `--check` goes through the same path, so it never
+  announces something the update would refuse. With no pinned key (the state
+  until the owner adds one) every release is refused.
+- **Major versions.** `--auto` resolves inside the installed major and never
+  leaves it. A hand-run update asks, refuses without a terminal, and takes
+  `--allow-major` as a yes. The installers refuse to replace another major's
+  binaries without `--allow-major`/`-AllowMajor`. With it, they stop the old
+  daemon and remove its service through the old binary, and start a daemon of
+  the new version if one was running, whatever the service flags say.
+- **A service belongs to the install it starts.** dira stops and removes a
+  service by name, so a second copy would take the main install's. Both
+  installers therefore read the service first, in `--uninstall` and in
+  `--allow-major`, and leave one alone that starts a `dirad` in another
+  directory. The settings folder that `dira config path` prints gives the
+  service's name; the version number does not, because a prerelease of 1.x can
+  still be numbered 0.x. They ask without `DIRA_CONFIG_DIR`, which moves the
+  settings and not the service. "Another directory" means another place on disk,
+  not another spelling of the same one: a relative path, a symlink, a junction or
+  a different letter case is still the same install.
+- **A daemon belongs to the directory it runs from.** `dira daemon start` runs the
+  `dirad` beside it whatever service is registered, and `dira daemon stop` stops
+  whichever one runs. So both installers look at the file of the running daemon
+  first, and stop it only if that is in the directory being removed or replaced,
+  no matter who has the service. On Windows a busy or elevated daemon does not show
+  its file; there it counts as this directory's if the `dirad.exe` in it is in use.
+  A dira before 0.12 cannot say which daemon runs.
+  It still gets a plain `daemon stop`, except beside another copy's service: there
+  its own daemon is left running.
+- **Installing a copy gives it the service.** That is the default of DIRASH-0051,
+  also for a second copy. `--no-service` leaves the service where it is.
+- **Only release builds update (DIRASH-0074).** `dira_core::RELEASE_BUILD` is
+  set by the release workflow alone. `--auto` also does nothing in a named
+  instance (DIRASH-0072), whose binaries belong to the default one.
 
 - **Background auto-update (DIRASH-0050).**
   - **Schedule.** `dirad` spawns a detached, windowless `dira update --auto`
@@ -66,7 +107,7 @@ both executables and restarts whatever is supervising the daemon.
   `update.skip_version`. A rollback can itself be rolled back.
 
 - `install.sh` detects OS/arch, resolves a version, downloads the archive and
-  its checksum, verifies sha256, then installs both binaries atomically. It
+  the release manifest, checks the sha256 it lists, then installs both binaries atomically. It
   never edits a dotfile, never installs a service unless asked, and makes no
   network call beyond the artifact host. On WSL it prints a note pointing
   native-Windows users at `install.ps1`; on a native-Windows shell it errors
@@ -162,7 +203,10 @@ both executables and restarts whatever is supervising the daemon.
 - `dira update` resolves → downloads → verifies → swaps → restarts, then
   asserts the installed binary reports the expected version. `--check`
   resolves only and exits 0 in every non-error case, including offline, so it
-  is safe in a script. `--check --json` (`--json` requires `--check`) prints
+  is safe in a script. A resolve is one API call almost every time. When the
+  newest release does not fit (incomplete, or another major) it looks through the
+  300 newest, 100 at a time, so it never makes more than four.
+  `--check --json` (`--json` requires `--check`) prints
   exactly one object on stdout in every case, a failed resolve included, so a
   script can parse stdout unconditionally; it still exits 0. Its `status` is
   the same three-way `compare_versions` verdict the text line words
@@ -221,17 +265,16 @@ both executables and restarts whatever is supervising the daemon.
   did not, so a single mid-stream abort, routine on a lossy or
   TLS-inspecting corporate link, failed the whole update. This is not
   platform-specific: it fails identically on macOS, Linux and Windows.
-  The `.sha256` companion rides the same ladder with a per-attempt timeout
-  sized to ~100 bytes rather than to the archive, so a stall there costs
+  The manifest and its signatures ride the same ladder with a per-attempt timeout
+  sized to a few KB rather than to the archive, so a stall there costs
   seconds, not minutes.
   A declared `Content-Length` over 200MB (10x the ~20MB largest real
   artifact) is fatal and never retried, before a single body byte is read.
-  `resp.bytes()` buffers the whole response into memory with nothing else
-  bounding its size once the status check passes, and the size cap is what
-  actually bounds that rather than wall clock alone. A response with no
-  declared length at all still passes (GitHub's release CDN always sends
-  one; this exists to catch an implausible *declared* size, not to enforce a
-  hard cap through every possible proxy).
+  The body is buffered in memory, and the size cap is what bounds that rather
+  than wall clock alone. A response with no declared length still passes, since
+  a proxy may drop the header, but it is counted as it arrives and is fatal
+  once it is past the cap. The manifest and its signatures have a cap of 1 MiB,
+  and are read before anything about the release has been verified.
   **Both** network hops ride this ladder. `resolve::gh_get` used to be bounded
   by a timeout and never retried, so a transient abort on the resolve hop
   failed the whole update. That is the same stranded state one step earlier.
@@ -249,7 +292,7 @@ both executables and restarts whatever is supervising the daemon.
   4xx stays fatal, so the authenticated→anonymous token fallback is unaffected.
   The ladder itself is `dira_core::sync::Backoff`, shared with the daemon
   (DIRASH-0031); the attempt budget stays with each caller.
-  *Known gap:* the body is buffered whole (`resp.bytes()`) up to that cap, so a
+  *Known gap:* the body is buffered whole up to that cap, so a
   retry re-pulls the entire archive rather than resuming with a `Range` request
   (#116: deliberately not taken. The retry already makes the reported incident
   invisible, and streaming-to-file is what the size cap and the sha256 gate
@@ -350,9 +393,12 @@ both executables and restarts whatever is supervising the daemon.
 - `install.sh` is configured entirely by `DIRA_*` environment variables and
   flags of the same name; flags win. `DIRA_BIN_DIR` is shared with the
   `justfile` on purpose so the dev and released paths agree on one location.
-- Release artifacts are `dira-<version>-<target>.tar.gz` (unix) or `.zip`
+- Release artifacts are `dira-v<version>-<target>.tar.gz` (unix) or `.zip`
   (windows) with a **flat** root (`dira`/`dirad`, or `dira.exe`/`dirad.exe`,
-  at top level) plus `dira-<version>-<target>.sha256`. That is an
+  at top level) plus `dira-v<version>-<target>.sha256`. The `v` keeps 0.x
+  updaters off 1.x archives (DIRASH-0072). The digests used for verification are
+  the manifest's; the `.sha256` files feed `checksums.txt` and an unpinned cloud
+  bootstrap. That is an
   extension-less base name, containing one `sha256sum`-style line per asset
   produced in that job. Consumers must select the line whose filename field
   matches the archive, not line 1.
@@ -363,7 +409,7 @@ both executables and restarts whatever is supervising the daemon.
 - The archive is hashed by streaming it through a 64 KiB buffer into the
   sha2 hasher: sha2 0.11 (digest 0.11) dropped the hasher's `io::Write` impl,
   so `io::copy` is no longer available. Constant-memory either way.
-- TLS for the download (and every other cloud call) validates against roots
+- TLS uses aws-lc-rs and offers X25519MLKEM768 first (DIRASH-0075). It validates against roots
   compiled into the binary, not the host trust store, per D-0011. That is
   what keeps the static musl artifact self-sufficient on an unknown host.
 - Extraction shells out to `tar -xzf` on unix rather than vendoring
@@ -475,7 +521,7 @@ both executables and restarts whatever is supervising the daemon.
 ## Open Questions
 
 - `--bin-dir` does not isolate the daemon restart: supervision detection
-  probes the fixed global `sh.dirahq.dirad` label, so updating a secondary
+  probes the instance's label, so updating a secondary
   install still restarts the machine's daemon. Should `--bin-dir` imply
   `--no-restart` unless it matches the directory the running daemon was
   launched from?

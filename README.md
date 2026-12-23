@@ -86,7 +86,7 @@ example; the format is in [`.zavet/specs/loop-recipe.md`](.zavet/specs/loop-reci
 Prefer to do it yourself? Every step `onboard` runs is its own command — `dira init`,
 `dira daemon install`, `dira device link`, `dira zavet install`.
 
-Stay current with `dira update` — sha256-verified, atomic, restarts the daemon for you,
+Stay current with `dira update` — signature-verified, atomic, restarts the daemon for you,
 and refreshes the current repo's cloud wiring to the new version afterward (`--no-cloud`
 to opt out). See [docs/install.md](docs/install.md) for every flag/env var, air-gapped
 installs, and troubleshooting.
@@ -105,6 +105,10 @@ just install                 # build release binaries, symlink onto PATH, restar
 `~/.local/bin`) for a fast dogfood loop — it is **not** a real install. `dira update`
 deliberately refuses to touch a `just install` dev symlink (see
 [docs/install.md](docs/install.md)); re-run `just install` instead to pick up a new build.
+
+`just dev-daemon` and `just dev-cli -- <args>` run an instance called `dev`, with its own data,
+socket, port and device key, so you can work on dira beside the copy that tracks your time. See
+[Side by side](docs/install.md#side-by-side-with-another-version).
 
 ```sh
 dira start --label meeting  # a manual session (several may run at once)

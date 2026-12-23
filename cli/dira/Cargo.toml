@@ -16,6 +16,7 @@ dira-core.workspace = true
 dira-sources.workspace = true
 dira-contract.workspace = true
 dira-ipc.workspace = true
+dira-release.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 tokio.workspace = true

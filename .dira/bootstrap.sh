@@ -48,15 +48,15 @@ harness="${1:-claude}"
 dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 
 # Pinned at generation time; override with DIRA_VERSION for a one-off.
-version="${DIRA_VERSION:-0.14.0}"
+version="${DIRA_VERSION:-0.15.0}"
 # The literal pin, unaffected by a DIRA_VERSION override — used below to
 # decide whether the embedded release digests still apply to what we're
 # about to download.
-pinned_version="0.14.0"
+pinned_version="0.15.0"
 # Release digests embedded at generation time (empty when unpinned — the
 # bootstrap then falls back to the release's own .sha256 asset).
-expected_x86_64="79ea84cca74ca01966826cf053d0509497bde5cf1335c1ec87e04a9f986cc382"
-expected_aarch64="65b879ab1221bde758dd0c53bdaa572d3cdde9d0719fd91f9b82cdcf2a983678"
+expected_x86_64="db4587eaf03d9f42bb3560dcc6c5ed6e5dab8e7b61c2340b556071685a1d00f3"
+expected_aarch64="502a26646b10a912148f370103eab0a94ca82e25050557834d317cfcc7af6d97"
 repo="dodi-smart/dirahq-cli"
 
 log() {

@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "deviceId": {
-      "description": "ULID of the device that produced and signed this batch.",
+      "description": "The device that produced and signed this batch. The cloud chose the id;\nit is opaque.",
       "type": "string"
     },
     "generation": {
@@ -209,7 +209,7 @@
           }
         },
         "deviceId": {
-          "description": "ULID of the producing device (matches the envelope).",
+          "description": "The producing device (matches the envelope).",
           "type": "string"
         },
         "generatedAt": {
@@ -235,7 +235,7 @@
           "type": "string"
         },
         "seq": {
-          "description": "This batch's position in the device's chain, starting at 0 for each\n[`Self::chain_epoch`]. It advances only when a batch is acknowledged.\n\nSo the same `seq` can arrive twice when an answer was lost: with the same\n`batchId`, or with another one because new activity joined the window\nmeanwhile. Neither is a fork. Every record is an upsert, so the receiver\ntakes both, and the next batch chains to one of them.",
+          "description": "This batch's position in the device's chain, starting at 0 for each\n[`Self::chain_epoch`]. It advances only when a batch is acknowledged.\n\nSo the same `seq` can arrive twice when an answer was lost: with the same\n`batchId`, or with another one because new activity joined the window\nmeanwhile. Neither is a fork. Every record is an upsert, so the receiver\ntakes both, and the next batch chains to one of them.\n\nIt **is** a fork when two different batches at one `seq` each get their\nown successor: a later batch whose `prevBatchHash` is the hash of the one,\nand another whose is the hash of the other. A single device follows one\nline, so this means a copied device key (or a restored copy of the\ndevice). The receiver keeps every record, accepts the batches and flags\nthe device. It never refuses silently.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0

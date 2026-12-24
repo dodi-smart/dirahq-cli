@@ -18,7 +18,11 @@ verified: false
 - **Browser login.** Start, poll and finish, after RFC 8628. The key is fixed at the start. An
   approved poll returns a single-use challenge, and the finish signs it with that key.
 - **Rotation.** The current key authorizes it and the new key signs the same payload under its own
-  context. The answer names the fingerprint of the key now registered.
+  context. The answer names the fingerprint of the key now registered. A request signed by a key
+  already replaced is `stale_rotation`, and the last rotation repeated gets the same answer.
+  `rotatedAt` is not compared with anything.
+- **The fingerprint people compare** is the first 16 hex digits, in two groups of 8. The terminal
+  prints it after a link and a rotation, as the approval page shows it.
 
 The poll answers `pending`, `slow_down`, `denied`, `expired` or `approved` in a `status` field of a 200.
 

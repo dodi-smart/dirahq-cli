@@ -88,7 +88,7 @@ pub struct ClaimEnvelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceBinding {
-    /// ULID, chosen by the cloud.
+    /// Chosen by the cloud. Opaque: compare it, never parse it.
     pub device_id: String,
     /// The generation this device now belongs to (see
     /// [`crate::ServerMeta::generation`]).

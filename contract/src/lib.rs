@@ -52,7 +52,8 @@ pub struct Envelope {
     pub schema_version: String,
     /// The [`ServerMeta::generation`] this is meant for.
     pub generation: String,
-    /// ULID of the device that produced and signed this batch.
+    /// The device that produced and signed this batch. The cloud chose the id;
+    /// it is opaque.
     pub device_id: String,
     /// The attestation batch being attested to.
     pub payload: AttestationBatch,
@@ -69,7 +70,7 @@ pub struct Envelope {
 pub struct AttestationBatch {
     /// ULID; the idempotency key for ingest.
     pub batch_id: String,
-    /// ULID of the producing device (matches the envelope).
+    /// The producing device (matches the envelope).
     pub device_id: String,
     /// RFC 3339 timestamp the batch was assembled.
     pub generated_at: String,
@@ -80,6 +81,13 @@ pub struct AttestationBatch {
     /// `batchId`, or with another one because new activity joined the window
     /// meanwhile. Neither is a fork. Every record is an upsert, so the receiver
     /// takes both, and the next batch chains to one of them.
+    ///
+    /// It **is** a fork when two different batches at one `seq` each get their
+    /// own successor: a later batch whose `prevBatchHash` is the hash of the one,
+    /// and another whose is the hash of the other. A single device follows one
+    /// line, so this means a copied device key (or a restored copy of the
+    /// device). The receiver keeps every record, accepts the batches and flags
+    /// the device. It never refuses silently.
     pub seq: u64,
     /// Lowercase hex SHA-256 of the RFC 8785 (JCS) encoding of the
     /// previous acknowledged batch's payload in this epoch; `""` at `seq` 0.
@@ -777,7 +785,7 @@ pub struct PresenceEnvelope {
     pub schema_version: String,
     /// The [`ServerMeta::generation`] this is meant for.
     pub generation: String,
-    /// ULID of the device that produced and signed this heartbeat.
+    /// The device that produced and signed this heartbeat.
     pub device_id: String,
     /// The presence heartbeat being attested to.
     pub payload: PresencePing,
@@ -792,7 +800,7 @@ pub struct PresenceEnvelope {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PresencePing {
-    /// ULID of the producing device (matches the envelope).
+    /// The producing device (matches the envelope).
     pub device_id: String,
     /// RFC 3339 timestamp the heartbeat was assembled.
     pub sent_at: String,
@@ -854,6 +862,10 @@ pub struct ErrorResponse {
 pub mod error_codes {
     /// 401. The device is not linked, or was removed. Link again.
     pub const UNKNOWN_DEVICE: &str = "unknown_device";
+    /// 403. The runner token this device was linked with was revoked.
+    ///
+    /// The device stops until it is linked again.
+    pub const RUNNER_REVOKED: &str = "runner_revoked";
     /// 401. The signature does not verify under the registered key.
     pub const BAD_SIGNATURE: &str = "bad_signature";
     /// 409. The envelope names another generation. Nothing was stored.
@@ -862,14 +874,31 @@ pub mod error_codes {
     pub const UNSUPPORTED_SCHEMA_VERSION: &str = "unsupported_schema_version";
     /// 400. `sentAt` is too far from the cloud's clock.
     pub const STALE_REQUEST: &str = "stale_request";
-    /// 409. `rotatedAt` is not newer than the last rotation.
+    /// 409. Signed by a key this device has already replaced.
+    ///
+    /// The rotation that installed the current key, sent again, is not stale. It
+    /// gets the same answer.
     pub const STALE_ROTATION: &str = "stale_rotation";
     /// 400. No such link code or runner token, or it expired or was revoked.
+    ///
+    /// One answer for all of these, so a stranger learns nothing. Never a 404.
     pub const INVALID_CODE: &str = "invalid_code";
-    /// 409. The code was spent by a different request.
+    /// 409. The code, or this nonce of a runner token, was spent already.
+    ///
+    /// By a different request: the same one again gets the same answer.
     pub const CODE_USED: &str = "code_used";
     /// 409. The key already belongs to a device.
     pub const KEY_IN_USE: &str = "key_in_use";
+    /// 400. The body is not JSON.
+    pub const INVALID_JSON: &str = "invalid_json";
+    /// 400. The body does not match the contract.
+    pub const INVALID_REQUEST: &str = "invalid_request";
+    /// 400. The public key is not one.
+    pub const INVALID_KEY: &str = "invalid_key";
+    /// 413. The body is over the size limit.
+    pub const TOO_LARGE: &str = "too_large";
+    /// 429, with `Retry-After`.
+    pub const RATE_LIMITED: &str = "rate_limited";
     /// 403 on knowledge. The workspace did not opt in.
     pub const KNOWLEDGE_DISABLED: &str = "knowledge_disabled";
     /// 400 on knowledge. The workspace takes metadata only.
@@ -887,15 +916,19 @@ pub mod error_codes {
 pub struct SyncAck {
     /// The batch this answers.
     pub batch_id: String,
-    /// How many records of this batch the cloud has **not** stored. `0` means
-    /// everything is safe, and only then does the device move on. Above `0` it
-    /// keeps its cursors and sends the same batch again later: the cloud stores
-    /// what was missing and answers with what still is.
+    /// How many records of this batch the cloud has **not** stored durably. `0`
+    /// means everything is safe.
+    ///
+    /// Above `0` the device sends the batch again, with backoff, 5 times in all.
+    /// Then it moves on, so a record the cloud cannot store never blocks later
+    /// batches. It keeps the batch as stored with gaps, shows it to the person,
+    /// and sends it again on a full `dira device resync`. So the cloud must
+    /// process a `batchId` it knows again when something of it was missing.
+    /// Every record is an upsert, which makes that safe.
     ///
     /// Required, so that a cloud that does not know cannot look complete. A
-    /// record counts as stored when the cloud holds it durably, a duplicate of
-    /// one it already had included. A record the cloud decided not to keep (a
-    /// workspace rule) is not missing.
+    /// duplicate of a record the cloud holds is not missing, and neither is one a
+    /// workspace rule told it not to keep.
     pub records_missing: u64,
     /// Records this batch newly added. Omitted when the cloud does not count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -968,12 +1001,12 @@ pub struct ServerMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RotateKeyRequest {
-    /// ULID of the device whose key is rotating.
+    /// The device whose key is rotating.
     pub device_id: String,
     /// The key the cloud will register.
     pub new_public_key: signing::DevicePublicKey,
-    /// RFC 3339 timestamp the rotation was requested. Must be newer than the
-    /// device's last rotation. A retry repeats it.
+    /// RFC 3339 timestamp the rotation was requested. A retry repeats it. For the
+    /// record only: what makes a rotation stale is the key that signed it.
     pub rotated_at: String,
 }
 
@@ -989,7 +1022,7 @@ pub struct RotateKeyEnvelope {
     pub schema_version: String,
     /// The [`ServerMeta::generation`] this is meant for.
     pub generation: String,
-    /// ULID of the device (matches `payload.deviceId`).
+    /// The device (matches `payload.deviceId`).
     pub device_id: String,
     /// The rotation request being attested to.
     pub payload: RotateKeyRequest,
@@ -1019,7 +1052,7 @@ pub struct RotateKeyAck {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BillingSummaryRequest {
-    /// ULID of the device asking (matches the envelope).
+    /// The device asking (matches the envelope).
     pub device_id: String,
     /// RFC 3339 timestamp the request was assembled. The cloud rejects requests
     /// outside its freshness window (`stale_request`), bounding replays.
@@ -1040,7 +1073,7 @@ pub struct BillingSummaryEnvelope {
     pub schema_version: String,
     /// The [`ServerMeta::generation`] this is meant for.
     pub generation: String,
-    /// ULID of the device that produced and signed this request.
+    /// The device that produced and signed this request.
     pub device_id: String,
     /// The billing-summary request being attested to.
     pub payload: BillingSummaryRequest,
@@ -1063,7 +1096,7 @@ pub struct KnowledgeEnvelope {
     pub schema_version: String,
     /// The [`ServerMeta::generation`] this is meant for.
     pub generation: String,
-    /// ULID of the device that produced and signed this batch.
+    /// The device that produced and signed this batch.
     pub device_id: String,
     /// The knowledge batch being attested to.
     pub payload: KnowledgeBatch,
@@ -1090,7 +1123,7 @@ pub struct KnowledgeEnvelope {
 pub struct KnowledgeBatch {
     /// Deterministic idempotency key for this batch (content-derived, not a ULID).
     pub batch_id: String,
-    /// ULID of the producing device (matches the envelope).
+    /// The producing device (matches the envelope).
     pub device_id: String,
     /// RFC 3339 timestamp the batch was assembled.
     pub generated_at: String,

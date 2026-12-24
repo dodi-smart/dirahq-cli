@@ -116,7 +116,8 @@ pub enum SignatureAlgorithm {
 /// A device's public key as it is registered.
 ///
 /// People compare keys by fingerprint: the lowercase hex SHA-256 of the 1984
-/// raw key bytes.
+/// raw key bytes. Screens show its first 16 digits as two groups of 8
+/// (`215ffcf5 6e97ae1c`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DevicePublicKey {

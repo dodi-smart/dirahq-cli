@@ -8,11 +8,13 @@
 //! | 2xx with the typed body | done |
 //! | 2xx with anything else | not an answer from this cloud: nothing is acknowledged, retry later |
 //! | 401 `unknown_device` | stop until the person links again |
+//! | 403 `runner_revoked` | stop until it is linked again |
 //! | 401 `bad_signature` | try a pending or reloaded key once, then stop |
 //! | 404, 410 | the cloud is not there: pause everything, keep everything |
 //! | 409 `wrong_generation` | another cloud: pause everything, keep everything |
 //! | 400 `unsupported_schema_version` | pause until one side is updated |
 //! | 413, or 400/422 with a typed `error` | about this batch: after 5 in a row, and only when `meta` still shows the same generation, the device sets the batch aside |
+//! | any 2xx with `recordsMissing` above 0 | send it again, 5 times in all, then move on and keep the gap ([`crate::SyncAck::records_missing`]) |
 //! | 429 | wait for `Retry-After` |
 //! | anything else | retry later |
 

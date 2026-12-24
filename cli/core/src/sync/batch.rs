@@ -226,9 +226,11 @@ fn assemble_batch(
     // the cloud re-unpacks it, while a byte-identical rebuild stays stable (issue #21).
     let batch_id = batch_id_for_chunk(events, artifact_rows, token_rows, &intervals);
     let mut sessions = build_sessions(events, history, agent);
-    // Drop degenerate sessions before shipping: no engaged time AND no agent
-    // activity is empty noise (a bare SessionStart with nothing after it), so it
-    // never reaches the cloud. Manual/agent sessions with real time are kept.
+    // Drop degenerate sessions before shipping: no prompt, no engaged time AND no
+    // agent activity is empty noise (a bare SessionStart with nothing after it), so
+    // it never reaches the cloud. Manual/agent sessions with real time are kept.
+    // A prompt keeps a session of under a second: its engaged time may only be
+    // known in a later window, and would arrive with no session to belong to.
     // Engaged time BEFORE clipping: a manual session whose minutes all fell
     // inside a meeting still happened, and its rollup (label, note) is sent once.
     let mut engaged: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
@@ -236,7 +238,9 @@ fn assemble_batch(
         *engaged.entry(iv.source_session.as_str()).or_insert(0) += iv.human_seconds;
     }
     sessions.retain(|s| {
-        s.agent_wall_seconds > 0 || engaged.get(s.session_id.as_str()).copied().unwrap_or(0) > 0
+        s.agent_wall_seconds > 0
+            || s.prompts.is_some_and(|n| n > 0)
+            || engaged.get(s.session_id.as_str()).copied().unwrap_or(0) > 0
     });
 
     // Phase 6c: append partial rollups for long-running un-ended sessions. Skip any
@@ -2293,6 +2297,25 @@ mod tests {
             rollups[0].ended_at.is_some(),
             "the surviving rollup is the ended one"
         );
+    }
+
+    /// A one-word answer takes under a second and ends its session. The next
+    /// prompt, a flush later, is what gives it engaged time.
+    #[test]
+    fn a_session_too_short_to_have_time_yet_is_sent_with_its_prompt() {
+        let first = vec![
+            ev("s1", 0, EventKind::SessionStart, "p"),
+            ev("s1", 0, EventKind::UserPrompt, "p"),
+            ev("s1", 0, EventKind::Stop, "p"),
+            ev("s1", 0, EventKind::SessionEnd, "p"),
+        ];
+        let sent = build_batch(&first, &[], &[], "d", IDLE, AGENT, NOW).sessions;
+        assert_eq!(sent.len(), 1, "its later minutes need a session");
+        assert_eq!(sent[0].agent_wall_seconds, 0);
+
+        let opened_only = [first[0].clone(), first[3].clone()];
+        let batch = build_batch(&opened_only, &[], &[], "d", IDLE, AGENT, NOW);
+        assert!(batch.sessions.is_empty(), "nothing ever happened in it");
     }
 
     #[test]

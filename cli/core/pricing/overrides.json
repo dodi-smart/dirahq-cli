@@ -1,6 +1,18 @@
 {
-  "$comment": "Hand-maintained corrections merged over models.json (overrides win; a null value suppresses a bad upstream entry). Same shape as models.json: model id -> USD per 1M tokens. Never touched by `just pricing-sync`.",
+  "$comment": "Hand-maintained corrections merged over models.json (overrides win; a null value suppresses a bad upstream entry). Same shape as models.json: model id -> USD per 1M tokens. Never touched by `just pricing-sync`. claude-*-5-6: https://platform.claude.com/docs/en/about-claude/pricing, read 2026-12-24; drop them once models.json has the ids.",
   "models": {
+    "claude-opus-5-6": {
+      "input": 4,
+      "output": 20,
+      "cacheRead": 0.2,
+      "cacheWrite": 5
+    },
+    "claude-sonnet-5-6": {
+      "input": 2,
+      "output": 10,
+      "cacheRead": 0.1,
+      "cacheWrite": 2.5
+    },
     "grok": {
       "input": 3,
       "output": 15,

@@ -389,6 +389,27 @@ mod tests {
         assert_eq!(k, "claude-sonnet-5-5");
     }
 
+    /// The catalog had no entry for these, and they fell back to an older, dearer
+    /// model. Pinned to the published prices.
+    #[test]
+    fn the_5_6_models_have_their_own_prices() {
+        for (model, input, output, cache_read, cache_write, cache_write_1h) in [
+            ("claude-opus-5-6", 4.0, 20.0, 0.2, 5.0, 8.0),
+            ("claude-sonnet-5-6", 2.0, 10.0, 0.1, 2.5, 4.0),
+        ] {
+            let (id, p) = resolve(model).unwrap();
+            assert_eq!(id, model);
+            let want = PriceEntry {
+                input,
+                output,
+                cache_read,
+                cache_write,
+                cache_write_1h,
+            };
+            assert_eq!(p, want, "{model}");
+        }
+    }
+
     /// Pinned to the published prices, one per price step.
     #[test]
     fn one_hour_cache_writes_have_their_own_rate() {

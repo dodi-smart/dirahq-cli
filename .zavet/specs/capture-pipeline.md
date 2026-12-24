@@ -27,6 +27,9 @@ commit poll. No filesystem watcher, no extra daemon.
   unchanged HEAD is a complete no-op. New commits are walked inside one
   `spawn_blocking` under a 10 s budget. An overrun drops the capture and the
   next commit-bearing event retries.
+- The watermark belongs to the repo, not to one clone. A clone that lacks the
+  recorded commit (a second clone, or one made anew after unpushed work) is
+  walked like a first sight, so its commits are not skipped.
 - When the repo is zavet-active (override > `modules.zavet` knob > `.zavet/`
   dir probe), the same walk sweeps knowledge: a batched trailer parse
   (`commit_trailers`, chunked at 1000 shas per `git log --no-walk` call to

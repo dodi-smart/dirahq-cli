@@ -325,6 +325,44 @@ async fn capture_records_specs_and_computes_staleness() {
     );
 }
 
+/// The watermark belongs to the repo, and a second clone of it need not hold
+/// that commit. It must be read all the same, commits and records.
+#[tokio::test]
+async fn a_clone_without_the_last_seen_commit_is_read_too() {
+    let state = test_state().await;
+    let canonical = "github.com/acme/api";
+    let first = setup_repo();
+    git(
+        first.path(),
+        &["commit", "-q", "--allow-empty", "-m", "feat: not pushed"],
+    );
+    dirad::capture::capture_commits(&state, &first.path().display().to_string(), canonical).await;
+    let seen = state.store.max_artifact_rowid().await.unwrap().unwrap();
+
+    let second = setup_repo();
+    std::fs::write(
+        second.path().join(".zavet/decisions/D-0002-poll-less.md"),
+        DECISION.replace("id: D-0001", "id: D-0002"),
+    )
+    .unwrap();
+    git(second.path(), &["add", "-A"]);
+    git(
+        second.path(),
+        &["commit", "-q", "-m", "feat: the other clone"],
+    );
+    let cwd = second.path().display().to_string();
+    dirad::capture::capture_commits(&state, &cwd, canonical).await;
+
+    assert!(state
+        .store
+        .zavet_decision_get(canonical, "D-0002")
+        .await
+        .unwrap()
+        .is_some());
+    let after = state.store.max_artifact_rowid().await.unwrap().unwrap();
+    assert!(after > seen, "the other clone's commits are recorded");
+}
+
 #[tokio::test]
 async fn repos_without_zavet_capture_commits_but_no_knowledge() {
     let state = test_state().await;

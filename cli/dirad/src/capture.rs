@@ -181,6 +181,11 @@ fn git_walk(
     if baseline == Some(head.as_str()) {
         return None; // HEAD unchanged since last poll — nothing to do
     }
+    // The watermark is per repo, not per clone. Where this clone lacks that
+    // commit, git answers no range from it, and the new HEAD would then be
+    // recorded with nothing captured. Read it like a repo seen for the first
+    // time instead: what is already recorded is ignored.
+    let baseline = baseline.filter(|b| project::has_commit(root, b));
     let range = baseline.map(|b| format!("{b}..HEAD"));
     let limit = if baseline.is_some() {
         COMMIT_CAPTURE_LIMIT

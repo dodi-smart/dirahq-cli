@@ -55,7 +55,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use time::{Duration, OffsetDateTime, UtcOffset};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use ulid::Ulid;
 
 /// Idle-ticker cadence; must be below the idle threshold so manual sessions accrue.
 pub const TICK_INTERVAL_SECS: u64 = 30;
@@ -941,12 +940,7 @@ pub async fn resolve_bearer(store: &Store) -> anyhow::Result<String> {
             return Ok(env);
         }
     }
-    if let Some(existing) = store.meta_get("bearer").await? {
-        return Ok(existing);
-    }
-    let token = Ulid::generate().to_string();
-    store.meta_set("bearer", &token).await?;
-    Ok(token)
+    Ok(store.bearer().await?)
 }
 
 /// The daemon's own pidfile, written after the control-channel bind and removed

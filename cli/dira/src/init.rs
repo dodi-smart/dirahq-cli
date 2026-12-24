@@ -1165,6 +1165,15 @@ pub(crate) fn content_is_current(path: &std::path::Path, content: &str) -> bool 
 /// POSTs Dira-vocabulary JSON to the daemon's HTTP `/hooks/opencode` route, so it
 /// needs the daemon's bearer token + port.
 pub async fn run_opencode(config: &Config, print_only: bool) -> Result<Wired> {
+    // The plugin holds the token. On a new machine the daemon never ran, so it
+    // is made here, except by `--print`, which writes nothing.
+    if !print_only {
+        let store = Store::open(&config.db_path).await;
+        store
+            .with_context(|| format!("open store at {}", config.db_path.display()))?
+            .bearer()
+            .await?;
+    }
     let bearer = resolve_bearer(config).await?;
     let url = format!("http://127.0.0.1:{}", config.http_port);
     let plugin = dira_sources::opencode::plugin_js(&url, &bearer);

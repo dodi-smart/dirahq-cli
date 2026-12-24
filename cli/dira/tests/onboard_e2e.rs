@@ -905,3 +905,24 @@ async fn ci_links_by_token_and_leaves_nothing_behind() {
     let id = store.meta_get("device_id").await.unwrap();
     assert_eq!(id.as_deref(), Some("R2"));
 }
+
+/// The OpenCode plugin holds the daemon's token, and on a new machine it is
+/// written before the daemon ever ran.
+#[tokio::test]
+async fn opencode_is_wired_before_the_daemon_ever_ran() {
+    let tmp = tempfile::tempdir().unwrap();
+    let args = ["--yes", "--json", "--no-zavet", "--no-cloud"];
+    let out = run_onboard(
+        tmp.path(),
+        &[&args[..], &["--harness", "opencode"]].concat(),
+    );
+    let v = json(&out);
+    assert_eq!(step(&v, "harness:opencode")["status"], "done", "{v:#}");
+
+    let store = dira_core::Store::open(&tmp.path().join("isolated.db"))
+        .await
+        .unwrap();
+    let token = store.bearer().await.unwrap();
+    let plugin = tmp.path().join(".config/opencode/plugin/dira.js");
+    assert!(std::fs::read_to_string(plugin).unwrap().contains(&token));
+}

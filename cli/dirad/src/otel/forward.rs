@@ -42,6 +42,9 @@ const PAGE: i64 = 500;
 /// Originals a lane holds for a target that is not taking them.
 const MAX_ORIGINALS: usize = 64;
 const MAX_ORIGINAL_BYTES: usize = 32 * 1024 * 1024;
+/// Headers are read again this long after a failed attempt at the earliest, and
+/// at once on a reload. A keychain the person has refused would ask each time.
+const ASK_AGAIN: Duration = Duration::from_secs(300);
 /// Largest answer read from a collector.
 const MAX_ANSWER: usize = 64 * 1024;
 
@@ -289,9 +292,22 @@ async fn save_cursor(state: &AppState, key: &str, cursor: OtelCursor) {
     }
 }
 
+fn no_headers() -> Failed {
+    Failed::new("its headers are not in the keychain")
+}
+
+/// What a lane knows of its headers.
+#[derive(Default)]
+struct Headers {
+    values: Option<HeaderMap>,
+    asked: Option<Instant>,
+    /// The last attempt failed, and the key may be why.
+    doubted: bool,
+}
+
 async fn run(state: AppState, lane: Arc<Lane>) {
     let mut wait = Duration::ZERO;
-    let mut headers = HeaderMap::new();
+    let mut headers = Headers::default();
     let mut signals_due = Instant::now();
     loop {
         match lane.drain(&state, &mut headers, &mut signals_due).await {
@@ -310,8 +326,7 @@ async fn run(state: AppState, lane: Arc<Lane>) {
                     tracing::warn!(target_name = %lane.target, signal = lane.signal.as_str(),
                         "telemetry forward failed, retrying: {}", e.what);
                 }
-                // The key may have been the problem.
-                lane.stale_headers.store(true, Ordering::Relaxed);
+                headers.doubted = true;
                 let pause = crate::jitter::jittered(wait, crate::jitter::DEFAULT_FRAC);
                 tokio::select! {
                     _ = tokio::time::sleep(pause) => {}
@@ -343,12 +358,18 @@ impl Lane {
     async fn drain(
         &self,
         state: &AppState,
-        headers: &mut HeaderMap,
+        headers: &mut Headers,
         signals_due: &mut Instant,
     ) -> Result<(), Failed> {
-        if self.stale_headers.swap(false, Ordering::Relaxed) {
-            *headers = self.load_headers(state).await?;
+        let reloaded = self.stale_headers.swap(false, Ordering::Relaxed);
+        let long_ago = headers.asked.is_none_or(|t| t.elapsed() >= ASK_AGAIN);
+        if reloaded || (long_ago && (headers.doubted || headers.values.is_none())) {
+            headers.asked = Some(Instant::now());
+            headers.doubted = false;
+            headers.values = None;
+            headers.values = Some(self.load_headers(state).await?);
         }
+        let headers = headers.values.as_ref().ok_or_else(no_headers)?;
         if self.config.original {
             self.drain_originals(headers).await?;
         } else {
@@ -452,19 +473,18 @@ impl Lane {
             return Ok(out);
         }
         // Never send without them: the collector would only refuse.
-        let missing = || Failed::new("its headers are not in the keychain");
         let json =
             dira_core::identity::named_secret_get(&state.store, &secret_account(&self.target))
                 .await
                 .ok()
                 .flatten()
-                .ok_or_else(missing)?;
+                .ok_or_else(no_headers)?;
         let values: BTreeMap<String, String> =
-            serde_json::from_str(&json).map_err(|_| missing())?;
+            serde_json::from_str(&json).map_err(|_| no_headers())?;
         for name in &self.config.headers {
-            let value = values.get(name).ok_or_else(missing)?;
-            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| missing())?;
-            let mut value = HeaderValue::from_str(value).map_err(|_| missing())?;
+            let value = values.get(name).ok_or_else(no_headers)?;
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| no_headers())?;
+            let mut value = HeaderValue::from_str(value).map_err(|_| no_headers())?;
             value.set_sensitive(true);
             out.insert(name, value);
         }

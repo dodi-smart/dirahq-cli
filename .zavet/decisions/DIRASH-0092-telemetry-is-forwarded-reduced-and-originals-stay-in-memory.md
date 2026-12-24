@@ -30,7 +30,8 @@ signal to each target is a lane with its own task, backoff and progress.
   `Retry-After`. A 400 or 422 is counted and skipped, a 413 is sent again in smaller parts, and
   everything else waits, a 401 included: the user can fix a key, and the rows are still there.
 - **Header values are secrets.** They are in the keychain, or in dira's owner-only store where there
-  is none. The config holds only their names. An endpoint with a password or a query is refused.
+  is none. The config holds only their names. After a failure they are read again after five minutes
+  or on a reload, because each read can raise a system dialog (DIRASH-0086). An endpoint with a password or a query is refused.
   Redirects are not followed, since that would hand the headers to another host.
 
 Delivery is at least once. A crash between a send and its cursor write repeats that page.

@@ -820,6 +820,59 @@ async fn a_corrected_header_is_tried_at_once() {
     assert_eq!(got.last().unwrap().1["x-api-key"], "right");
 }
 
+/// The dira cloud and a user's collector have nothing to do with each other.
+#[tokio::test]
+async fn forwarding_goes_on_while_the_dira_cloud_is_away() {
+    let (c, url) = Collector::start(&[]).await;
+    let cloud = dira_testkit::MockCloud::start(&[routes::INGEST]).await;
+    cloud.set_meta(dira_testkit::MockResp::status(404, ""));
+    let d = daemon(with(vec![("c", target(&url))]), Some(cloud.base_url())).await;
+    dira_core::identity::bind_device(&d.state.store, "01TESTDEVICE", dira_testkit::GENERATION)
+        .await
+        .unwrap();
+    d.hook_lands("s").await;
+    let (handle, rx) = dirad::sync::channel();
+    dirad::sync::spawn(d.state.clone(), rx);
+    handle.trigger.try_send(()).unwrap();
+    until("sync to look for its cloud", || async {
+        cloud.meta_reads() > 0
+    })
+    .await;
+    assert_eq!(d.status_of(d.post("/v1/logs", PB, LOGS_PB)).await, 200);
+    until("the collector", || async {
+        c.reduced(Signal::Logs).len() == 1
+    })
+    .await;
+    assert!(cloud.requests(routes::INGEST).is_empty(), "sync is paused");
+}
+
+/// Each read can raise a system dialog, so a retry does not read again.
+#[tokio::test]
+async fn a_missing_header_is_asked_for_once_until_a_reload() {
+    let (c, url) = Collector::start(&[]).await;
+    let keyed = Target {
+        headers: vec!["x-api-key".into()],
+        metrics: None,
+        ..target(&url)
+    };
+    let knobs = with(vec![("c", keyed)]);
+    let d = daemon(knobs.clone(), None).await;
+    until("the failure", || async {
+        d.view().await.failing().count() == 1
+    })
+    .await;
+    let secret = r#"{"x-api-key":"k"}"#;
+    dira_core::identity::named_secret_set(&d.state.store, &secret_account("c"), secret)
+        .await
+        .unwrap();
+    assert_eq!(d.status_of(d.post("/v1/logs", PB, LOGS_PB)).await, 200);
+    // Past the first retry, which comes within 5.5 seconds.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert!(c.bodies("/v1/logs").is_empty());
+    dirad::otel::apply(&d.state, knobs).await;
+    until("a delivery", || async { !c.bodies("/v1/logs").is_empty() }).await;
+}
+
 /// Headers go to the host the user named and nowhere else.
 #[tokio::test]
 async fn a_redirect_is_not_followed() {

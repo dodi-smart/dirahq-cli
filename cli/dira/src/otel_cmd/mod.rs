@@ -680,7 +680,7 @@ fn why(r: Reason) -> &'static str {
         Reason::NotInTranscript => "not in a transcript dira has read (yet)",
         Reason::LoggedAgain => "logged more than once: each is a separate attempt",
         Reason::CountsDiffer => "with different token counts",
-        Reason::OneHourCache => "one-hour cache writes, which dira prices at the five-minute rate",
+        Reason::OneHourCache => "one-hour cache writes that the transcript does not mark",
         Reason::FastMode => "fast mode, which dira prices as normal",
         Reason::UnpricedModel => "a model dira has no price for",
         Reason::NoCost => "without a cost from Claude Code",

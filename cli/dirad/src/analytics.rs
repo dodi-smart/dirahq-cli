@@ -277,11 +277,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_event_the_cloud_refuses_is_dropped_at_once() {
-        for status in [400, 404, 413, 302] {
+        // A redirect that was followed would arrive a second time.
+        for status in [400, 404, 413, 307] {
             let (state, cloud) = setup(1).await;
             cloud.push(
                 routes::ANALYTICS,
-                MockResp::status(status, "").with_header("location", "/elsewhere"),
+                MockResp::status(status, "").with_header("location", routes::ANALYTICS),
             );
             send(&state, &mut Tries::default()).await;
             assert_eq!(queued(&state).await, 0, "{status}");

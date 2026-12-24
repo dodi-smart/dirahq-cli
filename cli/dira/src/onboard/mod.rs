@@ -208,7 +208,7 @@ pub(crate) async fn run(config: &Config, mut opts: Options) -> Result<()> {
         println!("{}", report_json(&plan, Some(&results)));
     } else {
         print_summary(&results);
-        print_open_items(&state, &results);
+        print_open_items(&state, &opts, &results);
     }
     if results
         .iter()
@@ -540,7 +540,7 @@ fn next_command(step: &str) -> &'static str {
 /// The closing block: what is still open, in the order it should be dealt
 /// with. Only genuinely-open items appear — a run with nothing outstanding
 /// ends on the summary.
-fn print_open_items(state: &detect::State, results: &[(String, StepOutcome)]) {
+fn print_open_items(state: &detect::State, opts: &Options, results: &[(String, StepOutcome)]) {
     let mut open: Vec<String> = Vec::new();
 
     for (name, _) in results
@@ -558,7 +558,14 @@ fn print_open_items(state: &detect::State, results: &[(String, StepOutcome)]) {
             .iter()
             .any(|(n, o)| n == "login" && matches!(o, StepOutcome::Skipped(_)))
     {
-        open.push("link this device with `dira login` (local capture works meanwhile)".into());
+        let how = if opts.ci {
+            "set DIRA_RUNNER_TOKEN"
+        } else {
+            "run `dira login`"
+        };
+        open.push(format!(
+            "to link this device, {how} (local capture works meanwhile)"
+        ));
     }
 
     // The scaffold is structurally complete but semantically empty: RULES.md

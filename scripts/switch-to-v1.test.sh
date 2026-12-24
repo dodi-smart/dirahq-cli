@@ -269,8 +269,9 @@ t_a_damaged_backup_removes_nothing() {
   local real
   real=$(command -v sqlite3)
   # A copy that loses a row on the way.
-  stub sqlite3 "case \"\${2:-}\" in .backup*) '$real' \"\$1\" \"\$2\" && f=\${2#.backup \\'} && exec '$real' \"\${f%\\'}\" 'DELETE FROM events WHERE rowid = 1' ;; esac
-exec '$real' \"\$@\""
+  stub sqlite3 "'$real' \"\$@\" || exit
+last=\${!#}
+case \$last in .backup*) f=\${last#.backup \\'} && '$real' \"\${f%\\'}\" 'DELETE FROM events WHERE rowid = 1' ;; esac"
   run --apply
   [ "$code" = 1 ] || fail "exit $code"
   expect "does not hold everything"
@@ -296,6 +297,12 @@ t_a_changed_hook_stops_it() {
   refused --apply
   expect "not how"
   sed 's/hook cursor --quiet"/hook cursor"/' "$H/.cursor/hooks.json" >"$H/x" && mv "$H/x" "$H/.cursor/hooks.json"
+  # In a place where no harness runs it from, so it is not read as a hook.
+  cp "$H/.cursor/hooks.json" "$H/x"
+  sed 's/"command"/"cmd"/' "$H/x" >"$H/.cursor/hooks.json"
+  refused --apply
+  expect "only 0 could be read"
+  cp "$H/x" "$H/.cursor/hooks.json"
   mv "$old" "$old.away"
   refused --apply
   expect "does not say which version"
@@ -452,5 +459,5 @@ for t in $(declare -F | awk '$3 ~ /^t_/ { print $3 }'); do
     failed=$((failed + 1))
   fi
 done
-printf '\n%s tests as %s with bash %s, %s failed\n' "$n" "$os" "$BASH_VERSION" "$failed"
+printf '\n%s tests as %s with bash %s and sqlite %s, %s failed\n' "$n" "$os" "$BASH_VERSION" "$(sqlite3 --version | cut -d ' ' -f 1)" "$failed"
 [ "$failed" = 0 ]

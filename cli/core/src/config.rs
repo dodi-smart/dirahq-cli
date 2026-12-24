@@ -877,9 +877,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[allow(clippy::result_large_err)]
     fn socket_path_last_resort_is_the_temp_dir() {
-        let got = default_socket_path(None, None, &instance("dev"));
-        assert_eq!(got, std::env::temp_dir().join("dira-v1-dev/dira.sock"));
+        // The jail's lock: another test changes `TMPDIR` for the whole process.
+        figment::Jail::expect_with(|_| {
+            let got = default_socket_path(None, None, &instance("dev"));
+            assert_eq!(got, std::env::temp_dir().join("dira-v1-dev/dira.sock"));
+            Ok(())
+        });
     }
 
     // The store path has the same shape as the socket path, and the same last
@@ -900,15 +905,19 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::result_large_err)]
     fn db_path_last_resort_is_the_temp_dir() {
         // Behaviour deliberately unchanged: refusing to start would be WORSE.
         // `dirad`'s log sink resolves through the same `project_dirs()`, and on
         // Windows all three stdio handles are nulled — so a bail is invisible on
         // the one platform that hits this, and the daemon respawn-loops (D-0009).
-        assert_eq!(
-            default_db_path(None, &instance("dev")),
-            std::env::temp_dir().join("dira-v1-dev").join("dira.db")
-        );
+        figment::Jail::expect_with(|_| {
+            assert_eq!(
+                default_db_path(None, &instance("dev")),
+                std::env::temp_dir().join("dira-v1-dev").join("dira.db")
+            );
+            Ok(())
+        });
     }
 
     #[test]

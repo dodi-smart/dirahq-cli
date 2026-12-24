@@ -18,6 +18,7 @@
 //! real daemon (bind a socket, drive `Ping`/`Status`) against the same code the
 //! binary runs.
 
+pub mod analytics;
 pub mod autoupdate;
 pub mod billing;
 pub mod capture;
@@ -490,6 +491,8 @@ pub async fn run() -> anyhow::Result<()> {
     spool::spawn_drain(state.clone());
     // Keep the clock for background updates; the CLI does the work.
     autoupdate::spawn(state.clone());
+    // Anonymous analytics. The one sender that needs no link.
+    analytics::spawn(state.clone());
     // Bot-less meeting detection, only when the person opted in (DIRASH-0060).
     meetings::spawn(state.clone());
     // Harness telemetry: stores and forwards what the ingress accepted.

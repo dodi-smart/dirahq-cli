@@ -15,6 +15,7 @@
 pub const RELEASE_BUILD: bool = option_env!("DIRA_RELEASE_BUILD").is_some();
 
 pub mod accounting;
+pub mod analytics;
 pub mod config;
 pub mod env;
 pub mod httpclient;
@@ -66,7 +67,7 @@ pub enum Error {
     #[error(
         "{db} was created by dira 0.x. dira 1.0 starts a new store and never touches that file. \
          Move it somewhere else with its -wal and -shm files, then run `dira daemon restart` (or \
-         `dira daemon start` if none is running). The new store needs `dira device link` again, \
+         `dira daemon start` if none is running). The new store needs `dira login` again, \
          and `dira init opencode` if you use OpenCode. To keep using the old history, stay on \
          dira 0.15."
     )]

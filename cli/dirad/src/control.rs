@@ -161,6 +161,14 @@ pub async fn dispatch(state: &AppState, req: Request) -> Response {
         Request::IngestRecord { record } => ingest_record(state, record),
         Request::Nuke => nuke(state).await,
         Request::DaemonInfo => daemon_info(state),
+        Request::Analytics { event } => {
+            crate::analytics::count(state, &event).await;
+            Response::Ok
+        }
+        Request::AnalyticsForget => {
+            crate::analytics::forget(state).await;
+            Response::Ok
+        }
         Request::ResyncCursor { from } => resync_cursor(state, from).await,
         Request::IngestZavet { payload } => crate::zavet::ingest(state, payload).await,
         Request::ZavetStatus { cwd, repo } => crate::zavet::status(state, cwd, repo).await,

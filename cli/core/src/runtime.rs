@@ -61,7 +61,7 @@ fn clamp_field(s: String) -> String {
 /// Detection against an injected env lookup, so every branch is unit-testable
 /// without mutating process-global state (the same pattern `config`'s
 /// platform-path helpers use).
-fn detect_from(var: impl Fn(&str) -> Option<String>) -> Option<CloudRuntime> {
+pub(crate) fn detect_from(var: impl Fn(&str) -> Option<String>) -> Option<CloudRuntime> {
     let non_blank = |k: &str| {
         var(k)
             .map(|v| v.trim().to_string())

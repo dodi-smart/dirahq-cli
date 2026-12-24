@@ -255,8 +255,9 @@ pub struct Config {
     /// Cloud ingest base URL. Defaults to the hosted cloud
     /// ([`DEFAULT_CLOUD_URL`]); point it elsewhere for local dev or self-host
     /// via `config.toml` or `DIRA_CLOUD_URL` (e.g. `http://localhost:3000`).
-    /// A URL alone never causes network traffic — every cloud task no-ops
-    /// until the device is linked (`dira device link`). Sync is off if unset.
+    /// Nothing captured is sent until the device is linked (`dira login`). The
+    /// one request without a link is anonymous (see [`crate::analytics`]). With
+    /// no URL nothing is sent at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud_url: Option<String>,
     /// How often the daemon POSTs a live-presence heartbeat, in seconds.
@@ -347,6 +348,10 @@ pub struct Config {
     /// Harness telemetry: received only when the user turned it on.
     #[serde(default)]
     pub otel: crate::otel::config::OtelKnobs,
+    /// Anonymous product analytics. On unless turned off, see
+    /// [`crate::analytics::off`].
+    #[serde(default)]
+    pub analytics: crate::analytics::AnalyticsKnobs,
 }
 
 /// Where the control socket lives by default.
@@ -469,6 +474,7 @@ impl Default for Config {
             sync: SyncKnobs::default(),
             update: UpdateKnobs::default(),
             otel: Default::default(),
+            analytics: Default::default(),
         }
     }
 }

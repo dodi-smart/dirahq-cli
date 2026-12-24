@@ -233,16 +233,16 @@ pub(crate) fn wait_after(err: &SyncError, current: StdDuration) -> StdDuration {
 
 fn log_failure(err: &SyncError, wait: StdDuration) {
     match err {
-        SyncError::ReLinkRequired => tracing::error!(
-            "sync: the cloud does not know this device. Paused until `dira device link`"
-        ),
+        SyncError::ReLinkRequired => {
+            tracing::error!("sync: the cloud does not know this device. Paused until `dira login`")
+        }
         SyncError::RunnerRevoked => tracing::error!(
             "sync: the runner token this device was linked with was revoked. Paused until \
              `dira device link` with a valid one"
         ),
         SyncError::WrongGeneration(m) => tracing::error!(
             "sync: {m}. Paused; nothing is lost. It resumes when the right cloud is back, \
-             or run `dira device link` to use this one"
+             or run `dira login` to use this one"
         ),
         SyncError::CloudMissing(m) => {
             tracing::error!("sync: {m}. Paused, asking again in {wait:?}; nothing is lost")

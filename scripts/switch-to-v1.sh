@@ -120,6 +120,10 @@ fi
 check_place "$data"
 check_place "$leftover"
 
+# Every answer is one plain value a line. Newer versions of sqlite3 quote and
+# escape in other output modes.
+sqlite() { sqlite3 -batch -noheader -list "$@"; }
+
 # --- reading the old store ----------------------------------------------------
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/dira-switch.XXXXXX") || stop "cannot make a temporary directory"
@@ -130,16 +134,16 @@ trap 'rm -rf "${scratch:?}"' EXIT
 # unchanging file when there is none.
 sql() {
   if [ -e "$db-wal" ] && [ -e "$db-shm" ]; then
-    sqlite3 -readonly "$db" "$1"
+    sqlite -readonly "$db" "$1"
   elif [ -s "$db-wal" ]; then
     # A WAL without its index: reading would create one. Read a copy.
     if [ ! -e "$scratch/dira.db" ]; then
       cp "$db" "$scratch/dira.db" && cp "$db-wal" "$scratch/dira.db-wal" || return 1
     fi
-    sqlite3 "$scratch/dira.db" "$1"
+    sqlite "$scratch/dira.db" "$1"
   else
     # `?`, `#` and `%` mean something in a URI.
-    sqlite3 "file:$(printf '%s' "$db" | sed -e 's/%/%25/g' -e 's/?/%3f/g' -e 's/#/%23/g')?immutable=1" "$1"
+    sqlite "file:$(printf '%s' "$db" | sed -e 's/%/%25/g' -e 's/?/%3f/g' -e 's/#/%23/g')?immutable=1" "$1"
   fi
 }
 meta() { sql "SELECT value FROM meta WHERE key = '$1'"; }
@@ -237,18 +241,18 @@ remember() {
 
 literal() { sed "s/'/''/g" "$1"; }
 
-# `<path in the document>\t<command>` for each command in a JSON file, last first.
+# `<path in the document> <> <command>` for each command in a file. In JSON the
+# last comes first, so that removing one does not move the others.
 json_commands() {
-  printf ".mode tabs\nSELECT path, replace(replace(atom, char(10), ' '), char(9), ' ') FROM json_tree('%s') WHERE key = 'command' AND type = 'text' ORDER BY id DESC;\n" "$(literal "$1")" |
-    sqlite3
+  printf "SELECT path || ' <> ' || replace(replace(atom, char(10), ' '), char(9), ' ') FROM json_tree('%s') WHERE key = 'command' AND type = 'text' ORDER BY id DESC;\n" "$(literal "$1")" | sqlite
 }
 
 toml_commands() {
   sed -n "s/^[[:space:]]*command[[:space:]]*=[[:space:]]*\(.*[^[:space:]]\)[[:space:]]*\$/\1/p" "$1" | while IFS= read -r v; do
     case "$v" in
-    \"*\") printf 'x\t%s\n' "$(printf '%s' "$v" | sed -e 's/^"//' -e 's/"$//' -e 's/\\"/"/g')" ;;
-    \'*\') printf 'x\t%s\n' "$(printf '%s' "$v" | sed -e "s/^'//" -e "s/'\$//")" ;;
-    *) printf 'x\t%s\n' "$v" ;;
+    \"*\") printf 'x <> %s\n' "$(printf '%s' "$v" | sed -e 's/^"//' -e 's/"$//' -e 's/\\"/"/g')" ;;
+    \'*\') printf 'x <> %s\n' "$(printf '%s' "$v" | sed -e "s/^'//" -e "s/'\$//")" ;;
+    *) printf 'x <> %s\n' "$v" ;;
     esac
   done
 }
@@ -257,16 +261,19 @@ toml_commands() {
 # judge. A hook that runs a 1.0 dira, and one of another tool, is not counted.
 count=0
 judge_file() {
-  local file="$1" list="$scratch/list" where command answer
+  local file="$1" list="$scratch/list" line where command answer seen=0
   count=0
   "$2" "$file" >"$list" 2>/dev/null || stop "$file cannot be read"
-  while IFS='	' read -r where command; do
+  while IFS= read -r line; do
+    where="${line%% <> *}"
+    command="${line#* <> }"
     [ -n "$command" ] || continue
     if is_plain_hook "$command"; then
       hook_major "$command"
       where="${command% hook *}"
       where="${where#\"}"
       remember "$answer" "${where%\"}"
+      seen=$((seen + 1))
       case "$answer" in
       0) count=$((count + 1)) ;;
       1) ;;
@@ -276,6 +283,10 @@ judge_file() {
       stop "$file runs \`$command\`, which is not how \`dira init\` wrote it. Remove or restore that hook yourself"
     fi
   done <"$list"
+  # Each one the text shows must have been judged. If the file was read wrongly,
+  # a hook of 0.x would stay without a word.
+  where=$(grep -Eo "(^|[^A-Za-z0-9_-])dira[\\\"']* +hook +(claude|gemini|cursor|grok|codex)" "$file" | wc -l | tr -d ' ')
+  [ "$where" -le "$seen" ] || stop "$file has $where dira hook(s) and only $seen could be read. Remove those from 0.15 yourself"
 }
 
 # --- the plan -------------------------------------------------------------------
@@ -290,7 +301,7 @@ find_hooks() {
   counts=()
   while IFS= read -r file; do
     [ -s "$file" ] || continue
-    [ "$(printf "SELECT json_valid('%s');\n" "$(literal "$file")" | sqlite3 2>/dev/null)" = 1 ] ||
+    [ "$(printf "SELECT json_valid('%s');\n" "$(literal "$file")" | sqlite 2>/dev/null)" = 1 ] ||
       {
         grep -q 'dira' "$file" && stop "$file is not valid JSON, so its hooks cannot be judged"; continue
       }
@@ -306,10 +317,6 @@ find_hooks() {
       targets+=("$codex_file")
       kinds+=(toml)
       counts+=("$count")
-    elif grep -q 'hook codex' "$codex_file"; then
-      # 1.0 hooks end up here too, and those were judged above.
-      toml_commands "$codex_file" | grep -q 'hook codex' ||
-        stop "$codex_file has a dira hook in a form \`dira init\` does not write. Remove it yourself"
     fi
   fi
   # The plugin names its daemon's port. 1.0 has another one.
@@ -427,7 +434,7 @@ checksum() {
   if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi
 }
 
-sql_backup() { sqlite3 -readonly "$backup/dira.db" "$1"; }
+sql_backup() { sqlite -readonly "$backup/dira.db" "$1"; }
 
 # A backup counts once it says so itself: COMPLETE is written last, and lists
 # what every file in it was.
@@ -441,8 +448,8 @@ make_backup() {
   backup="$backups/$(date -u +%Y%m%dT%H%M%SZ)"
   mkdir -p "$backups" && mkdir "$backup" || stop "cannot create $backup"
   # `.backup` is SQLite's own online copy. It takes what is still in the WAL.
-  sqlite3 "$db" ".backup '$(printf '%s' "$backup/dira.db" | sed "s/'/''/g")'" || stop "the backup of $db failed"
-  [ "$(sqlite3 "$backup/dira.db" 'PRAGMA integrity_check; PRAGMA journal_mode = DELETE;' | tr '\n' ' ')" = "ok delete " ] ||
+  sqlite "$db" ".backup '$(printf '%s' "$backup/dira.db" | sed "s/'/''/g")'" || stop "the backup of $db failed"
+  [ "$(sqlite "$backup/dira.db" 'PRAGMA integrity_check; PRAGMA journal_mode = DELETE;' | tr '\n' ' ')" = "ok delete " ] ||
     stop "the backup in $backup is damaged"
   census sql >"$scratch/old" && census sql_backup >"$scratch/new" || stop "cannot compare the backup with $db"
   [ -s "$scratch/old" ] && cmp -s "$scratch/old" "$scratch/new" || stop "the backup in $backup does not hold everything in $db"
@@ -503,10 +510,10 @@ pretty_json() {
 # Remove the 0.x hooks from a JSON file into $scratch/out, and with them the
 # groups and events they leave empty.
 strip_json() {
-  local file="$1" where command answer at group
-  printf "SELECT json('%s');\n" "$(literal "$file")" | sqlite3 >"$scratch/doc" || return 1
+  local file="$1" line where command answer at group
+  printf "SELECT json('%s');\n" "$(literal "$file")" | sqlite >"$scratch/doc" || return 1
   json_commands "$file" >"$scratch/list" || return 1
-  json() { printf "SELECT %s;\n" "$(printf '%s' "$1" | sed "s/@DOC@/'__DOC__'/g")" >"$scratch/q" && with_doc | sqlite3; }
+  json() { printf "SELECT %s;\n" "$(printf '%s' "$1" | sed "s/@DOC@/'__DOC__'/g")" >"$scratch/q" && with_doc | sqlite; }
   with_doc() {
     awk -v doc="$scratch/doc" -v q="'" '
       BEGIN { while ((getline line < doc) > 0) d = d line; gsub(q, q q, d) }
@@ -514,7 +521,9 @@ strip_json() {
   }
   drop() { json "json_remove(@DOC@, '$(printf '%s' "$1" | sed "s/'/''/g")')" >"$scratch/doc.new" && [ -s "$scratch/doc.new" ] && mv "$scratch/doc.new" "$scratch/doc"; }
   is_empty() { [ "$(json "json_extract(@DOC@, '$(printf '%s' "$1" | sed "s/'/''/g")')")" = "$2" ]; }
-  while IFS='	' read -r where command; do
+  while IFS= read -r line; do
+    where="${line%% <> *}"
+    command="${line#* <> }"
     is_plain_hook "$command" || continue
     hook_major "$command"
     [ "$answer" = 0 ] || continue
@@ -544,8 +553,10 @@ strip_json() {
 # Remove the 0.x hooks from Codex's TOML into $scratch/out. `dira init` writes a
 # `[[hooks.<Event>]]` table with one `[[hooks.<Event>.hooks]]` in it.
 strip_toml() {
-  local where command answer
-  toml_commands "$1" | while IFS='	' read -r where command; do
+  local line where command answer
+  toml_commands "$1" | while IFS= read -r line; do
+    where="${line%% <> *}"
+    command="${line#* <> }"
     is_plain_hook "$command" || continue
     hook_major "$command"
     if [ "$answer" = 0 ]; then printf '%s\n' "$command"; fi
@@ -603,8 +614,8 @@ prepare_hooks() {
       ;;
     esac
     # Every command that is not a 0.x hook is still there, in the same order.
-    "$list" "$file" | cut -f 2- | not_ours >"$scratch/want"
-    "$list" "$scratch/out" | cut -f 2- >"$scratch/got"
+    "$list" "$file" | sed 's/^.* <> //' | not_ours >"$scratch/want"
+    "$list" "$scratch/out" | sed 's/^.* <> //' >"$scratch/got"
     cmp -s "$scratch/want" "$scratch/got" || stop "could not take the 0.x hooks out of $file without touching others. Remove them yourself"
     if [ "$file" = "$home/.grok/hooks/dira.json" ] && [ "$(tr -d ' \n' <"$scratch/out")" = '{}' ]; then
       rm -f "$scratch/out"

@@ -922,6 +922,7 @@ pub async fn install(config: &Config) -> Result<()> {
 /// `onboard` holds the answer already. Same guarantee either way: the pre-stop
 /// is inside, not at the call site.
 pub async fn install_with_supervision(config: &Config, supervision: Supervision) -> Result<()> {
+    service_manager_answers(&SystemRunner, current_os())?;
     stop_unmanaged_before_install(
         config,
         supervision,
@@ -948,6 +949,25 @@ pub async fn install_with_supervision(config: &Config, supervision: Supervision)
     }
     println!("dirad has not answered yet; check `dira daemon status` in a moment");
     Ok(())
+}
+
+/// Refuse to install a service nobody will run.
+///
+/// Without a systemd user session (a container, some SSH logins) `systemctl
+/// --user enable` still links the unit and exits 0. The install then looked done
+/// with no daemon running, after it had stopped the one that was. Asked before
+/// anything is stopped or written.
+fn service_manager_answers(runner: &dyn Runner, os: Os) -> Result<()> {
+    if os != Os::Linux {
+        return Ok(());
+    }
+    match runner.run("systemctl", &["--user", "show-environment"]) {
+        Some(out) if out.status.success() => Ok(()),
+        _ => anyhow::bail!(
+            "there is no systemd user session here to run it. `dira daemon start` runs dirad \
+             without one"
+        ),
+    }
 }
 
 /// Stop a bare-started daemon so [`install`] can bind the control socket.
@@ -2511,6 +2531,21 @@ mod tests {
     // sides, so neither process can detect it alone — the daemon is happily
     // writing into one profile's AppData while `dira` reads another's and finds
     // an empty database. Comparing the two answers is the only way to see it.
+
+    /// Without a systemd user session nothing would run the unit, so nothing is
+    /// installed, and the caller hears it before the running daemon is stopped.
+    #[test]
+    fn a_service_nobody_would_run_is_refused() {
+        let env: &[&str] = &["--user", "show-environment"];
+        let dead = FakeRunner::default().returning("systemctl", env, 1, "");
+        assert!(service_manager_answers(&dead, Os::Linux).is_err());
+        assert!(service_manager_answers(&FakeRunner::default(), Os::Linux).is_err());
+        let up = FakeRunner::default().returning("systemctl", env, 0, "HOME=/h");
+        assert!(service_manager_answers(&up, Os::Linux).is_ok());
+        for os in [Os::Macos, Os::Windows] {
+            assert!(service_manager_answers(&FakeRunner::default(), os).is_ok());
+        }
+    }
 
     #[test]
     fn store_divergence_is_quiet_when_the_paths_agree() {

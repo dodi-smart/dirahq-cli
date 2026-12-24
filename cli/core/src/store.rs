@@ -144,18 +144,24 @@ impl Store {
     /// `-wal`/`-shm` behind; `read_only(true)` plus `immutable(true)` left
     /// nothing. `immutable` tells SQLite the file will not change for the
     /// life of the connection, which skips the wal-index setup entirely.
-    /// This is safe for a probe that opens, runs one query, and closes: a
-    /// concurrently-written row it misses is a probe answering "not linked"
-    /// a beat early, not a correctness bug (`device_linked` already treats
-    /// any open/read failure the same way).
+    ///
+    /// It also skips what is still only in the WAL, which under a running daemon
+    /// can be everything since the last checkpoint: a device linked an hour ago
+    /// read as not linked. So when both sidecars are there already, the store is
+    /// opened with them. That creates no file, and it sees every committed row.
     ///
     /// A 0.x file is refused here too: its rows are not this version's.
     pub async fn open_readonly(path: &Path) -> Result<Self, Error> {
         Self::check_compatible(path)?;
+        let beside = |suffix: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            Path::new(&name).exists()
+        };
         let opts = SqliteConnectOptions::new()
             .filename(path)
             .read_only(true)
-            .immutable(true);
+            .immutable(!(beside("-wal") && beside("-shm")));
 
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
@@ -4236,6 +4242,33 @@ mod tests {
             store.meta_get("device_id").await.unwrap().as_deref(),
             Some("01OTHER")
         );
+    }
+
+    /// A row the daemon has not checkpointed yet is seen, and a store nobody has
+    /// open gets no new files.
+    #[tokio::test]
+    async fn a_read_only_open_sees_what_a_running_daemon_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dira.db");
+        let writer = Store::open(&path).await.unwrap();
+        writer.meta_set("device_id", "D1").await.unwrap();
+        let reader = Store::open_readonly(&path).await.unwrap();
+        assert_eq!(
+            reader.meta_get("device_id").await.unwrap().as_deref(),
+            Some("D1")
+        );
+        assert!(reader.meta_set("x", "y").await.is_err(), "still read-only");
+        drop(reader);
+
+        writer.wal_checkpoint_truncate().await.unwrap();
+        writer.pool.close().await;
+        for f in ["dira.db-wal", "dira.db-shm"] {
+            let _ = std::fs::remove_file(dir.path().join(f));
+        }
+        let reader = Store::open_readonly(&path).await.unwrap();
+        assert!(reader.meta_get("device_id").await.unwrap().is_some());
+        reader.pool.close().await;
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]

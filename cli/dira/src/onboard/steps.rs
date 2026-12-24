@@ -142,6 +142,24 @@ pub(crate) async fn daemon(
     if let Err(e) = dira_core::Store::check_compatible(&config.db_path) {
         return StepOutcome::Failed(e.to_string());
     }
+    if opts.ci {
+        // Before the daemon starts: from then on it may read the key.
+        let store = dira_core::Store::open(&config.db_path).await;
+        let kept = match &store {
+            Ok(store) => dira_core::identity::keep_secrets_in_store(store).await,
+            Err(e) => return StepOutcome::Failed(format!("could not open the store: {e}")),
+        };
+        if let Err(e) = kept {
+            return StepOutcome::Failed(e.to_string());
+        }
+        if state.daemon_running() {
+            return StepOutcome::AlreadyDone("dirad is running".into());
+        }
+        return match crate::daemon::start(config).await {
+            Ok(()) => StepOutcome::Done("started dirad for this job".into()),
+            Err(e) => StepOutcome::Failed(format!("could not start dirad: {e}")),
+        };
+    }
     if opts.no_service {
         return StepOutcome::Skipped("--no-service".into());
     }
@@ -179,10 +197,14 @@ pub(crate) async fn daemon(
         // manager refuses (a container with no systemd session, a locked-down
         // launchd): capture works now, and the summary says it will not
         // survive a reboot.
+        Err(e) if state.daemon_running() && crate::daemon::is_up(config).await => {
+            StepOutcome::AlreadyDone(format!(
+                "dirad is running, but not as a login service, so a reboot stops it: {e}"
+            ))
+        }
         Err(e) => match crate::daemon::start(config).await {
             Ok(()) => StepOutcome::Done(format!(
-                "service install failed ({e}); started dirad unsupervised instead — \
-                 it will not survive a reboot"
+                "dirad is running, but not as a login service, so a reboot stops it: {e}"
             )),
             Err(e2) => StepOutcome::Failed(format!(
                 "service install failed ({e}); start also failed ({e2})"
@@ -191,11 +213,40 @@ pub(crate) async fn daemon(
     }
 }
 
-/// Step 4 — link this device.
+/// What the login step will do. Shared by the plan and the step.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoginPlan {
+    Linked,
+    /// With the runner token of `--ci`.
+    Token,
+    Browser,
+    Skip(String),
+}
+
+pub(crate) fn login_plan(state: &State, opts: &Options) -> LoginPlan {
+    if state.device_linked {
+        LoginPlan::Linked
+    } else if opts.no_login {
+        LoginPlan::Skip("the cloud link (--no-login)".into())
+    } else if opts.ci {
+        match opts.runner_token {
+            Some(_) => LoginPlan::Token,
+            None => LoginPlan::Skip(format!(
+                "the cloud link: {} is not set, so nothing syncs",
+                crate::device::ENV_RUNNER_TOKEN
+            )),
+        }
+    } else if opts.person {
+        LoginPlan::Browser
+    } else {
+        LoginPlan::Skip("the cloud link needs you at a terminal: run `dira login`".into())
+    }
+}
+
+/// Step — link this device, in the browser or with a runner token.
 ///
-/// The one step that needs something from outside the terminal, so empty
-/// input means skip and the run continues. Local capture is fully functional
-/// unlinked; only sync and billables need this.
+/// Local capture is fully functional unlinked; only sync and billables need
+/// this, so a login nobody approves does not stop the rest.
 ///
 /// Takes `state` by mutable reference and flips `device_linked` on a
 /// successful link: the knowledge step's "(pending — nothing syncs until this
@@ -203,30 +254,134 @@ pub(crate) async fn daemon(
 /// both read that flag, and both run after this step in the same `run()` —
 /// without the write-back, a device linked mid-run still read as unlinked to
 /// everything downstream of it.
-pub(crate) async fn device(config: &Config, state: &mut State, ui: &mut dyn Ui) -> StepOutcome {
-    if state.device_linked {
-        return StepOutcome::AlreadyDone("device already linked".into());
-    }
-    let base = config
-        .cloud_url
-        .clone()
-        .unwrap_or_else(|| "https://app.dirahq.sh".to_string());
-    ui.say(&format!(
-        "Link this device to sync and bill: open {base}/connections for a one-time code."
-    ));
-    let code = ui.line("Enter link code (blank to skip): ");
-    if code.is_empty() {
-        return StepOutcome::Skipped(
-            "no code entered — run `dira device link` when you have one".into(),
-        );
-    }
-    match crate::device::link(config, Some(code), None, None).await {
-        Ok(()) => {
-            state.device_linked = true;
-            StepOutcome::Done("device linked".into())
+pub(crate) async fn device(
+    config: &Config,
+    state: &mut State,
+    opts: &Options,
+    ui: &mut dyn Ui,
+) -> StepOutcome {
+    use crate::login;
+    match login_plan(state, opts) {
+        LoginPlan::Linked => StepOutcome::AlreadyDone("device already linked".into()),
+        LoginPlan::Skip(why) => StepOutcome::Skipped(why),
+        LoginPlan::Token => {
+            match crate::device::link(config, None, None, opts.runner_token.clone()).await {
+                Ok(()) => {
+                    state.device_linked = true;
+                    StepOutcome::Done("device linked by runner token".into())
+                }
+                Err(e) => StepOutcome::Failed(format!("link failed: {e}")),
+            }
         }
-        Err(e) => StepOutcome::Failed(format!("link failed: {e}")),
+        LoginPlan::Browser => {
+            let show = |a: &login::Approval| {
+                let opened = crate::browser::open(&a.url);
+                for line in login::approval_lines(a, opened) {
+                    println!("{line}");
+                }
+            };
+            ui.say("");
+            let done = login::login(config, &Default::default(), &show, login::cancelled()).await;
+            // Watching for Ctrl-C took it over for good. Give it back its meaning.
+            tokio::spawn(async {
+                login::cancelled().await;
+                std::process::exit(130);
+            });
+            match done {
+                Ok(login::Outcome::Linked { device_id, .. }) => {
+                    state.device_linked = true;
+                    StepOutcome::Done(format!("linked as {device_id}"))
+                }
+                Ok(login::Outcome::AlreadyLinked { .. }) => {
+                    state.device_linked = true;
+                    StepOutcome::AlreadyDone("device already linked".into())
+                }
+                Err(f) if f.kind == "cancelled" => {
+                    StepOutcome::Skipped("cancelled; `dira login` links it later".into())
+                }
+                Err(f) => StepOutcome::Failed(f.message),
+            }
+        }
     }
+}
+
+/// The harnesses the skill is for: the ones named, else the ones found.
+pub(crate) fn agents<'a>(state: &'a State, opts: &'a Options) -> Vec<&'a str> {
+    if opts.harness.is_empty() {
+        let found = state.harnesses.iter().filter(|h| h.present());
+        found.map(|h| h.probe.id).collect()
+    } else {
+        opts.harness.iter().map(String::as_str).collect()
+    }
+}
+
+/// Step — write or update the dira skill.
+pub(crate) fn skill(copies: &[crate::skill::Copy], opts: &Options) -> StepOutcome {
+    use crate::skill::State as S;
+    if opts.no_skill {
+        return StepOutcome::Skipped(if opts.ci { "--ci" } else { "--no-skill" }.into());
+    }
+    if copies.is_empty() {
+        return StepOutcome::Skipped("no coding agent to teach".into());
+    }
+    let changes = copies
+        .iter()
+        .any(|c| matches!(c.state, S::Missing | S::Outdated));
+    match crate::skill::install(copies) {
+        Ok(lines) if changes => StepOutcome::Done(lines.join("; ")),
+        Ok(lines) => StepOutcome::AlreadyDone(lines.join("; ")),
+        Err(e) => StepOutcome::Failed(format!("{e:#}")),
+    }
+}
+
+/// How onboarding turns telemetry on: reduced, and still forwarded to a
+/// collector the user already had.
+pub(crate) const OTEL: crate::otel_cmd::OnOptions = crate::otel_cmd::OnOptions {
+    print: false,
+    original: false,
+    forward: true,
+};
+
+/// Step — receive Claude Code's telemetry, only with `--otel`.
+pub(crate) async fn otel(
+    config: &Config,
+    state: &State,
+    opts: &Options,
+    ui: &mut dyn Ui,
+) -> StepOutcome {
+    if state.otel_on {
+        return StepOutcome::AlreadyDone("Claude Code's telemetry already comes to dira".into());
+    }
+    if !opts.otel {
+        return StepOutcome::Skipped("off; `dira otel on` turns it on".into());
+    }
+    match crate::otel_cmd::turn_on(config, OTEL).await {
+        Ok(lines) => {
+            for line in lines {
+                ui.say(&line);
+            }
+            StepOutcome::Done("Claude Code sends its telemetry to dira".into())
+        }
+        Err(e) => StepOutcome::Failed(format!("{e:#}")),
+    }
+}
+
+/// Step — this repo: its cloud wiring, and the daemon knowing about it. The
+/// same as `dira repo add`.
+pub(crate) async fn repo(
+    config: &Config,
+    state: &State,
+    opts: &Options,
+    ui: &mut dyn Ui,
+) -> StepOutcome {
+    let outcome = cloud_repo(&SystemApplier, state, opts, ui).await;
+    if let Some(root) = state.repo_root.as_deref().filter(|_| !opts.no_service) {
+        // Never a failure: the first session in the repo registers it too.
+        if let Err(why) = crate::repo_cmd::register(config, root).await {
+            ui.say(&why);
+        }
+    }
+    outcome
 }
 
 /// The consent text for step 5's knowledge prompt.
@@ -271,22 +426,15 @@ pub(crate) fn knowledge(
     ui: &mut dyn Ui,
     write_tier: &dyn Fn(&str) -> anyhow::Result<PathBuf>,
 ) -> StepOutcome {
-    // Unconditional, and above the `opts.knowledge` match on purpose: per
-    // DIRASH-0030 every consent path — the interactive prompt, `--yes`, and
-    // an explicit `--knowledge <tier>` — has to name exactly what `full`
-    // sends before this step acts, not just the one that stops to ask.
-    ui.say(KNOWLEDGE_DISCLOSURE);
-
-    let want = match opts.knowledge {
-        Some(tier) => tier,
-        None => {
-            if ui.confirm("Send full knowledge content to your workspace?", true) {
-                KnowledgeSyncMode::Full
-            } else {
-                KnowledgeSyncMode::Metadata
-            }
-        }
+    // Content is only ever sent by name (DIRASH-0099), and the plan has shown
+    // `KNOWLEDGE_DISCLOSURE` for it.
+    let Some(want) = opts.knowledge else {
+        return StepOutcome::AlreadyDone(format!(
+            "knowledge sync stays `{}` (`--knowledge` changes it)",
+            state.knowledge.as_str()
+        ));
     };
+    ui.say(KNOWLEDGE_DISCLOSURE);
 
     if state.knowledge == want {
         return StepOutcome::AlreadyDone(format!("knowledge sync already `{}`", want.as_str()));
@@ -691,6 +839,43 @@ pub(crate) enum CloudPlan {
     },
 }
 
+impl CloudPlan {
+    pub fn action(&self) -> super::Action {
+        match self {
+            CloudPlan::Skip(_) => super::Action::Skip,
+            CloudPlan::Current { .. } | CloudPlan::NewerPin { .. } => super::Action::Keep,
+            CloudPlan::Wire { .. } | CloudPlan::Refresh { .. } => super::Action::Change,
+        }
+    }
+
+    /// The plan's line.
+    pub fn describe(&self) -> String {
+        match self {
+            CloudPlan::Skip(reason) => format!("this repo's cloud wiring ({reason})"),
+            CloudPlan::Current { root, ver } => {
+                format!(
+                    "{}'s cloud wiring is current, pinned v{ver}",
+                    root.display()
+                )
+            }
+            CloudPlan::NewerPin { root, pin } => format!(
+                "{}'s cloud wiring pins v{pin}, newer than this dira",
+                root.display()
+            ),
+            CloudPlan::Wire { root, harnesses } => format!(
+                "wire {} for cloud agents (.dira/ + {})",
+                root.display(),
+                harnesses.join(", ")
+            ),
+            CloudPlan::Refresh { root, delta, .. } => format!(
+                "refresh cloud wiring in {} ({})",
+                root.display(),
+                delta.join("; ")
+            ),
+        }
+    }
+}
+
 /// Resolve `--harness` against [`crate::cloud_init::CLOUD_WIRABLE`], in
 /// `CLOUD_WIRABLE`'s own order (not the order the flags were typed in) so the
 /// report and the wire entries always read claude-then-cursor. Empty
@@ -944,7 +1129,6 @@ pub(crate) async fn cloud_repo(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::Supervision;
     use crate::onboard::detect::{Harness, HarnessProbe, HARNESSES};
     use crate::onboard::prompt::test_ui::ScriptedUi;
 
@@ -953,19 +1137,7 @@ mod tests {
     }
 
     fn state() -> State {
-        State {
-            harnesses: Vec::new(),
-            supervision: Supervision::NotRunning,
-            repo_root: None,
-            has_zavet_dir: false,
-            claude_present: false,
-            zavet_installed: false,
-            device_linked: false,
-            knowledge: KnowledgeSyncMode::Off,
-            cloud: None,
-            spec_frameworks: Vec::new(),
-            spec_declared: Vec::new(),
-        }
+        State::empty()
     }
 
     fn present(probe: HarnessProbe) -> Harness {
@@ -1007,12 +1179,14 @@ mod tests {
         }
     }
 
-    /// The disclosure has to name the content, not just the tier. This is the
-    /// only place the user is told what `full` sends.
+    /// Whoever names a tier is told what it sends.
     #[test]
     fn the_knowledge_prompt_names_what_it_sends() {
         let mut ui = ScriptedUi::new();
-        let opts = Options::default();
+        let opts = Options {
+            knowledge: Some(KnowledgeSyncMode::Full),
+            ..Options::default()
+        };
         let writer = RecordingWriter::new();
         let _ = knowledge(&state(), &opts, &mut ui, &writer.as_fn());
         let t = ui.transcript();
@@ -1031,68 +1205,24 @@ mod tests {
         }
     }
 
-    /// `--knowledge <tier>` is an answer, so the prompt must not appear.
+    /// Nobody named a tier, so nothing about content changes, with `--yes` too.
     #[test]
-    fn an_explicit_tier_skips_the_prompt() {
-        let mut ui = ScriptedUi::new();
-        let opts = Options {
-            knowledge: Some(KnowledgeSyncMode::Metadata),
-            ..Options::default()
-        };
-        let writer = RecordingWriter::new();
-        let _ = knowledge(&state(), &opts, &mut ui, &writer.as_fn());
-        assert!(
-            !ui.transcript().contains("Send full knowledge content"),
-            "an explicit --knowledge must not re-ask"
-        );
-    }
-
-    /// `--yes` resolves to `opts.knowledge = Some(Full)` before this step
-    /// ever runs (`Options::resolve_defaults`), so it takes the same
-    /// no-prompt path as an explicit `--knowledge full`. Per DIRASH-0030 that
-    /// must not mean silent: the disclosure has to name what `full` sends on
-    /// this path too, not only the interactive one.
-    #[test]
-    fn a_yes_shaped_run_still_shows_the_disclosure() {
-        let mut ui = ScriptedUi::new();
-        let opts = Options {
-            knowledge: Some(KnowledgeSyncMode::Full),
-            ..Options::default()
-        };
-        let writer = RecordingWriter::new();
-        let _ = knowledge(&state(), &opts, &mut ui, &writer.as_fn());
-        let t = ui.transcript();
-        for phrase in ["record bodies", "trailer values", "check commands"] {
+    fn without_a_named_tier_knowledge_sync_is_left_alone() {
+        for yes in [true, false] {
+            let mut ui = ScriptedUi::new();
+            let opts = Options {
+                yes,
+                ..Options::default()
+            };
+            let writer = RecordingWriter::new();
+            let outcome = knowledge(&state(), &opts, &mut ui, &writer.as_fn());
             assert!(
-                t.contains(phrase),
-                "a --yes-shaped run must still disclose {phrase:?}; got:\n{t}"
+                matches!(&outcome, StepOutcome::AlreadyDone(m) if m.contains("`off`")),
+                "{outcome:?}"
             );
+            assert!(writer.calls().is_empty());
+            assert!(ui.transcript().is_empty(), "nothing is asked");
         }
-        assert!(
-            !t.contains("Send full knowledge content"),
-            "an explicit tier must still not re-ask"
-        );
-    }
-
-    /// Declining the prompt lands on `metadata`, not `off`: the user said no
-    /// to *content*, not to the channel.
-    #[test]
-    fn declining_content_falls_back_to_metadata_not_off() {
-        let mut ui = ScriptedUi::new().with_confirms(&[false]);
-        let st = State {
-            knowledge: KnowledgeSyncMode::Metadata,
-            ..state()
-        };
-        let writer = RecordingWriter::new();
-        let outcome = knowledge(&st, &Options::default(), &mut ui, &writer.as_fn());
-        assert!(
-            matches!(&outcome, StepOutcome::AlreadyDone(m) if m.contains("metadata")),
-            "got {outcome:?}"
-        );
-        assert!(
-            writer.calls().is_empty(),
-            "already at the target tier — must not write"
-        );
     }
 
     /// Setting a tier without a linked device is recorded but inert — the
@@ -1170,24 +1300,46 @@ mod tests {
         }
     }
 
-    /// Empty input means skip, and the skip must be first-class: the run
-    /// continues and the reason names the command to run later. This is the
-    /// only step that needs something from outside the terminal, so it is the
-    /// one most likely to be deferred.
-    #[tokio::test]
-    async fn a_blank_link_code_skips_without_failing() {
-        let mut ui = ScriptedUi::new().with_lines(&[""]);
-        let outcome = device(&cfg(), &mut state(), &mut ui).await;
-        match outcome {
-            StepOutcome::Skipped(m) => assert!(m.contains("dira device link"), "got {m}"),
-            other => panic!("a blank code must skip, not {other:?}"),
-        }
-        // And the user must have been told where to get one.
-        assert!(
-            ui.transcript().contains("/connections"),
-            "the prompt must point at the dashboard: {}",
-            ui.transcript()
-        );
+    /// Who can link this device decides how, or why not.
+    #[test]
+    fn the_login_step_needs_a_person_or_a_runner_token() {
+        let person = Options {
+            person: true,
+            ..Options::default()
+        };
+        assert_eq!(login_plan(&state(), &person), LoginPlan::Browser);
+        let linked = State {
+            device_linked: true,
+            ..state()
+        };
+        assert_eq!(login_plan(&linked, &person), LoginPlan::Linked);
+        let skipped = |opts: Options| match login_plan(&state(), &opts) {
+            LoginPlan::Skip(why) => why,
+            other => panic!("{other:?}"),
+        };
+        assert!(skipped(Options::default()).contains("dira login"));
+        assert!(skipped(Options {
+            no_login: true,
+            ..person
+        })
+        .contains("--no-login"));
+        // A runner never gets a browser, and a token alone is not `--ci`.
+        let ci = Options {
+            ci: true,
+            ..Options::default()
+        };
+        assert!(skipped(ci.clone()).contains("DIRA_RUNNER_TOKEN"));
+        let token = Some("rt".to_string());
+        assert!(skipped(Options {
+            runner_token: token.clone(),
+            ..Options::default()
+        })
+        .contains("dira login"));
+        let ci = Options {
+            runner_token: token,
+            ..ci
+        };
+        assert_eq!(login_plan(&state(), &ci), LoginPlan::Token);
     }
 
     /// An already-linked device is never re-prompted — the idempotency
@@ -1200,7 +1352,7 @@ mod tests {
         };
         let mut ui = ScriptedUi::new();
         assert!(matches!(
-            device(&cfg(), &mut st, &mut ui).await,
+            device(&cfg(), &mut st, &Options::default(), &mut ui).await,
             StepOutcome::AlreadyDone(_)
         ));
         assert!(ui.transcript().is_empty(), "must ask nothing");
@@ -1343,7 +1495,7 @@ mod tests {
         Applied, ArtifactState, BootstrapState, HarnessCloudWiring, RepoCloudStatus,
     };
     use crate::init::{Kind, Wired};
-    use crate::onboard::prompt::Auto;
+    use crate::onboard::prompt::Approved;
     use std::cell::RefCell;
 
     fn running() -> &'static str {
@@ -1688,14 +1840,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_auto_ui_accepts_the_fresh_wire_prompt() {
+    async fn an_approved_plan_accepts_the_fresh_wire_prompt() {
         let st = State {
             repo_root: Some(repo_root()),
             cloud: Some(fresh_status()),
             ..state()
         };
         let applier = RecordingApplier::new(fresh_applied());
-        let mut ui = Auto;
+        let mut ui = Approved;
         let outcome = cloud_repo(&applier, &st, &Options::default(), &mut ui).await;
         assert!(matches!(outcome, StepOutcome::Done(_)), "got {outcome:?}");
     }

@@ -16,26 +16,23 @@ Windows uses `irm https://dirahq.sh/install.ps1 | iex`; see [install.md](install
 
 ## What `dira onboard` does
 
-It detects what the machine already has, then runs the steps below in dependency order.
-Each one is idempotent and skippable, and the whole
-command is safe to re-run — a second run reports what is already done and picks up the
-rest. There is no state file: every step re-derives its own status from the machine,
-which is the only version that cannot go stale.
+It looks at the machine, shows one plan, asks once and applies it. Running it again
+changes only what is not right yet. There is no state file: every step reads its own
+status from the machine.
 
 | Step | What it does |
 |---|---|
-| **detect** | Finds which harnesses, daemon, and repo this machine already has |
-| **harnesses** | Wires every detected harness in one pass, at user scope |
+| **harness** | Wires every coding agent it finds, for all your projects |
+| **skill** | Teaches those agents to use dira |
 | **daemon** | Registers `dirad` as a per-user service (launchd / systemd --user / a logon task); no admin needed |
-| **device** | Links this device to the cloud — skippable |
+| **login** | Links this device: you approve it in your browser |
 | **zavet** | Installs the knowledge plugin, scaffolds this repo's `.zavet/` |
-| **cloud** | Commits portable hooks + a pinned bootstrap so cloud agents (Claude Code on the web, Cursor cloud) capture this repo too |
-| **knowledge** | Sets the knowledge sync tier |
-| **verify** | Reports what is still open |
+| **repo** | Lets cloud agents (Claude Code on the web, Cursor cloud) capture this repo too, like `dira repo add` |
+| **otel** | Receives Claude Code's telemetry on this machine, only with `--otel` |
+| **knowledge** | Changes the knowledge sync tier, only with `--knowledge` |
 
-Nothing aborts the run. A step that cannot proceed says why and the wizard continues;
-the closing summary collects what is left. A broken harness config should not cost you
-the daemon service.
+A step that fails does not stop or undo the others. The summary says what is left and which
+command goes on with it.
 
 ### Harness detection
 
@@ -45,8 +42,7 @@ config dir yet), or run via an installer that never put a CLI on `PATH`. Cursor 
 obvious case: the GUI app writes `~/.cursor` and ships no `cursor-agent` unless you ask
 for it.
 
-Detected harnesses are offered pre-selected; deselect any you don't want. Already-wired
-harnesses are not offered again.
+Already-wired harnesses are left alone. To wire only some, name them with `--harness`.
 
 Onboarding writes **user scope** (`~/.claude/settings.json` and friends), unlike a bare
 `dira init`, which defaults to the current project. You are setting up a machine, not one
@@ -62,18 +58,25 @@ This ordering is the whole reason the step exists; running `dira daemon install`
 after `dira daemon start` fails for exactly this reason.
 
 If the service manager refuses (a container with no systemd session, a locked-down
-launchd), the wizard falls back to a plain start and says so — capture works now, but
-will not survive a reboot.
+launchd), it starts `dirad` without one and says so: capture works now, but will not
+survive a reboot. `--no-service` leaves the daemon out.
 
-Decline with `--no-service` or by answering no.
+### Linking this device
 
-### Device linking
+Your browser opens the cloud's approval page. Check that it shows the same code as the
+terminal, and approve. Without a browser on this machine, open the printed page on any
+other one. dira opens only a page on the cloud it is set to.
 
-The one step that needs something from outside the terminal. The wizard prints your
-dashboard's Connections URL and waits for a one-time code; **press Enter to skip**.
+Local capture works without this; only sync and billables need it. Leave it out with
+`--no-login` and run `dira login` later. With a one-time code from the dashboard, use
+`dira device link --code`.
 
-Local capture is fully functional unlinked — only sync and billables need this. Run
-`dira device link` whenever you have a code.
+### The skill
+
+`dira skill install` writes a `SKILL.md` for Claude Code (`~/.claude/skills/dira`) and one for
+the other agents (`~/.agents/skills/dira`). It tells them which `dira` command answers what, and
+what to ask you before running. A copy you change is never overwritten or removed.
+`dira skill remove` removes it, and so does uninstalling. `--no-skill` leaves it out.
 
 ### zavet and the knowledge tier
 
@@ -121,19 +124,17 @@ environment, not per repo.
 
 **The knowledge tier.** Knowledge sync is a channel of its own, with its own consent —
 separate from time tracking, and never implied by linking a device or by billing consent.
-The wizard asks about it explicitly:
+Onboarding leaves it as it is unless you name a tier with `--knowledge`:
 
 | Tier | What leaves the machine |
 |---|---|
-| `off` | Nothing. The default before onboarding. |
+| `off` | Nothing. The default. |
 | `metadata` | Decision and spec ids, titles, status, guard globs, record hashes |
 | `full` | All of the above, **plus record bodies**, commit trailer values, and guard check commands — the text of your decisions and specs |
 
-`full` is the default answer, because it is what makes the cloud's knowledge surfaces
-useful. Choose otherwise with `--knowledge metadata` or `--knowledge off`, which also
-skips the prompt. The tier is restated in the summary on every path, including `--yes`.
+The cloud's knowledge pages need `full`. The plan names what a tier sends before you agree.
 
-Two caveats the wizard will tell you about:
+Two things to know:
 
 - Nothing syncs at all until the device is linked — an unlinked machine records the
   setting but the daemon's flush never runs.
@@ -153,25 +154,28 @@ dira daemon restart
 
 ## Flags
 
-```
-dira onboard [--yes] [--print] [--no-service] [--no-zavet] [--no-cloud]
-             [--harness <id>]... [--knowledge <off|metadata|full>]
-```
+| Flag | What it does |
+|---|---|
+| `--print` (`--plan`) | Shows the plan and changes nothing, not even the local database |
+| `--yes` | Applies the plan without asking. Without a terminal it leaves the login to you |
+| `--json` | One JSON object on stdout: the plan, and with `--yes` what each step did. Never asks |
+| `--ci` | For a runner, see below |
+| `--no-service`, `--no-login`, `--no-skill`, `--no-zavet`, `--no-cloud` | Leave a step out |
+| `--otel` | Also receive Claude Code's telemetry (see [opentelemetry.md](opentelemetry.md)) |
+| `--harness <id>` | Wire exactly these, repeatable: `claude`, `codex`, `gemini`, `cursor`, `opencode`, `grok` |
+| `--knowledge <tier>` | Set the knowledge tier: `off`, `metadata` or `full` |
 
-- `--yes` — accept every default without prompting. Wires all detected harnesses,
-  installs the service, installs zavet, wires cloud-agent capture into the repo, sets
-  knowledge to `full`, and skips device linking (there is no way to invent a code). This
-  is the CI/scripted form.
-- `--print` — show the plan and change nothing. Provably side-effect free: it does not
-  even create the local database or invoke `claude`.
-- `--no-service` / `--no-zavet` / `--no-cloud` — opt out of one step.
-- `--harness <id>` — wire exactly these, bypassing detection. Repeatable. Accepts any
-  spelling `dira init` accepts (`claude`, `codex`, `gemini`, `cursor`, `opencode`,
-  `grok`). An unknown harness fails before any step runs.
-- `--knowledge <tier>` — set the tier and skip its prompt.
+Without a terminal and without `--yes` it shows the plan and exits 0.
 
-Run without a terminal and without `--yes` (a pipe, a CI job), `dira onboard` prints the
-plan and exits 0 rather than hanging on a prompt or silently making system changes.
+Exit codes: 0 when every step is done, skipped or was right already, 1 when one failed, 2 for a
+wrong flag.
+
+### On a runner
+
+`dira onboard --ci` sets up a machine nobody sits at: it wires the agents, starts `dirad` for this
+job, and links with `DIRA_RUNNER_TOKEN` when that is set. It never prompts, opens a browser,
+asks the keychain, installs a service or changes the repo. The device key stays in dira's own store,
+so throw the machine away afterwards.
 
 ---
 
@@ -199,7 +203,9 @@ dira zavet status     # is the knowledge layer active for this repo?
 ```sh
 dira init [harness] [--global]   # wire one harness
 dira daemon install              # register the login service
-dira device link                 # pair with the cloud
+dira skill install               # teach your agents to use dira
+dira login                       # link this device
+dira repo add                    # let cloud agents capture this repo
 dira zavet install               # install the knowledge plugin
 dira config set sync.knowledge full
 ```

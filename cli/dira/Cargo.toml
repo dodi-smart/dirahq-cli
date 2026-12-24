@@ -42,6 +42,10 @@ semver.workspace = true
 # and schtasks arguments (no-op on unix).
 dunce.workspace = true
 
+# `stdio`: `dira onboard --json` keeps stdout for its one object.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 # Windows release artifacts are .zip (unix ships .tar.gz and keeps shelling out
 # to tar): no guaranteed tar/gzip on Windows, and Expand-Archive is PowerShell,
 # not something `dira update` can assume. Deflate-only keeps the compile cost

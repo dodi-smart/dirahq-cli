@@ -5,8 +5,8 @@
 //! flow that has to work over SSH, inside `--print`, and under `--yes`.
 //!
 //! Everything goes through the [`Ui`] trait so the wizard's decision logic is
-//! testable without a terminal: [`Interactive`] reads real stdin, [`Auto`]
-//! answers from flags, and [`ScriptedUi`] (tests) replays a fixed script and
+//! testable without a terminal: [`Interactive`] reads real stdin, [`Approved`]
+//! answers for a plan the person accepted, and [`ScriptedUi`] (tests) replays a fixed script and
 //! records what it was asked.
 
 use std::io::{IsTerminal, Write};
@@ -20,11 +20,6 @@ pub(crate) trait Ui {
     /// A yes/no question. `default` is what Enter (or a non-interactive Ui)
     /// selects.
     fn confirm(&mut self, question: &str, default: bool) -> bool;
-
-    /// A free-text answer. Empty means "skip" at every call site, which is
-    /// why this returns `String` rather than `Option<String>` — the caller
-    /// decides what empty means for it.
-    fn line(&mut self, question: &str) -> String;
 
     /// Narration. Routed through the trait rather than `println!` so a test
     /// Ui can assert on what the user was told — particularly the knowledge
@@ -56,41 +51,18 @@ impl Ui for Interactive {
         }
     }
 
-    fn line(&mut self, question: &str) -> String {
-        print!("{question}");
-        let _ = std::io::stdout().flush();
-        let mut buf = String::new();
-        if std::io::stdin().read_line(&mut buf).is_err() {
-            return String::new();
-        }
-        buf.trim().to_string()
-    }
-
     fn say(&mut self, line: &str) {
         println!("{line}");
     }
 }
 
-/// Answers without asking — `--yes`.
-///
-/// `confirm` returns each question's own default, which is why the defaults
-/// encoded at the call sites are the real specification of what `--yes`
-/// does. `line` always returns empty, i.e. "skip": the only free-text
-/// question is the device link code, and there is no way to invent one.
-///
-/// It narrates unconditionally: a user who passed `--yes` still has to be
-/// able to see what was decided on their behalf. `--print` needs no silent
-/// variant because it returns before any `Ui` is constructed.
-pub(crate) struct Auto;
+/// Takes every step's own default, silently: the person has seen the plan and
+/// answered for all of it, or passed `--yes`.
+pub(crate) struct Approved;
 
-impl Ui for Auto {
-    fn confirm(&mut self, question: &str, default: bool) -> bool {
-        println!("{question} {} (auto)", if default { "yes" } else { "no" });
+impl Ui for Approved {
+    fn confirm(&mut self, _question: &str, default: bool) -> bool {
         default
-    }
-
-    fn line(&mut self, _question: &str) -> String {
-        String::new()
     }
 
     fn say(&mut self, line: &str) {
@@ -118,8 +90,6 @@ pub(crate) mod test_ui {
         /// to the question's own default, so a test only scripts the answers
         /// it cares about.
         pub confirms: Vec<bool>,
-        /// Answers for `line`, same contract (falls back to empty).
-        pub lines: Vec<String>,
         /// Every question and narration line, in order.
         pub asked: Vec<String>,
     }
@@ -128,18 +98,12 @@ pub(crate) mod test_ui {
         pub(crate) fn new() -> Self {
             Self {
                 confirms: Vec::new(),
-                lines: Vec::new(),
                 asked: Vec::new(),
             }
         }
 
         pub(crate) fn with_confirms(mut self, v: &[bool]) -> Self {
             self.confirms = v.to_vec();
-            self
-        }
-
-        pub(crate) fn with_lines(mut self, v: &[&str]) -> Self {
-            self.lines = v.iter().map(|s| s.to_string()).collect();
             self
         }
 
@@ -157,15 +121,6 @@ pub(crate) mod test_ui {
                 default
             } else {
                 self.confirms.remove(0)
-            }
-        }
-
-        fn line(&mut self, question: &str) -> String {
-            self.asked.push(question.to_string());
-            if self.lines.is_empty() {
-                String::new()
-            } else {
-                self.lines.remove(0)
             }
         }
 

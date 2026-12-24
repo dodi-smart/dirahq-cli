@@ -1,18 +1,24 @@
 ---
 title: Onboarding — dira onboard and the installer handoff
-version: 4
+version: 5
 origin: session
 verified: false
 confidence: high
-date: 2026-10-15
+date: 2026-12-24
 paths:
   - cli/dira/src/onboard/**
   - cli/dira/src/which.rs
   - cli/dira/src/cloud_init.rs
+  - cli/dira/src/login.rs
+  - cli/dira/src/browser.rs
+  - cli/dira/src/skill.rs
+  - cli/dira/src/repo_cmd.rs
+  - cli/dira/src/stdio.rs
+  - scripts/switch-to-v1.sh
   - install.sh
   - install.ps1
   - docs/getting-started.md
-decisions: [D-0001, D-0004, D-0007, D-0009, D-0021, DIRASH-0022, DIRASH-0024, DIRASH-0029, DIRASH-0030, DIRASH-0038, DIRASH-0039, DIRASH-0040, DIRASH-0051]
+decisions: [D-0001, D-0004, D-0007, D-0009, D-0021, DIRASH-0022, DIRASH-0024, DIRASH-0029, DIRASH-0030, DIRASH-0038, DIRASH-0039, DIRASH-0040, DIRASH-0051, DIRASH-0078, DIRASH-0098, DIRASH-0099, DIRASH-0100, DIRASH-0101]
 checks:
   - cloud:repo step decision logic :: cargo test -p dira --bin dira -- onboard::steps::tests::cloud_repo
   - end-to-end: wires the repo and a second run is a no-op :: cargo test -p dira --test onboard_e2e yes_wires_the_repo_for_cloud_agents_and_a_second_run_is_a_noop
@@ -30,9 +36,9 @@ descriptions most users met, the installers' Next-steps, omitted `dira init`
 and so produced a daemon that captured nothing.
 
 The command is a guided pass over commands that all still exist independently.
-`dira init`, `dira daemon install`, `dira device link` and `dira zavet install`
-are unchanged; onboarding calls them in the one order that works and reports
-what happened.
+`dira init`, `dira skill install`, `dira daemon install`, `dira login`,
+`dira zavet install`, `dira repo add` and `dira otel on` do the same work;
+onboarding calls them in the one order that works and reports what happened.
 
 ## Behavior
 
@@ -49,31 +55,25 @@ what happened.
   user's own content and refusing an unparseable file. It is no longer an
   open item to paste by hand.
 
-Detection (step 1, in `detect::run`) plus the steps below, each returning a
-`StepOutcome`: `Done`, `AlreadyDone`, `Skipped(reason)` or `Failed(err)`.
-None of them abort the run, in the dependency order `mod::run` calls them:
+`mod::run` detects (`detect::run`), builds the plan (`mod::plan`), prints it, asks
+once, and calls the steps in `mod::apply`. Each returns a `StepOutcome`: `Done`,
+`AlreadyDone`, `Skipped(reason)` or `Failed(err)`. None of them ends the run:
 
 | Step | Does | Skips when |
 |---|---|---|
-| harnesses | Wires every confirmed harness at **global** scope, one pass | none detected at global scope, or all wired |
-| daemon | Stops a bare daemon, then `daemon install` | `--no-service`, already supervised, declined |
-| device | Prompts for a link code; blank skips. A successful link updates `State` in place, so every later step in the same run sees it linked | already linked, blank input |
+| harness:`id` | Wires every present harness at **global** scope | none detected, or all wired |
+| skill | Writes or updates `SKILL.md` for the present harnesses | `--no-skill`, `--ci`, no harness; a changed copy is left alone |
+| daemon | Stops a bare daemon, then `daemon install`; with `--ci`, starts one | `--no-service`, already supervised |
+| login | Browser login; with `--ci`, claims with `DIRA_RUNNER_TOKEN`. A link updates `State` in place, so later steps see it | already linked, `--no-login`, nobody at a terminal, no token |
 | zavet | Installs the zavet Claude Code plugin | `--no-zavet`, `claude` not on `PATH`, already installed |
 | zavet:repo | Scaffolds `.zavet/` in the current repo via the plugin's own `bin/zavet` | `--no-zavet`, not a git repo, `.zavet/` already present, Windows |
-| cloud:repo | Wires the current repo for cloud agents exactly like `dira cloud init` (`.dira/hook.sh`, `.dira/bootstrap.sh` pinned to the running dira's version with release digests, `.dira/.gitattributes`, portable hook entries in the project `.claude/settings.json` and `.cursor/hooks.json`, both harnesses by default since the repo is shared) | `--no-cloud`, not a git repo, declined, `--harness` names no cloud-capable harness |
-| knowledge | Asks (or applies `--knowledge`) the content-sync tier; last, so the value is on disk before the daemon's next start | tier already matches |
+| zavet:specs | Links detected spec frameworks | `--no-zavet`, none, already linked |
+| repo | Same as `dira repo add`: the cloud wiring of `dira cloud init`, then tells the daemon about the repo | `--no-cloud`, not a git repo, `--harness` names no cloud-capable harness |
+| otel | `otel_cmd::turn_on`, reduced and still forwarding to a collector in use | without `--otel`, already on |
+| knowledge | Sets the tier; last, so the value is on disk before the daemon's next start | without `--knowledge`, tier already matches |
 
-`cloud:repo` sits between `zavet:repo` and `knowledge` on purpose: both
-`zavet:repo` and `cloud:repo` are repo-scoped (they act on the current
-working directory's repo, unlike every other step, which acts on the
-machine), so they stay adjacent rather than interleaved with machine-scoped
-steps; knowledge stays last regardless (see "Knowledge consent" below), since
-its value must be on disk before the daemon's next start. After all of them,
-`run()` prints a closing summary (one line per `StepOutcome`) and an
-open-items block. **Neither is a step**:
-neither returns a `StepOutcome` nor appears in the `results` vec the summary
-renders from. They are `print_summary`/`print_open_items` in `mod.rs`, not
-entries the wizard iterates.
+After them `run` prints a summary and what is still open, with the command that goes
+on after each failed step. Neither is a step. A failed step makes the exit code 1.
 
 ### Detection
 
@@ -99,13 +99,13 @@ to carry a `.claude/` would otherwise read as "Claude Code detected".
 **Detection performs no writes**, including against a database that already
 exists. `device_linked` short-circuits on the file's absence. For a present
 file, it opens it with `Store::open_readonly` (`read_only(true)` +
-`immutable(true)`; a bare `read_only(true)` alone still creates `-wal`/`-shm`
-sidecars on a WAL-mode database), never `Store::open`, which would migrate and
+`immutable(true)` when no WAL is in use; a bare `read_only(true)` alone creates
+`-wal`/`-shm` sidecars on a WAL-mode database), never `Store::open`, which would migrate and
 write. Plugin presence uses `zavet_install::plugin_root_offline()`, which
 reads `installed_plugins.json` rather than spawning `claude` (which
 bootstraps `~/.claude.json`). See DIRASH-0029.
 
-`cloud:repo`'s detection is `cloud_init::status`, and it holds to the same
+`repo`'s detection is `cloud_init::status`, and it holds to the same
 rule by construction rather than by a second, hand-maintained probe: it
 compares each generated artifact against the running binary's own template,
 reads the bootstrap's embedded pin as a semver relation against the running
@@ -118,12 +118,15 @@ the writer would actually do.
 
 ### Modes
 
-- Interactive (a terminal on both stdin and stdout): prompts, defaults shown.
-- `--yes`: `Auto` UI, every prompt takes its own default, narrated so the user
-  sees what was decided. Resolves `--knowledge` to `full` up front.
-- `--print`: renders the plan and returns before any step. Side-effect free.
-- Neither a terminal nor `--yes`: prints the plan, says how to proceed, exits
-  0. Never hangs, never acts.
+- A terminal on both stdin and stdout: the plan, one question, then `Approved`
+  answers every step's own question with its default.
+- `--yes`: the same without the question.
+- `--print`: the plan only. Side-effect free.
+- `--json`: one object on stdout, `{applied, ok, plan, steps}`. Never asks. What the
+  steps and their children print goes to stderr (`stdio::StdoutToStderr`).
+- `--ci`: implies `--yes`, and folds into the other options in `Options::resolve`.
+  Sets `secrets_in_store`, so the keychain is never asked.
+- Neither a terminal nor `--yes`: the plan, and exit 0. Never hangs, never acts.
 
 ### The daemon ordering
 
@@ -134,7 +137,16 @@ convenience: the previously documented path (`daemon start`, then `daemon
 install`) fails at exactly this point.
 
 If the service manager refuses, the step falls back to a plain start and says
-the daemon will not survive a reboot, rather than reporting success.
+the daemon will not survive a reboot, rather than reporting success. On Linux
+`daemon::install` asks for the systemd user session first: without one
+`systemctl --user enable` links the unit, exits 0 and starts nothing.
+
+### Login
+
+`login::login` is the browser login of the contract (`contract/src/device.rs`): start,
+show, poll, finish, bind. `dira login` and the step differ only in how they show it.
+The approval page must share the cloud's origin. The link is read again before a key
+is replaced and before the result is stored, so two logins at once leave one link.
 
 ### zavet
 
@@ -151,15 +163,10 @@ The scaffold is structurally complete and semantically empty:
 
 ### Knowledge consent
 
-Its own step, its own prompt, naming the content `full` sends. The disclosure
-prints on **every** path: interactive, `--yes`, and an explicit
-`--knowledge <tier>`. It is not only the one that stops to ask; a
-non-interactive run must not act on content consent silently. Defaults to
-`full`, declines to `metadata`, never bundled into linking or billing
-consent. Reported as pending when the device is unlinked, since the
-daemon's flush is gated on the link. Because `device`'s successful link
-updates `State` in the same run, a device linked earlier in that run is
-correctly reported as linked here rather than stale-pending. See
+Changed only by `--knowledge <tier>`, with `--yes` too. The plan then shows
+`KNOWLEDGE_DISCLOSURE`, which names the content `full` sends. Never bundled into
+linking or billing consent. Reported as pending when the device is unlinked, since
+the daemon's flush is gated on the link. See DIRASH-0099 and
 DIRASH-0030.
 
 ### Spec-framework linking (`zavet:specs`)
@@ -196,8 +203,8 @@ a failing plugin is `Failed`, and neither aborts the run.
 - `onboard::Options`: the parsed invocation, independent of clap.
 - `onboard::StepOutcome`: the four outcomes, rendered with `doctor`'s
   four-shape marker convention so piped output stays distinguishable.
-- `onboard::prompt::Ui`: `confirm` / `line` / `say`. Three impls:
-  `Interactive`, `Auto` (flags), `ScriptedUi` (tests, records what was asked).
+- `onboard::prompt::Ui`: `confirm` / `say`. Three impls: `Interactive`,
+  `Approved` (after the one question), `ScriptedUi` (tests, records what was asked).
 - `onboard::detect::State`: everything step 1 learned; steps never re-probe.
 - `init::wire`: the single per-harness dispatch, shared with `dira init`;
   `init::WIRABLE`/`is_wirable`: what it accepts (deliberately narrower than
@@ -212,14 +219,15 @@ a failing plugin is `Failed`, and neither aborts the run.
   the write as an injected `&dyn Fn(&str) -> Result<PathBuf>` rather than
   calling `set_quiet` directly, so an in-process test can substitute a
   recording stub instead of touching the developer's real `config.toml`.
-- `Store::open_readonly`: read-only, immutable, never migrates; what
+- `Store::open_readonly`: read-only, never migrates. Immutable, except beside a
+  WAL in use, whose rows it would miss; what
   detection's device-link probe opens an existing db with.
 - `cloud_init::status` / `cloud_init::apply`: the read/write pair behind
-  `cloud:repo` and `dira cloud refresh` alike. `status` is the write- and
+  `repo` and `dira cloud refresh` alike. `status` is the write- and
   network-free detector described above; `apply` is the one function that
-  actually fetches digests and writes the artifacts, called from `cloud:repo`,
+  actually fetches digests and writes the artifacts, called from `repo`,
   `dira cloud init` and `dira cloud refresh` — never from detection.
-- `onboard::steps::CloudApplier`: the seam `cloud:repo` calls `cloud_init`
+- `onboard::steps::CloudApplier`: the seam `repo` calls `cloud_init`
   through, so the step's decision logic (what to run, what to tell the user)
   can be unit-tested against a fake without touching the filesystem.
   `SystemApplier` is the real implementation, wired in production.
@@ -236,8 +244,10 @@ a failing plugin is `Failed`, and neither aborts the run.
   a bad id fails before any step runs rather than mid-run.
 - "Already wired" is judged at global scope only; a project-scope wiring never
   counts as done for onboarding.
-- The knowledge tier is restated in the summary on every path, including the
-  disclosure of what `full` sends.
+- Without `--knowledge` the tier does not change, and without `--otel` neither does
+  Claude Code's telemetry.
+- The plan and the step decide from one function, so they cannot disagree.
+- A skill file a person changed is never replaced or removed.
 - A device linked earlier in a run is treated as linked by every step that
   runs later in that same run.
 - Detection reads the repo's cloud status without network or writes.

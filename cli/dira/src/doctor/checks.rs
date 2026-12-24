@@ -765,7 +765,7 @@ pub(crate) fn sync_health(d: &DeviceProbe, now: time::OffsetDateTime) -> Check {
                 | Some("unknown_device")
                 | Some("device_unknown")
                 | Some("runner_revoked")
-                | Some("wrong_generation") => "dira device link",
+                | Some("wrong_generation") => "dira login",
                 Some("cloud_missing") => "dira config get cloud_url  (is it the right address?)",
                 Some("schema_skew") => "dira update",
                 Some("waiting_for_key") | Some("key_unreadable") => {
@@ -823,7 +823,7 @@ pub(crate) fn device_link(d: &DeviceProbe, cloud_url: Option<&str>) -> Check {
             ID,
             "not linked — local capture works, nothing reaches the cloud",
         )
-        .remedy("dira device link")
+        .remedy("dira login")
         .detail(detail);
     }
     if cloud_url.is_none() {
@@ -1986,11 +1986,11 @@ pub(crate) mod tests {
     fn sync_remedy_is_chosen_by_the_error_kind() {
         for (kind, want) in [
             ("signature_rejected", "dira device rotate-key"),
-            ("unauthorized", "dira device link"),
-            ("unknown_device", "dira device link"),
-            ("wrong_generation", "dira device link"),
+            ("unauthorized", "dira login"),
+            ("unknown_device", "dira login"),
+            ("wrong_generation", "dira login"),
             ("schema_skew", "dira update"),
-            ("device_unknown", "dira device link"),
+            ("device_unknown", "dira login"),
             (
                 "network",
                 "dira device resync  (and `dira status` for the reason)",

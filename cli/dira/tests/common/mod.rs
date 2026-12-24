@@ -141,7 +141,12 @@ pub fn isolate_user_dirs(cmd: &mut Command, home: &Path) {
         // is supposed to see only the isolated `home` above — `hook_yield`
         // and `init::harness_config_paths` both honour this var to find
         // Claude's user-scope settings.json.
-        .env_remove("CLAUDE_CONFIG_DIR");
+        .env_remove("CLAUDE_CONFIG_DIR")
+        // Nor the developer's own link: a runner token or a device secret in the
+        // shell would claim or sign as a real device, on the real cloud.
+        .env_remove("DIRA_RUNNER_TOKEN")
+        .env_remove("DIRA_DEVICE_SECRET")
+        .env("DIRA_CLOUD_URL", "http://127.0.0.1:9");
 }
 
 /// The key every fixture release is signed with, made once per test binary.
@@ -365,4 +370,34 @@ pub async fn mock_release() -> MockGitHub {
 pub fn sha256(text: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(text))
+}
+
+/// A stand-in for `dirad` on `<home>/isolated-never-created.sock`, the socket
+/// [`isolate_user_dirs`] names. It answers a ping, says yes to the rest and
+/// remembers what it was asked. Call it from a multi-threaded runtime.
+#[cfg(unix)]
+pub fn fake_daemon(home: &Path) -> Arc<Mutex<Vec<dira_core::protocol::Request>>> {
+    use dira_core::protocol::{Request, Response};
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let listener =
+        std::os::unix::net::UnixListener::bind(home.join("isolated-never-created.sock")).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+    let seen = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let Ok(frame) = dira_ipc::read_frame(&mut stream).await else {
+                continue;
+            };
+            let request: Request = serde_json::from_slice(&frame).unwrap();
+            let answer = match request {
+                Request::Ping => Response::Pong,
+                _ => Response::Ok,
+            };
+            seen.lock().unwrap().push(request);
+            let bytes = serde_json::to_vec(&answer).unwrap();
+            let _ = dira_ipc::write_frame(&mut stream, &bytes).await;
+        }
+    });
+    asked
 }

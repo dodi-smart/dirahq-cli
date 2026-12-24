@@ -65,13 +65,12 @@ Then set the machine up:
 dira onboard
 ```
 
-One command: detects your harnesses and wires them all, registers `dirad` as a login
-service so it survives reboots, offers to link this device, wires the current repo for
-cloud agents (Claude Code on the web, Cursor cloud agents — see below; `--no-cloud` to
-skip), and installs the zavet knowledge layer. Every step is skippable, and re-running it
-is safe — it reports what is already done and picks up the rest, writing only what
-changed. `dira onboard --yes` accepts every default without prompting; `--print` shows
-the plan and changes nothing. See [docs/getting-started.md](docs/getting-started.md).
+One command: it looks at the machine, shows one plan, asks once and applies it. It wires
+every coding agent it finds and teaches them to use dira, registers `dirad` as a login
+service, links this device in your browser, wires the current repo for cloud agents (see
+below), and installs the zavet knowledge layer. `--no-...` options leave parts out.
+Running it again changes only what is not right yet. `--print` shows the plan and changes
+nothing, `--yes` applies it without asking, and `--ci` is for runners. See [docs/getting-started.md](docs/getting-started.md).
 
 ```sh
 dira status           # today's summary — engaged, agent, compute, unbilled
@@ -84,7 +83,8 @@ decide. [`examples/loops/dodi-factory.yml`](examples/loops/dodi-factory.yml) is 
 example; the format is in [`.zavet/specs/loop-recipe.md`](.zavet/specs/loop-recipe.md).
 
 Prefer to do it yourself? Every step `onboard` runs is its own command — `dira init`,
-`dira daemon install`, `dira device link`, `dira zavet install`.
+`dira daemon install`, `dira login`, `dira repo add`, `dira skill install`,
+`dira zavet install`.
 
 Stay current with `dira update` — signature-verified, atomic, restarts the daemon for you,
 and refreshes the current repo's cloud wiring to the new version afterward (`--no-cloud`
@@ -142,7 +142,7 @@ normalized into Dira's shared event set in `cli/sources`.
 ### Cloud agent runtimes
 
 Agents that run in the cloud — Claude Code on the web, Cursor cloud agents — get captured
-too: `dira onboard` wires the current repo for this by default (`cloud:repo`), or run
+too: `dira onboard` and `dira repo add` wire the current repo for this, or run
 `dira cloud init` directly (the standalone/CI-scriptable form) to generate the same
 portable, repo-committed wiring (`.dira/hook.sh`, `.dira/bootstrap.sh`, project hook
 configs) that installs dira inside each session VM, captures its hook events, and syncs
@@ -157,17 +157,22 @@ existing wiring up to the running dira's version (the pin only ever moves forwar
 ## Cloud sync (optional)
 
 The CLI/daemon point at the hosted cloud (`https://app.dirahq.sh`) out of the box, but
-**nothing is ever sent until you link the device** — unlinked, dira is fully offline.
+**nothing dira tracks is sent until you link the device**.
 
 ```sh
-dira device link             # enter the one-time code from the dashboard's Connections screen
+dira login                   # approve this device in your browser
+dira device link --code CODE # or with a one-time code from the dashboard's Connections screen
 ```
+
+Apart from that, dira counts which of its commands are used. That is anonymous, it tells you
+before it starts, and `dira config set analytics.enabled off` or `DO_NOT_TRACK=1` turns it off.
+[docs/TELEMETRY.md](docs/TELEMETRY.md) lists every field.
 
 The URL is ordinary layered config (defaults → `config.toml` → `DIRA_*` env, env wins),
 so pointing a checkout at a local or self-hosted cloud is one line:
 
 ```sh
-DIRA_CLOUD_URL=http://localhost:3000 dira device link --code LOCALDEV1   # per-invocation
+DIRA_CLOUD_URL=http://localhost:3000 dira login                          # per-invocation
 dira config set cloud_url http://localhost:3000                          # persistent
 ```
 
@@ -176,7 +181,7 @@ dira config set cloud_url http://localhost:3000                          # persi
 `dira otel on` receives Claude Code's OpenTelemetry on your machine: real token counts and cost, compared
 with the transcripts, and forwarded to your own collector if you have one. It is off by default, drops
 prompts and account data before anything is stored, and never goes to the Dira cloud. See
-[docs/telemetry.md](docs/telemetry.md).
+[docs/opentelemetry.md](docs/opentelemetry.md).
 
 ## Contract
 

@@ -33,9 +33,10 @@ agent context at session start. Keep it short and non-negotiable.
 - `dira onboard` steps never abort the run (`StepOutcome`, not `?`), and its
   detection pass never writes or spawns anything that writes. `--print` must
   leave the filesystem byte-identical. See DIRASH-0029.
-- Knowledge-content consent is asked by its own prompt naming what it sends,
-  never implied by device linking or billing. Changing what `full` transmits
-  changes `KNOWLEDGE_DISCLOSURE` in the same commit. See DIRASH-0030.
+- Knowledge content and harness telemetry are never in onboarding's plan unless
+  the person named them (`--knowledge`, `--otel`), and never implied by device
+  linking or billing. Changing what `full` transmits changes
+  `KNOWLEDGE_DISCLOSURE` in the same commit. See DIRASH-0030/0099.
 - One backoff ladder: `dira_core::sync::Backoff`. Never re-add a local
   seed/double/cap; attempt budgets stay with the caller. See DIRASH-0031.
 - A record's `first_commit`/`created_at`/`source_session` are repaired as a
@@ -66,6 +67,11 @@ agent context at session start. Keep it short and non-negotiable.
   `dira_contract::routes`. Only a typed `SyncAck` moves a cursor, and only
   `cloud::set_aside` may step past a batch: never on a 404, a 410 or another
   cloud. See DIRASH-0079.
+- The anonymous analytics request is the one exception: never signed, never
+  through the gate or its client, and no field made from a repo, path, person or
+  device. A new field changes `docs/TELEMETRY.md` too. See DIRASH-0097.
+- Never show, log or put in a URL a login's `deviceCode`, and never open or print
+  a page that is not on the configured cloud's origin. See DIRASH-0098.
 - Sign and verify only through `dira_core::signing`, both halves, under the
   purpose's own context. Never hold a lock across a keychain call. See
   DIRASH-0077 and DIRASH-0086.

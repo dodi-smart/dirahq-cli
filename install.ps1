@@ -1052,6 +1052,9 @@ function Uninstall-Dira {
     # present -- a stray task from a previous install must still go.
     if (Test-Path -Path $diraExe) {
         Invoke-TearDown -Exe $diraExe -BinDir $BinDir | Out-Null
+        # The skill would go on telling agents to use a dira that is gone. One the
+        # person changed stays.
+        Invoke-BestEffort -Exe $diraExe -Arguments @('skill', 'remove') | Out-Null
     }
     # As in cli/core/src/instance.rs. A 0.x task has another name and is not this
     # installer's to remove.

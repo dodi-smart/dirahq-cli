@@ -48,7 +48,7 @@
       "type": "object",
       "properties": {
         "deviceId": {
-          "description": "ULID, chosen by the cloud.",
+          "description": "Chosen by the cloud. Opaque: compare it, never parse it.",
           "type": "string"
         },
         "generation": {
@@ -303,7 +303,7 @@
           "minimum": 0
         },
         "recordsMissing": {
-          "description": "How many records of this batch the cloud has **not** stored. `0` means\neverything is safe, and only then does the device move on. Above `0` it\nkeeps its cursors and sends the same batch again later: the cloud stores\nwhat was missing and answers with what still is.\n\nRequired, so that a cloud that does not know cannot look complete. A\nrecord counts as stored when the cloud holds it durably, a duplicate of\none it already had included. A record the cloud decided not to keep (a\nworkspace rule) is not missing.",
+          "description": "How many records of this batch the cloud has **not** stored durably. `0`\nmeans everything is safe.\n\nAbove `0` the device sends the batch again, with backoff, 5 times in all.\nThen it moves on, so a record the cloud cannot store never blocks later\nbatches. It keeps the batch as stored with gaps, shows it to the person,\nand sends it again on a full `dira device resync`. So the cloud must\nprocess a `batchId` it knows again when something of it was missing.\nEvery record is an upsert, which makes that safe.\n\nRequired, so that a cloud that does not know cannot look complete. A\nduplicate of a record the cloud holds is not missing, and neither is one a\nworkspace rule told it not to keep.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0

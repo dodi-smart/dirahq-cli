@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "deviceId": {
-      "description": "ULID of the device that produced and signed this heartbeat.",
+      "description": "The device that produced and signed this heartbeat.",
       "type": "string"
     },
     "generation": {
@@ -52,7 +52,7 @@
       "type": "object",
       "properties": {
         "deviceId": {
-          "description": "ULID of the producing device (matches the envelope).",
+          "description": "The producing device (matches the envelope).",
           "type": "string"
         },
         "presenceTtlSecs": {

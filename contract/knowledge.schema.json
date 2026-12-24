@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "deviceId": {
-      "description": "ULID of the device that produced and signed this batch.",
+      "description": "The device that produced and signed this batch.",
       "type": "string"
     },
     "generation": {
@@ -64,7 +64,7 @@
           }
         },
         "deviceId": {
-          "description": "ULID of the producing device (matches the envelope).",
+          "description": "The producing device (matches the envelope).",
           "type": "string"
         },
         "generatedAt": {

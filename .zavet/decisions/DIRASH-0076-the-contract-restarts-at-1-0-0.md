@@ -31,7 +31,7 @@ verified: false
   `restatement-windows` gate of DIRASH-0067. Applying `windows` in every workspace is part of the
   contract. A receiver never derives a rule from a minor version.
 - **One acknowledgement.** Ingest and knowledge both answer `SyncAck`: the `batchId` it answers and
-  `recordsMissing`, both required. Only `0` lets the device move on.
+  `recordsMissing`, both required (DIRASH-0079 says what each means).
 - **Token rows.** `requestId` joins `tokenUsage`. A row can arrive again under the same `id` with
   larger counts. The receiver keeps the larger of each count and never adds them. The batch id now
   covers token rows and their counts.

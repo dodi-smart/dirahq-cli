@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "deviceId": {
-      "description": "ULID of the device (matches `payload.deviceId`).",
+      "description": "The device (matches `payload.deviceId`).",
       "type": "string"
     },
     "generation": {
@@ -39,7 +39,7 @@
   ],
   "$defs": {
     "DevicePublicKey": {
-      "description": "A device's public key as it is registered.\n\nPeople compare keys by fingerprint: the lowercase hex SHA-256 of the 1984\nraw key bytes.",
+      "description": "A device's public key as it is registered.\n\nPeople compare keys by fingerprint: the lowercase hex SHA-256 of the 1984\nraw key bytes. Screens show its first 16 digits as two groups of 8\n(`215ffcf5 6e97ae1c`).",
       "type": "object",
       "properties": {
         "alg": {
@@ -62,7 +62,7 @@
       "type": "object",
       "properties": {
         "deviceId": {
-          "description": "ULID of the device whose key is rotating.",
+          "description": "The device whose key is rotating.",
           "type": "string"
         },
         "newPublicKey": {
@@ -70,7 +70,7 @@
           "$ref": "#/$defs/DevicePublicKey"
         },
         "rotatedAt": {
-          "description": "RFC 3339 timestamp the rotation was requested. Must be newer than the\ndevice's last rotation. A retry repeats it.",
+          "description": "RFC 3339 timestamp the rotation was requested. A retry repeats it. For the\nrecord only: what makes a rotation stale is the key that signed it.",
           "type": "string"
         }
       },

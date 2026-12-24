@@ -5,7 +5,7 @@
   "type": "object",
   "properties": {
     "deviceId": {
-      "description": "ULID of the device that produced and signed this request.",
+      "description": "The device that produced and signed this request.",
       "type": "string"
     },
     "generation": {
@@ -38,7 +38,7 @@
       "type": "object",
       "properties": {
         "deviceId": {
-          "description": "ULID of the device asking (matches the envelope).",
+          "description": "The device asking (matches the envelope).",
           "type": "string"
         },
         "period": {

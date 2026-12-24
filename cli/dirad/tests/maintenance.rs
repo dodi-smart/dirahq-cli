@@ -176,7 +176,8 @@ async fn events_behind_a_gap_are_not_compacted() {
 
     let state = test_state().await;
     let old = OffsetDateTime::now_utc() - Duration::days(30);
-    for (id, at) in [("01A", old - Duration::hours(1)), ("01B", old)] {
+    // A day apart: compaction takes whole days.
+    for (id, at) in [("01A", old - Duration::days(1)), ("01B", old)] {
         let event = dira_core::model::RawEvent {
             id: id.into(),
             at,

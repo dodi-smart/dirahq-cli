@@ -134,7 +134,7 @@ pub async fn run(config: &Config, cmd: &OtelCmd) -> Result<()> {
             }
         }
         OtelCmd::Status { json } => {
-            show(&ask(config, OtelAction::Status).await?, *json);
+            show(&ask(config, OtelAction::Status).await?, *json)?;
         }
         OtelCmd::Compare {
             week,
@@ -145,7 +145,7 @@ pub async fn run(config: &Config, cmd: &OtelCmd) -> Result<()> {
                 week: *week,
                 session: session.clone(),
             };
-            show(&ask(config, action).await?, *json);
+            show(&ask(config, action).await?, *json)?;
         }
         OtelCmd::Headers => {
             let bearer = init::resolve_bearer(config).await?;
@@ -161,15 +161,16 @@ async fn ask(config: &Config, action: OtelAction) -> Result<Response> {
     client::send(&config.socket_path, &Request::Otel { action }).await
 }
 
-fn show(resp: &Response, json: bool) {
+fn show(resp: &Response, json: bool) -> Result<()> {
     let ok = if json {
         crate::render::print_json(resp)
     } else {
         crate::render::print(resp)
     };
     if !ok {
-        std::process::exit(1);
+        return Err(crate::Exit::failed(1).into());
     }
+    Ok(())
 }
 
 // --- on and off -----------------------------------------------------------------

@@ -127,6 +127,32 @@ pub fn env_identity_is_valid() -> bool {
     env_key().is_some()
 }
 
+/// `meta` key: set when this install must never ask the keychain.
+const META_SECRETS_IN_STORE: &str = "secrets_in_store";
+
+/// Keep every secret of this install in its store and never touch the OS
+/// keychain again, in `dira` or in `dirad`. For a runner: its keychain can ask a
+/// person who is not there (`dira onboard --ci`).
+///
+/// Refused once there is a key, which could then not be read any more.
+pub async fn keep_secrets_in_store(store: &Store) -> Result<(), Error> {
+    let set = |v: Option<String>| v.is_some_and(|v| !v.is_empty());
+    if set(store.meta_get(META_PUBKEY).await?)
+        && !set(store.meta_get(META_SECRET_FALLBACK).await?)
+        && !no_keychain(store).await?
+    {
+        return Err(Error::Crypto(
+            "this install already keeps its key in the keychain".into(),
+        ));
+    }
+    store.meta_set(META_SECRETS_IN_STORE, "1").await
+}
+
+/// Whether the keychain is off limits here, for reading and writing.
+async fn no_keychain(store: &Store) -> Result<bool, Error> {
+    Ok(env_identity() || store.meta_get(META_SECRETS_IN_STORE).await?.is_some())
+}
+
 /// Load the existing device key, or `None` if this device has never generated one.
 ///
 /// Resolution order: the [`ENV_DEVICE_SECRET`] env seed (never persisted), then
@@ -135,7 +161,14 @@ pub async fn load_key(store: &Store) -> Result<Option<DeviceKey>, Error> {
     if let Some(key) = env_key() {
         return Ok(Some(key));
     }
-    if let Some(secret) = keychain_get(KEYCHAIN_ACCOUNT).await {
+    // A malformed environment key still falls through to the keychain, so only the
+    // store's own choice counts here.
+    let in_keychain = if store.meta_get(META_SECRETS_IN_STORE).await?.is_some() {
+        None
+    } else {
+        keychain_get(KEYCHAIN_ACCOUNT).await
+    };
+    if let Some(secret) = in_keychain {
         return Ok(Some(DeviceKey::from_secret_base64(&secret)?));
     }
     if let Some(secret) = store
@@ -152,7 +185,7 @@ pub async fn load_key(store: &Store) -> Result<Option<DeviceKey>, Error> {
 /// the identity came from the environment (see [`env_identity`]).
 async fn persist_secret(store: &Store, key: &DeviceKey) -> Result<(), Error> {
     let secret = key.secret_base64();
-    if env_identity() {
+    if no_keychain(store).await? {
         return store.meta_set(META_SECRET_FALLBACK, &secret).await;
     }
     if keychain_set(KEYCHAIN_ACCOUNT, &secret).await.is_ok() {
@@ -231,7 +264,7 @@ pub async fn persist_pending_key(
 /// mirrors [`persist_secret`]'s ladder exactly, for the same reasons.
 async fn persist_pending_secret(store: &Store, key: &DeviceKey) -> Result<(), Error> {
     let secret = key.secret_base64();
-    if env_identity() {
+    if no_keychain(store).await? {
         return store.meta_set(META_PENDING_SECRET, &secret).await;
     }
     if keychain_set(KEYCHAIN_ACCOUNT_PENDING, &secret)
@@ -268,7 +301,7 @@ pub async fn load_pending_key(store: &Store) -> Result<Option<(DeviceKey, String
     else {
         return Ok(None);
     };
-    let in_keychain = if env_identity() {
+    let in_keychain = if no_keychain(store).await? {
         None // it would be another device's pending key
     } else {
         keychain_get(KEYCHAIN_ACCOUNT_PENDING).await
@@ -319,7 +352,7 @@ pub async fn promote_pending_key(store: &Store) -> Result<(), Error> {
 /// written (the common case — most runs never fall back to meta) is a
 /// harmless no-op, same as clearing an already-empty meta key.
 pub async fn clear_pending_key(store: &Store) -> Result<(), Error> {
-    if !env_identity() {
+    if !no_keychain(store).await? {
         let _ = keychain_delete(KEYCHAIN_ACCOUNT_PENDING).await;
     }
     store.meta_set(META_PENDING_SECRET, "").await?;
@@ -496,7 +529,7 @@ async fn keychain_delete(account: &'static str) -> Result<(), keyring::Error> {
 pub async fn named_secret_set(store: &Store, account: &str, secret: &str) -> Result<bool, Error> {
     let fallback = named_secret_meta(account);
     let (name, value) = (account.to_string(), secret.to_string());
-    if !env_identity()
+    if !no_keychain(store).await?
         && in_keychain(move || keychain_entry(&name)?.set_password(&value))
             .await
             .is_ok()
@@ -514,7 +547,7 @@ pub async fn named_secret_get(store: &Store, account: &str) -> Result<Option<Str
     if let Some(s) = store.meta_get(&named_secret_meta(account)).await? {
         return Ok(Some(s));
     }
-    if env_identity() {
+    if no_keychain(store).await? {
         return Ok(None);
     }
     let name = account.to_string();
@@ -525,7 +558,7 @@ pub async fn named_secret_get(store: &Store, account: &str) -> Result<Option<Str
 
 /// Remove it from both places.
 pub async fn named_secret_delete(store: &Store, account: &str) -> Result<(), Error> {
-    if !env_identity() {
+    if !no_keychain(store).await? {
         let name = account.to_string();
         let _ = in_keychain(move || keychain_entry(&name)?.delete_credential()).await;
     }
@@ -604,6 +637,38 @@ mod tests {
             store.meta_get(META_PUBKEY).await.unwrap().as_deref(),
             Some(key.public_base64().as_str())
         );
+    }
+
+    /// A runner's install never touches the keychain: not when it makes a key,
+    /// rotates it, stores another secret or reads any of them back.
+    #[tokio::test]
+    async fn an_install_that_keeps_secrets_in_its_store_never_asks_the_keychain() {
+        let _lock = env_lock().await;
+        use_mock_keychain();
+        let store = Store::open_in_memory().await.unwrap();
+        keep_secrets_in_store(&store).await.unwrap();
+        let in_keychain = |account: &'static str| async move { keychain_get(account).await };
+        let key = load_or_create_unlinked(&store).await.unwrap();
+        persist_pending_key(&store, &DeviceKey::generate(), "t")
+            .await
+            .unwrap();
+        assert!(!named_secret_set(&store, "otel", "h").await.unwrap());
+        for account in [KEYCHAIN_ACCOUNT, KEYCHAIN_ACCOUNT_PENDING, "otel"] {
+            assert_eq!(in_keychain(account).await, None, "{account}");
+        }
+        // Another install's key in the same keychain is not read either.
+        keychain_set(KEYCHAIN_ACCOUNT, &DeviceKey::generate().secret_base64())
+            .await
+            .unwrap();
+        let again = load_key(&store).await.unwrap().unwrap();
+        assert_eq!(again.public_base64(), key.public_base64());
+        assert!(load_pending_key(&store).await.unwrap().is_some());
+
+        // Too late once a key is in the keychain; a second time changes nothing.
+        keep_secrets_in_store(&store).await.unwrap();
+        let other = Store::open_in_memory().await.unwrap();
+        install_rotated_key(&other, &key).await.unwrap();
+        assert!(keep_secrets_in_store(&other).await.is_err());
     }
 
     #[tokio::test]

@@ -2367,7 +2367,7 @@ pub(crate) fn health_line(
             return Some(
                 "sync: paused, the cloud address now belongs to another dira cloud than the one \
                  this device is linked to. Nothing is lost. Sync resumes when the right one is \
-                 back; `dira device link` links to this one instead"
+                 back; `dira login` links to this one instead"
                     .into(),
             )
         }
@@ -3181,7 +3181,7 @@ mod tests {
     fn a_paused_sync_says_why_and_that_nothing_is_lost() {
         for (kind, says) in [
             ("cloud_missing", "resumes by itself"),
-            ("wrong_generation", "dira device link"),
+            ("wrong_generation", "dira login"),
             ("runner_revoked", "valid token"),
             ("waiting_for_key", "waiting for the device key"),
             ("key_unreadable", "allow dirad"),

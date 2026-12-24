@@ -751,3 +751,135 @@ async fn a_hand_edited_hook_sh_is_restored_alone() {
     assert_eq!(changed.len(), 1, "only hook.sh may change: {changed:?}");
     assert!(changed[0].ends_with("hook.sh"), "{changed:?}");
 }
+
+fn json(out: &Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("stdout is not one JSON object ({e}): {}", stdout(out)))
+}
+
+fn step<'a>(v: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    let steps = v["steps"].as_array().unwrap();
+    steps
+        .iter()
+        .find(|s| s["step"] == name)
+        .unwrap_or_else(|| panic!("no step {name}: {v:#}"))
+}
+
+/// `--json` alone is the plan and changes nothing; with `--yes` it applies it.
+/// Either way stdout is one object, whatever the steps print.
+#[test]
+fn json_is_the_plan_until_yes_applies_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let before = walk(home);
+    let v = json(&run_onboard(home, &["--json", "--no-zavet"]));
+    assert_eq!(v["applied"], false);
+    assert!(v["plan"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["step"] == "harness" && p["action"] == "change"));
+    assert_eq!(before, walk(home), "a plan must not touch the filesystem");
+
+    let out = run_onboard(
+        home,
+        &["--json", "--yes", "--no-zavet", "--knowledge", "off"],
+    );
+    assert!(out.status.success());
+    let v = json(&out);
+    assert_eq!((&v["applied"], &v["ok"]), (&true.into(), &true.into()));
+    assert_eq!(step(&v, "harness:claude")["status"], "done");
+    assert_eq!(step(&v, "skill")["status"], "done");
+    assert_eq!(step(&v, "login")["status"], "skipped");
+    assert!(home.join(".claude/skills/dira/SKILL.md").is_file());
+}
+
+/// One broken step: it is reported, the others are done, and the exit code says
+/// so.
+#[test]
+fn a_failed_step_hides_nothing_and_exits_1() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(home.join(".gemini")).unwrap();
+    std::fs::write(home.join(".claude/settings.json"), "{ not json").unwrap();
+    let out = run_onboard(home, &["--yes", "--json", "--no-zavet"]);
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["ok"], false);
+    assert_eq!(step(&v, "harness:claude")["status"], "failed");
+    assert_eq!(step(&v, "harness:gemini")["status"], "done");
+    assert_eq!(
+        std::fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+        "{ not json",
+        "settings dira cannot read are not dira's to replace"
+    );
+    let text = stdout(&run_onboard(home, &["--yes", "--no-zavet"]));
+    assert!(text.contains("dira init <harness> --global"), "{text}");
+}
+
+/// `--ci` links with the runner token and keeps the key out of the keychain. It
+/// asks nothing, opens nothing, and leaves the repo and the login service alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ci_links_by_token_and_leaves_nothing_behind() {
+    use dira_testkit::{MockCloud, MockResp, GENERATION};
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let repo = home.join("repo");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init(&repo);
+    let _daemon = common::fake_daemon(home);
+    let claim = dira_contract::routes::CLAIM;
+    let cloud = MockCloud::start(&[claim]).await;
+    let ci = |token: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dira"));
+        cmd.args(["onboard", "--ci", "--json"]).current_dir(&repo);
+        isolate_user_dirs(&mut cmd, home);
+        cmd.env("DIRA_CLOUD_URL", cloud.base_url())
+            .env("BROWSER", "/bin/false");
+        if token {
+            cmd.env("DIRA_RUNNER_TOKEN", "rt-secret");
+        }
+        output_staged(&mut cmd).unwrap()
+    };
+
+    let out = ci(false);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(step(&json(&out), "login")["message"]
+        .as_str()
+        .unwrap()
+        .contains("DIRA_RUNNER_TOKEN"));
+
+    cloud.push(claim, MockResp::status(400, r#"{"error":"invalid_code"}"#));
+    assert_eq!(ci(true).status.code(), Some(1), "a bad token is a failure");
+
+    cloud.push(
+        claim,
+        MockResp::ok(format!(
+            r#"{{"deviceId":"R1","generation":"{GENERATION}"}}"#
+        )),
+    );
+    let out = ci(true);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v:#}");
+    assert_eq!(step(&v, "login")["status"], "done");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("rt-secret"));
+    assert!(!stdout(&out).contains("rt-secret"));
+    assert!(home.join(".claude/settings.json").is_file(), "hooks wired");
+    assert!(!repo.join(".dira").exists(), "the repo is not changed");
+    assert!(!home.join(".config/systemd").exists());
+
+    let store = dira_core::Store::open_readonly(&home.join("isolated.db"))
+        .await
+        .unwrap();
+    let meta = |k: &'static str| {
+        let store = &store;
+        async move { store.meta_get(k).await.unwrap() }
+    };
+    assert_eq!(meta("device_id").await.as_deref(), Some("R1"));
+    assert_eq!(meta("secrets_in_store").await.as_deref(), Some("1"));
+    let in_store = meta(dira_core::identity::META_SECRET_FALLBACK).await;
+    assert!(in_store.is_some_and(|s| !s.is_empty()));
+}

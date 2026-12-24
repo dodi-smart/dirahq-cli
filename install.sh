@@ -785,6 +785,9 @@ do_uninstall() {
       # The binary knows which service names it registered; the fallback below
       # only knows the ones this version uses.
       _tear_down || true
+      # The skill would go on telling agents to use a dira that is gone. One the
+      # person changed stays.
+      "$dira_path" skill remove >/dev/null 2>&1 || true
     fi
   fi
 

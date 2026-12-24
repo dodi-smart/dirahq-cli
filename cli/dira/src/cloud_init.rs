@@ -193,6 +193,9 @@ pub async fn run(harnesses: &[String], print_only: bool, no_pin: bool) -> Result
 /// refresh` by hand later". Run directly (no `--after-update`), a real
 /// error still propagates normally.
 pub async fn run_refresh(config: &Config, after_update: bool) -> Result<()> {
+    if after_update {
+        crate::skill::refresh_after_update();
+    }
     let running = env!("CARGO_PKG_VERSION");
     let cwd = std::env::current_dir().context("resolve the current directory")?;
     let not_wired_line = |where_: &Path| {

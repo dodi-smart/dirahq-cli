@@ -1,7 +1,9 @@
 //! `dira` — the thin CLI client. Talks to the resident `dirad` daemon over a
 //! Unix domain socket; holds no state of its own.
 
+mod analytics;
 mod autostart;
+mod browser;
 mod client;
 mod cloud_init;
 mod config_cmd;
@@ -15,11 +17,15 @@ mod hook_health;
 mod hook_yield;
 mod init;
 mod json_splice;
+mod login;
 mod loop_cmd;
 mod onboard;
 mod otel_cmd;
 mod render;
+mod repo_cmd;
 mod session_titles;
+mod skill;
+mod stdio;
 #[cfg(test)]
 mod test_support;
 mod theme;
@@ -31,6 +37,7 @@ mod zavet_install;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
+use dira_contract::analytics::AnalyticsCommand;
 use dira_core::protocol::{MeetingAction, ReportScope, Request, Response, StopSelector};
 use dira_core::Config;
 use std::io::Read;
@@ -85,7 +92,7 @@ Getting started:
 Or step by step, if you'd rather do it yourself:
   dira init             wire Claude Code hooks (also: codex, gemini, cursor, opencode, grok)
   dira daemon install   run the tracker daemon as a login service
-  dira device link      link this device to the cloud for sync + billables
+  dira login            link this device to the cloud for sync + billables
   dira zavet install    add the knowledge layer
   dira doctor           check whether capture is actually working
 
@@ -98,61 +105,129 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Set this machine up end to end: harnesses, daemon service, cloud link, zavet.
+    /// Set this machine up end to end: agents, daemon, cloud link, this repo.
     #[command(
         long_about = "\
-One command from a fresh install to actually capturing. Runs these steps in
-dependency order, each idempotent and skippable, and is safe to re-run — a
-second run reports what is already done and picks up the rest.
+One command from a fresh install to actually capturing. It looks at the machine,
+shows one plan, asks once and applies it:
 
-  1. detect     which harnesses, daemon, and repo this machine already has
-  2. harnesses  wire every detected harness in one pass (no more one `init` each)
-  3. daemon     install dirad as a login service so it survives reboots
-  4. device     link this device to the cloud (skippable — local capture works
-                unlinked; only sync and billables need it)
-  5. zavet      install the knowledge plugin and scaffold this repo's .zavet/
-  6. cloud      commit portable hooks + a pinned bootstrap so cloud agents
-                (Claude Code on the web, Cursor cloud) capture this repo too
-  7. knowledge  set the knowledge sync tier
-  8. verify     tell you what is still open
+  harness    wire every coding agent it finds
+  skill      teach those agents to use dira
+  daemon     run dirad as a login service, so it survives reboots
+  login      link this device in your browser (local capture works without)
+  zavet      install the knowledge plugin and scaffold this repo's .zavet/
+  repo       let cloud agents capture this repo too, like `dira repo add`
+  otel       receive Claude Code's telemetry here, only with --otel
+  knowledge  change the knowledge sync tier, only with --knowledge
 
-Nothing here aborts on failure: a step that cannot run says why, and the
-summary collects what is left. `dira init`, `dira daemon install`, `dira
-device link`, `dira zavet install` and `dira cloud init` all remain available
-individually — this command is a guided path through them, not a replacement.",
+Running it again changes only what is not right yet. A step that fails does not
+stop or undo the others, and the summary says how to go on.",
         after_help = "\
 Examples:
-  dira onboard                     the guided flow
-  dira onboard --yes               accept every default, no prompts (CI)
+  dira onboard                     show the plan, ask, apply
   dira onboard --print             show the plan, change nothing
+  dira onboard --yes               apply it without asking
+  dira onboard --yes --json        one JSON object: the plan and each step
   dira onboard --harness claude --harness codex
                                    wire exactly these, skipping detection
-  dira onboard --knowledge metadata
-                                   set up everything, but never send record bodies
-  dira onboard --no-cloud          skip committing cloud-agent wiring into this repo"
+  dira onboard --ci                for a runner: hooks, a daemon for this job, and a
+                                   link with DIRA_RUNNER_TOKEN when it is set
+
+Exit codes: 0 every step is done, skipped or was right already (or only the plan
+was shown), 1 a step failed, 2 a flag is wrong."
     )]
     Onboard {
-        /// Accept every default without prompting (implies knowledge=full).
+        /// Apply the plan without asking.
         #[arg(long)]
         yes: bool,
-        /// Show what would happen and exit without changing anything.
-        #[arg(long)]
+        /// Show the plan and change nothing.
+        #[arg(long, visible_alias = "plan")]
         print: bool,
+        /// One JSON object on stdout. Never asks: add --yes to apply.
+        #[arg(long)]
+        json: bool,
+        /// For a runner with nobody at it: no prompt, browser, keychain, login
+        /// service or change to the repo. Implies --yes.
+        #[arg(long)]
+        ci: bool,
         /// Don't register the daemon with this machine's service manager.
         #[arg(long)]
         no_service: bool,
+        /// Don't link this device.
+        #[arg(long)]
+        no_login: bool,
+        /// Don't install the dira skill for the agents found.
+        #[arg(long)]
+        no_skill: bool,
         /// Don't install zavet or scaffold this repo's knowledge layer.
         #[arg(long)]
         no_zavet: bool,
         /// Don't commit cloud-agent capture wiring (.dira/, project hook configs) into this repo.
         #[arg(long)]
         no_cloud: bool,
+        /// Receive Claude Code's telemetry on this machine (see `dira otel`).
+        #[arg(long)]
+        otel: bool,
         /// Wire exactly this harness, bypassing detection. Repeatable.
         #[arg(long, value_name = "HARNESS")]
         harness: Vec<String>,
-        /// Knowledge sync tier: off, metadata, or full. Skips the consent prompt.
+        /// Knowledge sync tier: off, metadata, or full. Left as it is without this.
         #[arg(long, value_name = "TIER")]
         knowledge: Option<String>,
+    },
+    /// Link this device to the cloud by approving it in the browser.
+    #[command(
+        long_about = "\
+Opens the cloud's approval page and waits until you approve this device there.
+Without a browser it prints the page and a code, which you can use on any
+machine. Until a device is linked, capture still runs locally; nothing syncs.
+
+It opens only a page on the cloud dira is set to (`dira config get cloud_url`).
+For a machine with nobody at it, use `dira device link --runner-token`.",
+        after_help = "\
+Examples:
+  dira login                 open the browser and wait
+  dira login --no-browser    print the page and the code
+  dira login --json          one JSON object a line: `waiting`, then `linked`,
+                             `already_linked` or `failed` with an `error`
+
+Exit codes: 0 linked, 1 not linked, 130 cancelled."
+    )]
+    Login {
+        /// Print the page instead of opening it.
+        #[arg(long)]
+        no_browser: bool,
+        /// One JSON object a line on stdout.
+        #[arg(long)]
+        json: bool,
+        /// A name for this device in the cloud UI (default: the hostname).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Set up a repo so that work in it is captured everywhere.
+    #[command(
+        long_about = "\
+`dira repo add` does for one repo what `dira onboard` does for the machine: it
+tells the daemon about the repo and writes the files that let cloud agents
+(Claude Code on the web, Cursor) capture work in it. Commit those files.",
+        after_help = "\
+Examples:
+  dira repo add              the repo you are in
+  dira repo add ~/src/api
+  dira repo add --print      what it would do"
+    )]
+    Repo {
+        #[command(subcommand)]
+        action: RepoAction,
+    },
+    /// The dira skill, which teaches your coding agents to use dira.
+    #[command(after_help = "\
+Examples:
+  dira skill install         write or update it
+  dira skill remove          remove it, unless you changed it")]
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
     },
     /// Today's summary: engaged / agent / compute + the unbilled value.
     #[command(
@@ -715,6 +790,26 @@ Examples:
 }
 
 #[derive(Subcommand)]
+enum RepoAction {
+    /// Register a repo and write its cloud agent wiring.
+    Add {
+        /// A directory in the repo (default: the current one).
+        path: Option<PathBuf>,
+        /// Show what would change, and change nothing.
+        #[arg(long)]
+        print: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillAction {
+    /// Write the skill, or update it to this version of dira.
+    Install,
+    /// Remove it. A copy you changed is kept.
+    Remove,
+}
+
+#[derive(Subcommand)]
 enum LoopAction {
     /// Parse, validate and review a loop recipe.
     Lint {
@@ -1232,8 +1327,96 @@ fn zavet_status_is_cwd_scoped(command: &Command) -> bool {
     )
 }
 
+/// A command that has said what it had to say and wants this exit code.
+#[derive(Debug)]
+pub(crate) struct Exit {
+    code: i32,
+    /// It did its job; the code is the answer (`dira doctor` found something).
+    worked: bool,
+}
+
+impl Exit {
+    pub(crate) fn answer(code: i32) -> Result<()> {
+        match code {
+            0 => Ok(()),
+            code => Err(Self { code, worked: true }.into()),
+        }
+    }
+
+    pub(crate) fn failed(code: i32) -> Self {
+        Self {
+            code,
+            worked: false,
+        }
+    }
+}
+
+impl std::fmt::Display for Exit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit code {}", self.code)
+    }
+}
+
+impl std::error::Error for Exit {}
+
+/// What the anonymous analytics call this command, or `None` when it is never
+/// counted: a program runs it, or it changes nothing and only prints a plan.
+fn counted(command: &Command) -> Option<AnalyticsCommand> {
+    use AnalyticsCommand as A;
+    Some(match command {
+        Command::Hook { .. } | Command::Completions { .. } => return None,
+        // `--print` leaves the machine as it was, and a runner is not a person.
+        Command::Onboard { print: true, .. } | Command::Onboard { ci: true, .. } => return None,
+        Command::Zavet {
+            action: ZavetAction::Emit,
+        } => return None,
+        Command::Otel {
+            action: otel_cmd::OtelCmd::Headers,
+        } => return None,
+        Command::Update { auto: true, .. } => return None,
+        Command::Onboard { .. } => A::Onboard,
+        Command::Login { .. } => A::Login,
+        Command::Repo {
+            action: RepoAction::Add { .. },
+        } => A::RepoAdd,
+        Command::Skill { .. } => A::Skill,
+        Command::Status { .. } => A::Status,
+        Command::Watch { .. } => A::Watch,
+        Command::Start { .. } => A::Start,
+        Command::Stop { .. } => A::Stop,
+        Command::Sessions { .. } => A::Sessions,
+        Command::Log { .. } => A::Log,
+        Command::Report { .. } => A::Report,
+        Command::Init { .. } => A::Init,
+        Command::Cloud {
+            action: CloudAction::Init { .. },
+        } => A::CloudInit,
+        Command::Cloud {
+            action: CloudAction::Refresh { .. },
+        } => A::CloudRefresh,
+        Command::Daemon { .. } => A::Daemon,
+        Command::Config { .. } => A::Config,
+        Command::Device { action } => match action {
+            DeviceAction::Link { .. } => A::DeviceLink,
+            DeviceAction::Status { .. } => A::DeviceStatus,
+            DeviceAction::RotateKey => A::DeviceRotateKey,
+            DeviceAction::Unlink { .. } => A::DeviceUnlink,
+            DeviceAction::Resync { .. } => A::DeviceResync,
+        },
+        Command::Nuke { .. } => A::Nuke,
+        Command::Version { .. } => A::Version,
+        Command::Doctor { .. } => A::Doctor,
+        Command::Loop { .. } => A::LoopLint,
+        Command::Update { .. } => A::Update,
+        Command::Zavet { .. } => A::Zavet,
+        Command::Otel { .. } => A::Otel,
+        Command::Meetings { .. } => A::Meetings,
+    })
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    let started = std::time::Instant::now();
     // Before anything can spawn: no child may inherit our own stdout pipe
     // (see `dira_core::process::disinherit_std_handles`).
     dira_core::process::disinherit_std_handles();
@@ -1241,6 +1424,22 @@ async fn main() -> Result<()> {
     // interpret ANSI escapes, or every painted line leaks its SGR bytes.
     theme::enable_ansi();
     let cli = Cli::parse();
+    let command = counted(&cli.command);
+    let (code, worked) = match run(cli).await {
+        Ok(()) => (0, true),
+        Err(e) => match e.downcast_ref::<Exit>() {
+            Some(exit) => (exit.code, exit.worked),
+            None => {
+                eprintln!("Error: {e:?}");
+                (1, false)
+            }
+        },
+    };
+    analytics::finish(command, started, worked).await;
+    std::process::ExitCode::from(code as u8)
+}
+
+async fn run(cli: Cli) -> Result<()> {
     // A recipe lint reads one file. It needs no config, daemon or store, so a
     // broken config.toml must not stop it.
     if let Command::Loop {
@@ -1252,7 +1451,7 @@ async fn main() -> Result<()> {
             },
     } = &cli.command
     {
-        std::process::exit(loop_cmd::run(path.as_deref(), *json, *verbose));
+        return Exit::answer(loop_cmd::run(path.as_deref(), *json, *verbose));
     }
     let config = Config::load().map_err(|e| anyhow::anyhow!("config: {e}"))?;
     let cwd = std::env::current_dir()
@@ -1264,9 +1463,14 @@ async fn main() -> Result<()> {
         Command::Onboard {
             yes,
             print,
+            json,
+            ci,
             no_service,
+            no_login,
+            no_skill,
             no_zavet,
             no_cloud,
+            otel,
             harness,
             knowledge,
         } => {
@@ -1296,14 +1500,41 @@ async fn main() -> Result<()> {
                 onboard::Options {
                     yes: *yes,
                     print: *print,
+                    json: *json,
+                    ci: *ci,
                     no_service: *no_service,
+                    no_login: *no_login,
+                    no_skill: *no_skill,
                     no_zavet: *no_zavet,
                     no_cloud: *no_cloud,
+                    otel: *otel,
                     harness: ids,
                     knowledge,
+                    runner_token: dira_core::env::non_blank(device::ENV_RUNNER_TOKEN),
+                    person: false,
                 },
             )
             .await;
+        }
+        Command::Login {
+            no_browser,
+            json,
+            label,
+        } => {
+            let opts = login::Options {
+                label: label.clone(),
+                ..Default::default()
+            };
+            return login::run(&config, *json, *no_browser, opts).await;
+        }
+        Command::Repo {
+            action: RepoAction::Add { path, print },
+        } => return repo_cmd::add(&config, path.as_deref(), *print).await,
+        Command::Skill { action } => {
+            return match action {
+                SkillAction::Install => skill::install_cmd(),
+                SkillAction::Remove => skill::remove_cmd(),
+            };
         }
         Command::Init {
             harness,
@@ -1380,10 +1611,7 @@ async fn main() -> Result<()> {
                     if !*json {
                         update::notice::maybe_print(&config);
                     }
-                    if !running {
-                        std::process::exit(1);
-                    }
-                    Ok(())
+                    Exit::answer(i32::from(!running))
                 }
                 DaemonAction::Install => {
                     daemon::install(&config).await?;
@@ -1412,7 +1640,7 @@ async fn main() -> Result<()> {
             // never writes stdout. Probe mode is the one exception, and only a
             // process `dira doctor` spawned itself can be in it.
             if probe && outcome == HookOutcome::Failed {
-                std::process::exit(HOOK_PROBE_FAILURE_EXIT);
+                return Err(Exit::failed(HOOK_PROBE_FAILURE_EXIT).into());
             }
             return Ok(());
         }
@@ -1473,7 +1701,7 @@ async fn main() -> Result<()> {
             if !*json {
                 update::notice::maybe_print(&config);
             }
-            std::process::exit(code);
+            return Exit::answer(code);
         }
         Command::Update {
             check,
@@ -1545,7 +1773,7 @@ async fn main() -> Result<()> {
             // stdout carries exactly one JSON object: no update notice, no
             // render fallbacks. A consumer parses stdout unconditionally.
             if !render::print_json(&resp) {
-                std::process::exit(1);
+                return Err(Exit::failed(1).into());
             }
             return Ok(());
         }
@@ -1553,7 +1781,7 @@ async fn main() -> Result<()> {
             Response::Status(s) => render::print_status(&s, *detailed),
             other => {
                 if !render::print(&other) {
-                    std::process::exit(1);
+                    return Err(Exit::failed(1).into());
                 }
             }
         }
@@ -1731,6 +1959,9 @@ async fn main() -> Result<()> {
         },
         // already handled above
         Command::Status { .. }
+        | Command::Login { .. }
+        | Command::Repo { .. }
+        | Command::Skill { .. }
         | Command::Init { .. }
         | Command::Cloud { .. }
         | Command::Watch { .. }
@@ -1758,7 +1989,7 @@ async fn main() -> Result<()> {
     if let Response::Error { message } = &resp {
         if let Some(hint) = daemon_skew_hint(message) {
             eprintln!("{hint}");
-            std::process::exit(1);
+            return Err(Exit::failed(1).into());
         }
     }
     let ok = if json_output {
@@ -1781,7 +2012,7 @@ async fn main() -> Result<()> {
         }
     }
     if !ok {
-        std::process::exit(1);
+        return Err(Exit::failed(1).into());
     }
     Ok(())
 }
@@ -2195,7 +2426,7 @@ async fn nuke(config: &Config, yes: bool) -> Result<()> {
     match client::send(&config.socket_path, &Request::Nuke).await {
         Ok(resp) => {
             if !render::print(&resp) {
-                std::process::exit(1);
+                return Err(Exit::failed(1).into());
             }
             Ok(())
         }
@@ -2206,7 +2437,7 @@ async fn nuke(config: &Config, yes: bool) -> Result<()> {
                 "daemon not running — start it with `dira daemon start`, \
                  or delete the db file at {db}"
             );
-            std::process::exit(1);
+            Err(Exit::failed(1).into())
         }
     }
 }

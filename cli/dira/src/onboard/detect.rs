@@ -127,9 +127,41 @@ pub(crate) struct State {
     pub spec_frameworks: Vec<String>,
     /// The kinds `.zavet/config` already declares via `spec-source:` lines.
     pub spec_declared: Vec<String>,
+    /// Claude Code's telemetry already comes to this daemon.
+    pub otel_on: bool,
 }
 
 impl State {
+    /// A machine with nothing on it.
+    pub fn empty() -> Self {
+        Self {
+            harnesses: Vec::new(),
+            supervision: Supervision::NotRunning,
+            repo_root: None,
+            has_zavet_dir: false,
+            claude_present: false,
+            zavet_installed: false,
+            device_linked: false,
+            knowledge: Default::default(),
+            cloud: None,
+            spec_frameworks: Vec::new(),
+            spec_declared: Vec::new(),
+            otel_on: false,
+        }
+    }
+
+    /// Only what the repo step reads, for `dira repo add`.
+    pub fn for_repo(root: &Path) -> Self {
+        Self {
+            repo_root: Some(root.to_path_buf()),
+            cloud: Some(crate::cloud_init::status(
+                root,
+                crate::cloud_init::CLOUD_WIRABLE,
+            )),
+            ..Self::empty()
+        }
+    }
+
     /// The harnesses a bare run would wire: detected and not already wired.
     pub fn wirable(&self) -> Vec<&Harness> {
         self.harnesses
@@ -273,6 +305,7 @@ pub(crate) async fn run(config: &dira_core::Config, cwd: &Path) -> State {
         cloud,
         spec_frameworks,
         spec_declared,
+        otel_on: config.otel.enabled && crate::otel_cmd::settings_point_here(config),
     }
 }
 
@@ -422,16 +455,7 @@ mod tests {
         ];
         let state = State {
             harnesses,
-            supervision: Supervision::NotRunning,
-            repo_root: None,
-            has_zavet_dir: false,
-            claude_present: false,
-            zavet_installed: false,
-            device_linked: false,
-            knowledge: dira_core::config::KnowledgeSyncMode::Off,
-            cloud: None,
-            spec_frameworks: Vec::new(),
-            spec_declared: Vec::new(),
+            ..State::empty()
         };
 
         let ids: Vec<_> = state.wirable().iter().map(|h| h.probe.id).collect();
@@ -446,15 +470,7 @@ mod tests {
         let base = State {
             harnesses: Vec::new(),
             supervision: Supervision::Pidfile(42),
-            repo_root: None,
-            has_zavet_dir: false,
-            claude_present: false,
-            zavet_installed: false,
-            device_linked: false,
-            knowledge: dira_core::config::KnowledgeSyncMode::Off,
-            cloud: None,
-            spec_frameworks: Vec::new(),
-            spec_declared: Vec::new(),
+            ..State::empty()
         };
         assert!(base.daemon_running());
         assert!(!base.supervised(), "a pidfile daemon dies with the session");

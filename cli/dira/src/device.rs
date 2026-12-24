@@ -67,7 +67,7 @@ use ulid::Ulid;
 /// silent cloud is capped by the overall `timeout` — both well past any real
 /// round trip, but short enough that an operator staring at a stuck `dira
 /// device link` gets an answer instead of a hang.
-fn http_client() -> Result<reqwest::Client> {
+pub(crate) fn http_client() -> Result<reqwest::Client> {
     dira_core::httpclient::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(20))
@@ -131,7 +131,7 @@ fn handle_nonce_clear_result(result: std::result::Result<(), dira_core::Error>) 
 
 /// Resolve the cloud base URL, without a trailing slash, or fail with an
 /// actionable message.
-fn cloud_url(config: &Config) -> Result<String> {
+pub(crate) fn cloud_url(config: &Config) -> Result<String> {
     let url = config.cloud_url.as_deref().ok_or_else(|| {
         anyhow!(
             "no cloud URL configured — run `dira config set cloud_url https://app.dirahq.sh` \
@@ -142,7 +142,7 @@ fn cloud_url(config: &Config) -> Result<String> {
 }
 
 /// Read which cloud answers at `base`, and refuse one this dira cannot use.
-async fn usable_cloud(client: &reqwest::Client, base: &str) -> Result<ServerMeta> {
+pub(crate) async fn usable_cloud(client: &reqwest::Client, base: &str) -> Result<ServerMeta> {
     let meta = read_meta(client, base).await?;
     if too_old_for(&meta) {
         return Err(anyhow!(
@@ -167,6 +167,48 @@ async fn link_is_dead(store: &Store) -> Result<bool> {
     ))
 }
 
+/// Whether this device may be linked now.
+pub(crate) enum Rebind {
+    /// It is linked, and the link works.
+    Linked(String),
+    /// It is not, or the cloud no longer accepts the link it has.
+    Open { dead: Option<String> },
+}
+
+pub(crate) async fn rebind(store: &Store) -> Result<Rebind> {
+    Ok(match identity::device_id(store).await? {
+        Some(id) if !link_is_dead(store).await? => Rebind::Linked(id),
+        dead => Rebind::Open { dead },
+    })
+}
+
+/// Give this device a key of its own.
+///
+/// The keychain outlives the store: after a reinstall this key can still belong
+/// to the device it once was, and the cloud answers `key_in_use`. Not for a key
+/// from the environment, which is the operator's.
+pub(crate) async fn replace_key(store: &Store) -> Result<DeviceKey> {
+    let key = DeviceKey::generate();
+    identity::install_rotated_key(store, &key)
+        .await
+        .context("store the new device key")?;
+    Ok(key)
+}
+
+/// Store the identity the cloud gave. The cloud is the sole authority on the
+/// device id, so exactly what it returned.
+pub(crate) async fn save_binding(store: &Store, binding: &DeviceBinding) -> Result<()> {
+    identity::bind_device(store, &binding.device_id, &binding.generation).await?;
+    // The claim resolved: clear the pending nonce so a FUTURE re-link starts a
+    // fresh attempt with a fresh one. Best-effort, see
+    // `handle_nonce_clear_result`'s doc comment for why a failed clear must never
+    // surface as "link failed".
+    handle_nonce_clear_result(store.meta_set(META_PENDING_CLAIM_NONCE, "").await);
+    // What went wrong with the old link is not this one's.
+    let _ = store.meta_set(META_SYNC_HEALTH, "").await;
+    Ok(())
+}
+
 /// `dira device link`: claim a link code (or a runner token) and bind this
 /// device.
 ///
@@ -189,13 +231,16 @@ pub async fn link(
         .with_context(|| format!("open store at {}", config.db_path.display()))?;
 
     // Already linked? Tell the user rather than minting a second device.
-    if let Some(existing) = identity::device_id(&store).await? {
-        if !link_is_dead(&store).await? {
+    match rebind(&store).await? {
+        Rebind::Linked(existing) => {
             println!("device already linked as {existing}");
             println!("(to link again, run `dira device unlink` first)");
             return Ok(());
         }
-        println!("the cloud no longer accepts this device as {existing}; linking it again");
+        Rebind::Open { dead: Some(id) } => {
+            println!("the cloud no longer accepts this device as {id}; linking it again");
+        }
+        Rebind::Open { dead: None } => {}
     }
 
     let mut key = identity::load_or_create_unlinked(&store)
@@ -253,16 +298,9 @@ pub async fn link(
                 .filter(|b| !b.device_id.is_empty())
                 .ok_or_else(|| anyhow!("link succeeded but the cloud returned no device"))?;
         }
-        // The keychain outlives the store: after a reinstall this key can still
-        // belong to the device it once was. That device is not this one, so this
-        // one gets its own key. Not for a key from the environment, which is the
-        // operator's.
         if is_error_code(&text, error_codes::KEY_IN_USE) && !replaced && !identity::env_identity() {
             println!("the key on this machine belongs to another device; making a new one");
-            key = DeviceKey::generate();
-            identity::install_rotated_key(&store, &key)
-                .await
-                .context("store the new device key")?;
+            key = replace_key(&store).await?;
             replaced = true;
             continue;
         }
@@ -288,16 +326,7 @@ pub async fn link(
         ));
     }
 
-    // The cloud is the sole authority on the device id — persist exactly what it
-    // returns.
-    identity::bind_device(&store, &binding.device_id, &binding.generation).await?;
-    // The claim resolved — clear the pending nonce so a FUTURE re-link starts a
-    // fresh attempt with a fresh one. Best-effort — see
-    // `handle_nonce_clear_result`'s doc comment for why a failed clear must never
-    // surface as "link failed".
-    handle_nonce_clear_result(store.meta_set(META_PENDING_CLAIM_NONCE, "").await);
-    // What went wrong with the old link is not this one's.
-    let _ = store.meta_set(META_SYNC_HEALTH, "").await;
+    save_binding(&store, &binding).await?;
 
     println!("linked as {}", binding.device_id);
     println!("key:       {}", key.short_fingerprint());
@@ -890,7 +919,7 @@ pub async fn status(config: &Config, json: bool) -> Result<()> {
 
     match &p.device_id {
         Some(id) => println!("device:    linked ({id})"),
-        None => println!("device:    not linked — run `dira device link` to pair this device"),
+        None => println!("device:    not linked — run `dira login` to link this device"),
     }
     match &config.cloud_url {
         Some(url) => println!("cloud:     {url}"),
@@ -1149,7 +1178,7 @@ pub async fn unlink(config: &Config, yes: bool) -> Result<()> {
 
     identity::clear_device_id(&store).await?;
     println!("device:    unlinked — the daemon stops syncing on its next tick.");
-    println!("key:       retained — run `dira device link` to re-link with the same identity.");
+    println!("key:       kept — run `dira login` to link this device again.");
     Ok(())
 }
 
@@ -1166,7 +1195,7 @@ fn needs_confirmation(pending: u64, yes: bool) -> bool {
 /// through to the `HOSTNAME` env / `hostname` command chain is purely an
 /// optimization: `hostname.exe` exists on Windows too, so that chain would
 /// still resolve correctly there, this just avoids spawning it.
-fn default_label() -> Option<String> {
+pub(crate) fn default_label() -> Option<String> {
     std::env::var("COMPUTERNAME")
         .ok()
         .or_else(|| std::env::var("HOSTNAME").ok())

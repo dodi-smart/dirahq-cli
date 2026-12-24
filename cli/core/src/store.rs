@@ -628,6 +628,20 @@ impl Store {
         Ok(())
     }
 
+    /// The token that hooks show the daemon over HTTP, made here if there is none.
+    /// Whoever asks first makes it: the daemon, or `dira` wiring a harness before
+    /// the daemon ever ran. Both then read the same one.
+    pub async fn bearer(&self) -> Result<String, Error> {
+        sqlx::query(
+            "INSERT INTO meta (key, value) VALUES ('bearer', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE value = ''",
+        )
+        .bind(ulid::Ulid::generate().to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(self.meta_get("bearer").await?.unwrap_or_default())
+    }
+
     /// Delete every `meta` key that starts with `prefix`.
     pub async fn meta_delete_prefix(&self, prefix: &str) -> Result<u64, Error> {
         let res = sqlx::query("DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1")

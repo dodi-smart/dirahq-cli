@@ -111,7 +111,9 @@ async fn a_manual_session_serializes_in_snake_case() {
 #[tokio::test]
 async fn an_agent_session_serializes_in_snake_case_and_reports_evidence() {
     let (state, _rx) = test_state().await;
-    let t0 = OffsetDateTime::now_utc() - Duration::seconds(60);
+    let now = OffsetDateTime::now_utc();
+    // The view covers today, so just after midnight nothing may be from yesterday.
+    let t0 = (now - Duration::seconds(60)).max(now.replace_time(time::Time::MIDNIGHT));
     ingest(
         &state,
         &[

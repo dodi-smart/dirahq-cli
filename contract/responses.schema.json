@@ -4,6 +4,9 @@
   "description": "Emit-only root gathering every RESPONSE shape the cloud produces.\n\nschemars walks from a root type, and every other root here is a *request*\nenvelope — so a response type, which nothing requests, is reachable from no\nroot and never gets a schema emitted. The cloud then hand-authors its\ncounterpart with nothing to compare it against: exactly the gap that let the\n`grok` harness variant sit missing from the cloud's enum through several\nreleases of green CI.\n\nOne root rather than a file each because they share a lifecycle.\n\nNever constructed, on either side. It exists so `emit-schema` has something\nto walk; the emitted `$defs` are what the cloud generates its types from.\nContent-free like every other type here (D-0001) — these are acks and error\ncodes, and nothing prose-bearing may be added to any of them.",
   "type": "object",
   "properties": {
+    "analyticsAck": {
+      "$ref": "#/$defs/AnalyticsAck"
+    },
     "deviceBinding": {
       "description": "Claim and login finish, on a 2xx.",
       "$ref": "#/$defs/DeviceBinding"
@@ -40,9 +43,25 @@
     "rotateKeyAck",
     "deviceBinding",
     "loginStart",
-    "loginPoll"
+    "loginPoll",
+    "analyticsAck"
   ],
   "$defs": {
+    "AnalyticsAck": {
+      "description": "The answer to an [`AnalyticsRequest`], on a 200.",
+      "type": "object",
+      "properties": {
+        "received": {
+          "description": "How many events the receiver read, counting the ones it skipped and the\nones it already had.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "received"
+      ]
+    },
     "DeviceBinding": {
       "description": "The identity the cloud gave this device: the answer to a claim and to a\nfinished login.",
       "type": "object",

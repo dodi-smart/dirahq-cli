@@ -40,8 +40,13 @@ pub const LOGIN_POLL: &str = "/api/device/v1/login/poll";
 /// `POST` [`crate::device::LoginFinishEnvelope`], answers [`crate::device::DeviceBinding`].
 pub const LOGIN_FINISH: &str = "/api/device/v1/login/finish";
 
+/// `POST` [`crate::analytics::AnalyticsRequest`], answers
+/// [`crate::analytics::AnalyticsAck`]. Anonymous: the table above is not about
+/// this one, see [`crate::analytics`].
+pub const ANALYTICS: &str = "/api/device/v1/analytics";
+
 /// Every route, for a mock or a router test.
-pub const ALL: [&str; 10] = [
+pub const ALL: [&str; 11] = [
     META,
     INGEST,
     KNOWLEDGE,
@@ -52,6 +57,7 @@ pub const ALL: [&str; 10] = [
     LOGIN_START,
     LOGIN_POLL,
     LOGIN_FINISH,
+    ANALYTICS,
 ];
 
 #[cfg(test)]

@@ -17,6 +17,8 @@
 //!   A cloud refuses any other with `wrong_generation` and stores nothing.
 //! - [`signing`] has the key and signature layout, [`routes`] the routes and
 //!   what each status means, [`device`] the claim and the browser login.
+//! - [`analytics`] is the one request that is anonymous: no signature, no device,
+//!   no generation.
 //! - Capture is **policy-free**: there is no money, rate, or currency field
 //!   anywhere in this contract. Billing is resolved late, in the cloud.
 //! - **Metadata only**: there is deliberately no field for prompt text, file
@@ -28,6 +30,7 @@
 //!   `wire_contract_carries_no_content_fields` test, so nothing else can ever
 //!   join them silently.
 
+pub mod analytics;
 pub mod catalogue;
 pub mod device;
 pub mod routes;
@@ -1756,6 +1759,7 @@ pub struct ContractResponses {
     pub device_binding: device::DeviceBinding,
     pub login_start: device::LoginStartResponse,
     pub login_poll: device::LoginPollResponse,
+    pub analytics_ack: analytics::AnalyticsAck,
 }
 
 #[cfg(test)]

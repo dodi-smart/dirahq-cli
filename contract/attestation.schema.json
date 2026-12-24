@@ -1112,13 +1112,19 @@
       ]
     },
     "TokenUsage": {
-      "description": "Token usage of one model request. Cost is always an estimate, separate from\ntime.\n\n**The same request can arrive more than once, with larger counts.** A\nharness reports usage while an answer streams, so a row that was already\nacknowledged is sent again, with the same `id`, when its counts grew. The\nreceiver keeps one row per `(deviceId, id)` and stores the **larger** of the\nold and new value for each of `input`, `output`, `cacheRead` and\n`cacheCreate`. It never adds them, and an older, smaller copy that arrives\nlate changes nothing. `estCostUsd` and `model` come from the copy with the\nlarger `output`.\n\nTwo rows with different `id`s and the same `requestId` are one request too\n(a transcript copied to a second device). Totals count it once, by the same\nrule.",
+      "description": "Token usage of one model request. Cost is always an estimate, separate from\ntime.\n\n**The same request can arrive more than once, with larger counts.** A\nharness reports usage while an answer streams, so a row that was already\nacknowledged is sent again, with the same `id`, when its counts grew. The\nreceiver keeps one row per `(deviceId, id)` and stores the **larger** of the\nold and new value for each of `input`, `output`, `cacheRead`, `cacheCreate`\nand `cacheCreate1h`. It never adds them, and an older, smaller copy that arrives\nlate changes nothing. `estCostUsd` and `model` come from the copy with the\nlarger `output`.\n\nTwo rows with different `id`s and the same `requestId` are one request too\n(a transcript copied to a second device). Totals count it once, by the same\nrule.",
       "type": "object",
       "properties": {
         "at": {
           "type": "string"
         },
         "cacheCreate": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cacheCreate1h": {
+          "description": "How many of the `cacheCreate` tokens were written to be kept for one hour,\nwhich costs more than the usual five minutes. A part of `cacheCreate`:\nnever added to it, never larger. Absent means 0, and then every write is\npriced at the five-minute rate; a harness that does not report the split\nlooks the same.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0

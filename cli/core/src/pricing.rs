@@ -29,7 +29,10 @@ pub struct PriceEntry {
     pub input: f64,
     pub output: f64,
     pub cache_read: f64,
+    /// Writes kept for five minutes, the usual kind.
     pub cache_write: f64,
+    /// Writes kept for one hour.
+    pub cache_write_1h: f64,
 }
 
 #[derive(serde::Deserialize)]
@@ -58,6 +61,21 @@ const TABLE_JSON: &str = include_str!("../pricing/models.json");
 /// heard of.
 const OVERRIDES_JSON: &str = include_str!("../pricing/overrides.json");
 
+/// One-hour cache-write rates, by the same ids. The catalog publishes only the
+/// five-minute one.
+const CACHE_WRITE_1H_JSON: &str = include_str!("../pricing/cache-write-1h.json");
+
+/// The one-hour rate of a model that has none in the table: twice the input
+/// price, which is what Anthropic charges for every model it lists. Only Claude
+/// Code reports one-hour writes. Where the five-minute write is free, so is this.
+pub(crate) fn fallback_cache_write_1h(input: f64, cache_write: f64) -> f64 {
+    if cache_write == 0.0 {
+        0.0
+    } else {
+        2.0 * input
+    }
+}
+
 fn parse(json: &str, what: &str) -> BTreeMap<String, Option<PriceEntry>> {
     // A malformed bundled table is a build-time mistake, not a runtime
     // condition — but a panic here would take down the daemon over a cost
@@ -68,11 +86,15 @@ fn parse(json: &str, what: &str) -> BTreeMap<String, Option<PriceEntry>> {
             .models
             .into_iter()
             .map(|(k, v)| {
-                let e = v.map(|v| PriceEntry {
-                    input: v.input,
-                    output: v.output,
-                    cache_read: v.cache_read.unwrap_or(0.0),
-                    cache_write: v.cache_write.unwrap_or(0.0),
+                let e = v.map(|v| {
+                    let cache_write = v.cache_write.unwrap_or(0.0);
+                    PriceEntry {
+                        input: v.input,
+                        output: v.output,
+                        cache_read: v.cache_read.unwrap_or(0.0),
+                        cache_write,
+                        cache_write_1h: fallback_cache_write_1h(v.input, cache_write),
+                    }
                 });
                 (k, e)
             })
@@ -84,14 +106,34 @@ fn parse(json: &str, what: &str) -> BTreeMap<String, Option<PriceEntry>> {
     }
 }
 
+fn hour_rates() -> BTreeMap<String, f64> {
+    #[derive(serde::Deserialize)]
+    struct Rates {
+        models: BTreeMap<String, f64>,
+    }
+    serde_json::from_str::<Rates>(CACHE_WRITE_1H_JSON)
+        .map(|r| r.models)
+        .unwrap_or_else(|e| {
+            tracing::error!("bundled one-hour cache-write table is unparseable: {e}");
+            BTreeMap::new()
+        })
+}
+
 fn table() -> &'static BTreeMap<String, PriceEntry> {
     static TABLE: OnceLock<BTreeMap<String, PriceEntry>> = OnceLock::new();
     TABLE.get_or_init(|| {
         let mut merged = parse(TABLE_JSON, "pricing");
         merged.extend(parse(OVERRIDES_JSON, "pricing overrides"));
+        let hour = hour_rates();
         merged
             .into_iter()
-            .filter_map(|(k, v)| Some((k, v?)))
+            .filter_map(|(k, v)| {
+                let mut entry = v?;
+                if let Some(rate) = hour.get(&k) {
+                    entry.cache_write_1h = *rate;
+                }
+                Some((k, entry))
+            })
             .collect()
     })
 }
@@ -345,6 +387,33 @@ mod tests {
         assert_eq!((k, o55.input, o55.output), ("claude-opus-5-5", 4.0, 20.0));
         let (k, _) = resolve("claude-sonnet-5-5").unwrap();
         assert_eq!(k, "claude-sonnet-5-5");
+    }
+
+    /// Pinned to the published prices, one per price step.
+    #[test]
+    fn one_hour_cache_writes_have_their_own_rate() {
+        for (model, five_minutes, one_hour) in [
+            ("claude-opus-5-5", 5.0, 8.0),
+            ("claude-opus-5", 6.25, 10.0),
+            ("claude-opus-4-1-20250805", 18.75, 30.0),
+            ("claude-sonnet-5-5", 2.5, 4.0),
+            ("claude-sonnet-4-6", 3.75, 6.0),
+            ("claude-haiku-5-5", 0.125, 0.2),
+            ("claude-fable-5-2", 10.0, 16.0),
+        ] {
+            let p = resolve(model).unwrap().1;
+            assert_eq!(
+                (p.cache_write, p.cache_write_1h),
+                (five_minutes, one_hour),
+                "{model}"
+            );
+        }
+        assert!(hour_rates().len() > 20, "the table parses");
+        // No published rate any more: twice the input price.
+        assert!(!hour_rates().contains_key("claude-3-5-haiku"));
+        assert_eq!(resolve("claude-3-5-haiku").unwrap().1.cache_write_1h, 1.6);
+        // No price for writes at all stays free.
+        assert_eq!(resolve("grok").unwrap().1.cache_write_1h, 0.0);
     }
 
     #[test]

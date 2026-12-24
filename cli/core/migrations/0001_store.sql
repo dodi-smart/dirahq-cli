@@ -120,6 +120,7 @@ CREATE TABLE token_usage (
     output       INTEGER NOT NULL,
     cache_read   INTEGER NOT NULL,
     cache_create INTEGER NOT NULL,
+    cache_create_1h INTEGER NOT NULL DEFAULT 0,  -- the part of cache_create kept for one hour
     est_cost     REAL                  -- bundled-pricing estimate, USD (a label)
 );
 

@@ -793,8 +793,8 @@ impl Store {
         // No transaction: the daemon's writer is the only one to touch this table.
         let inserted = sqlx::query(
             "INSERT INTO token_usage
-                (id, request_id, at, session_id, project, model, input, output, cache_read, cache_create, est_cost)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                (id, request_id, at, session_id, project, model, input, output, cache_read, cache_create, cache_create_1h, est_cost)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT DO NOTHING",
         )
         .bind(&turn.id)
@@ -807,14 +807,15 @@ impl Store {
         .bind(turn.output as i64)
         .bind(turn.cache_read as i64)
         .bind(turn.cache_create as i64)
+        .bind(turn.cache_create_1h as i64)
         .bind(turn.est_cost_usd())
         .execute(&self.pool)
         .await?
         .rows_affected();
         if let (0, Some(request_id)) = (inserted, &turn.request_id) {
             let row = sqlx::query(
-                "SELECT rowid, input, output, cache_read, cache_create FROM token_usage \
-                 WHERE request_id = ?1",
+                "SELECT rowid, input, output, cache_read, cache_create, cache_create_1h \
+                 FROM token_usage WHERE request_id = ?1",
             )
             .bind(request_id)
             .fetch_optional(&self.pool)
@@ -826,6 +827,7 @@ impl Store {
                     output: n("output"),
                     cache_read: n("cache_read"),
                     cache_create: n("cache_create"),
+                    cache_create_1h: n("cache_create_1h"),
                     ..turn.clone()
                 };
                 let mut merged = stored.clone();
@@ -833,13 +835,14 @@ impl Store {
                 if merged != stored {
                     sqlx::query(
                         "UPDATE token_usage SET input = ?1, output = ?2, cache_read = ?3, \
-                         cache_create = ?4, est_cost = ?5, \
-                         rowid = (SELECT MAX(rowid) + 1 FROM token_usage) WHERE rowid = ?6",
+                         cache_create = ?4, cache_create_1h = ?5, est_cost = ?6, \
+                         rowid = (SELECT MAX(rowid) + 1 FROM token_usage) WHERE rowid = ?7",
                     )
                     .bind(merged.input as i64)
                     .bind(merged.output as i64)
                     .bind(merged.cache_read as i64)
                     .bind(merged.cache_create as i64)
+                    .bind(merged.cache_create_1h as i64)
                     .bind(merged.est_cost_usd())
                     .bind(row.get::<i64, _>("rowid"))
                     .execute(&self.pool)
@@ -1000,7 +1003,7 @@ impl Store {
             Some(c) => {
                 sqlx::query(
                     "SELECT rowid, id, request_id, session_id, project, model, input, output, \
-                     cache_read, cache_create, est_cost, at \
+                     cache_read, cache_create, cache_create_1h, est_cost, at \
                      FROM token_usage \
                      WHERE rowid > ?1 AND rowid <= ?2 ORDER BY rowid ASC",
                 )
@@ -1012,7 +1015,7 @@ impl Store {
             None => {
                 sqlx::query(
                     "SELECT rowid, id, request_id, session_id, project, model, input, output, \
-                     cache_read, cache_create, est_cost, at \
+                     cache_read, cache_create, cache_create_1h, est_cost, at \
                      FROM token_usage \
                      WHERE rowid <= ?1 ORDER BY rowid ASC",
                 )
@@ -3187,6 +3190,7 @@ fn row_to_token_row(row: &sqlx::sqlite::SqliteRow) -> Result<TokenRow, Error> {
         output: row.get::<i64, _>("output") as u64,
         cache_read: row.get::<i64, _>("cache_read") as u64,
         cache_create: row.get::<i64, _>("cache_create") as u64,
+        cache_create_1h: row.get::<i64, _>("cache_create_1h") as u64,
         est_cost_usd: row.get::<Option<f64>, _>("est_cost"),
         at: display_at(row.get("at")),
     })
@@ -4252,6 +4256,7 @@ mod tests {
             output: 20,
             cache_read: 0,
             cache_create: 0,
+            cache_create_1h: 0,
             cwd: None,
         };
         store
@@ -5476,6 +5481,7 @@ mod tests {
             output: 1,
             cache_read: 0,
             cache_create: 0,
+            cache_create_1h: 0,
             cwd: None,
         };
         for (id, at, input, session) in [
@@ -5513,6 +5519,7 @@ mod tests {
             output: 0,
             cache_read: 0,
             cache_create: 0,
+            cache_create_1h: 0,
             cwd: None,
         };
         // As text, `…:05Z` sorts after a `…:05.1Z` bound (`Z` > `.`).
@@ -6355,6 +6362,7 @@ mod v2_tests {
             output,
             cache_read: 100,
             cache_create: 10,
+            cache_create_1h: 0,
             cwd: None,
         }
     }
@@ -6415,5 +6423,17 @@ mod v2_tests {
         assert_eq!((rows[0].id.as_str(), rows[0].output), ("line-1", 40));
         assert_eq!(rows[0].est_cost_usd, Some(grown.est_cost_usd()));
         assert_eq!(store.token_totals_since(None).await.unwrap().output, 49);
+
+        // Only the one-hour share grew: same total, higher price, sent again.
+        let synced = store.max_token_usage_rowid().await.unwrap();
+        let mut split = request("line-4", Some("req_a"), 40);
+        split.cache_create_1h = 8;
+        store.upsert_token_usage(&split, "s", None).await.unwrap();
+        store.upsert_token_usage(&grown, "s", None).await.unwrap();
+        let rows = store.unsynced_token_usage(synced, i64::MAX).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].cache_create, rows[0].cache_create_1h), (10, 8));
+        assert_eq!(rows[0].est_cost_usd, Some(split.est_cost_usd()));
+        assert!(split.est_cost_usd() > grown.est_cost_usd());
     }
 }

@@ -640,6 +640,10 @@ pub struct SessionRollup {
     pub workspace_hint: Option<String>,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 /// Token usage of one model request. Cost is always an estimate, separate from
 /// time.
 ///
@@ -647,8 +651,8 @@ pub struct SessionRollup {
 /// harness reports usage while an answer streams, so a row that was already
 /// acknowledged is sent again, with the same `id`, when its counts grew. The
 /// receiver keeps one row per `(deviceId, id)` and stores the **larger** of the
-/// old and new value for each of `input`, `output`, `cacheRead` and
-/// `cacheCreate`. It never adds them, and an older, smaller copy that arrives
+/// old and new value for each of `input`, `output`, `cacheRead`, `cacheCreate`
+/// and `cacheCreate1h`. It never adds them, and an older, smaller copy that arrives
 /// late changes nothing. `estCostUsd` and `model` come from the copy with the
 /// larger `output`.
 ///
@@ -672,6 +676,13 @@ pub struct TokenUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_create: u64,
+    /// How many of the `cacheCreate` tokens were written to be kept for one hour,
+    /// which costs more than the usual five minutes. A part of `cacheCreate`:
+    /// never added to it, never larger. Absent means 0, and then every write is
+    /// priced at the five-minute rate; a harness that does not report the split
+    /// looks the same.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_create_1h: u64,
     /// Estimated USD cost from the bundled pricing table. Always a label, never billed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub est_cost_usd: Option<f64>,
@@ -2336,6 +2347,7 @@ mod tests {
                     output: 1,
                     cache_read: 1,
                     cache_create: 1,
+                    cache_create_1h: 1,
                     est_cost_usd: Some(1.0),
                     at: "t".into(),
                 }],

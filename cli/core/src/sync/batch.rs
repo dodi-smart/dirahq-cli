@@ -45,6 +45,8 @@ pub struct TokenRow {
     pub output: u64,
     pub cache_read: u64,
     pub cache_create: u64,
+    /// The part of `cache_create` kept for one hour.
+    pub cache_create_1h: u64,
     pub est_cost_usd: Option<f64>,
     /// RFC 3339 timestamp string, stored verbatim.
     pub at: String,
@@ -1080,6 +1082,7 @@ fn build_token_usage(rows: &[TokenRow]) -> Vec<TokenUsage> {
             output: r.output,
             cache_read: r.cache_read,
             cache_create: r.cache_create,
+            cache_create_1h: r.cache_create_1h,
             est_cost_usd: r.est_cost_usd,
             at: r.at.clone(),
         })
@@ -1148,8 +1151,8 @@ fn batch_id_for_chunk(
         .iter()
         .map(|t| {
             format!(
-                "{}:{}:{}:{}:{}",
-                t.id, t.input, t.output, t.cache_read, t.cache_create
+                "{}:{}:{}:{}:{}:{}",
+                t.id, t.input, t.output, t.cache_read, t.cache_create, t.cache_create_1h
             )
         })
         .collect();
@@ -1227,7 +1230,14 @@ pub(crate) fn fmt(t: OffsetDateTime) -> String {
 
 /// Re-export the est-cost helper so callers that build [`TokenRow`]s from raw
 /// turns don't need to reach into [`crate::tokens`] directly.
-pub fn est_cost(model: &str, input: u64, output: u64, cache_read: u64, cache_create: u64) -> f64 {
+pub fn est_cost(
+    model: &str,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_create: u64,
+    cache_create_1h: u64,
+) -> f64 {
     let turn = tokens::TokenTurn {
         request_id: None,
         id: String::new(),
@@ -1237,6 +1247,7 @@ pub fn est_cost(model: &str, input: u64, output: u64, cache_read: u64, cache_cre
         output,
         cache_read,
         cache_create,
+        cache_create_1h,
         cwd: None, // capture-time provenance only; irrelevant to a cost estimate
     };
     turn.est_cost_usd()
@@ -1671,6 +1682,7 @@ mod tests {
             output: 20,
             cache_read: 5,
             cache_create: 3,
+            cache_create_1h: 0,
             est_cost_usd: Some(0.5),
             at: "2026-06-27T10:00:00Z".into(),
         }];
@@ -1821,6 +1833,7 @@ mod tests {
             output: 20,
             cache_read: 0,
             cache_create: 0,
+            cache_create_1h: 0,
             est_cost_usd: None,
             at: "2026-06-27T10:00:00Z".into(),
         }
@@ -2100,6 +2113,7 @@ mod tests {
             output: 10,
             cache_read: 0,
             cache_create: 0,
+            cache_create_1h: 0,
             est_cost_usd: None,
             at: "2026-06-27T10:00:00Z".into(),
         };
@@ -2115,6 +2129,11 @@ mod tests {
         assert_eq!(id(&row), id(&row.clone()));
         assert_ne!(id(&row), id(&grown));
         assert_ne!(id(&row), id(&other));
+        let split = TokenRow {
+            cache_create_1h: 5,
+            ..row.clone()
+        };
+        assert_ne!(id(&row), id(&split));
         // It covers no event time, so it is never the newest batch.
         assert_eq!(Ulid::from_string(&id(&row)).unwrap().timestamp_ms(), 0);
         let wire = build_token_usage(&[row]);

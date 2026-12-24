@@ -509,6 +509,16 @@ pub fn head_sha(root: &Path) -> Option<String> {
     git(root, &["rev-parse", "HEAD"])
 }
 
+/// Whether the clone at `root` holds the commit `sha`. A second clone, or one
+/// made anew, lacks a commit that was never pushed.
+pub fn has_commit(root: &Path, sha: &str) -> bool {
+    git(
+        root,
+        &["rev-parse", "-q", "--verify", &format!("{sha}^{{commit}}")],
+    )
+    .is_some()
+}
+
 /// Compute the squash-resilient [`SessionSignals`] for the repo at `root` over the
 /// cumulative range `merge-base(@{upstream}, HEAD)..HEAD`.
 ///

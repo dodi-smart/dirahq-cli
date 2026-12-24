@@ -37,9 +37,10 @@ agent context at session start. Keep it short and non-negotiable.
 - `dira onboard` steps never abort the run (`StepOutcome`, not `?`), and its
   detection pass never writes or spawns anything that writes. `--print` must
   leave the filesystem byte-identical. See DIRASH-0029.
-- Knowledge-content consent is asked by its own prompt naming what it sends,
-  never implied by device linking or billing. Changing what `full` transmits
-  changes `KNOWLEDGE_DISCLOSURE` in the same commit. See DIRASH-0030.
+- Knowledge content and harness telemetry are never in onboarding's plan unless
+  the person named them (`--knowledge`, `--otel`), and never implied by device
+  linking or billing. Changing what `full` transmits changes
+  `KNOWLEDGE_DISCLOSURE` in the same commit. See DIRASH-0030/0099.
 - One backoff ladder: `dira_core::sync::Backoff`. Never re-add a local
   seed/double/cap; attempt budgets stay with the caller. See DIRASH-0031.
 - A record's `first_commit`/`created_at`/`source_session` are repaired as a
@@ -70,6 +71,11 @@ agent context at session start. Keep it short and non-negotiable.
   `dira_contract::routes`. Only a typed `SyncAck` moves a cursor, and only
   `cloud::set_aside` may step past a batch: never on a 404, a 410 or another
   cloud. See DIRASH-0079.
+- The anonymous analytics request is the one exception: never signed, never
+  through the gate or its client, and no field made from a repo, path, person or
+  device. A new field changes `docs/TELEMETRY.md` too. See DIRASH-0097.
+- Never show, log or put in a URL a login's `deviceCode`, and never open or print
+  a page that is not on the configured cloud's origin. See DIRASH-0098.
 - Sign and verify only through `dira_core::signing`, both halves, under the
   purpose's own context. Never hold a lock across a keychain call. See
   DIRASH-0077 and DIRASH-0086.
@@ -163,6 +169,11 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0092 — Telemetry is forwarded reduced; an original goes only where asked and never to disk (active)
 - DIRASH-0093 — dira's own metrics go out under dira.*, per target, with projects hashed (active)
 - DIRASH-0094 — Telemetry events are summed, never deduplicated by request id, and a difference is explained (active)
+- DIRASH-0097 — Product analytics are anonymous, told once before they start, and any one opt-out stops them (active)
+- DIRASH-0098 — `dira login` opens only a page on the chosen cloud, and never replaces a key that is in use (active)
+- DIRASH-0099 — Onboarding shows one plan and asks once, and content is only sent when it was named (active)
+- DIRASH-0100 — The dira skill carries its own checksum, so dira replaces and removes only what it wrote (active)
+- DIRASH-0101 — The switch to 1.0 removes 0.x only after every check passed and the backup was verified (active)
 
 ### Living specs (.zavet/specs/ — keep current while you work)
 
@@ -178,6 +189,7 @@ agent context at session start. Keep it short and non-negotiable.
 - onboarding — Onboarding — dira onboard and the installer handoff (session, high)
 - orchestration-sessions — Orchestration sessions and runs (session, high)
 - telemetry — Harness telemetry (OpenTelemetry) (session, high)
+- usage-analytics — Anonymous usage analytics (session, high)
 
 Capture bar: record non-obvious choices a future reader could not reconstruct — micro-decisions as commit trailers (Why:/Rejected:/Constraint:/Refs:), structural ones via /zavet:decide.
 Spec maintenance (do this as part of normal work, no command needed): when implementing or changing a feature, update its covering spec in .zavet/specs/ — or create one from .zavet/.spec-template.md (origin: session) for substantial new features — reference the decisions involved, and add a `Spec: <slug>` trailer to the commit.

@@ -250,12 +250,13 @@ sh install.sh --uninstall
 This asks for confirmation (unless `--force`), stops the daemon, tears down any
 launchd agent (`~/Library/LaunchAgents/sh.dirahq.dirad-v1.plist`) or systemd-user unit
 (`~/.config/systemd/user/dirad-v1.service`) it finds — even if the binaries themselves are
-already gone — then removes `dira` and `dirad` from the bin directory. A service that starts
-another copy of dira, from another directory, is left alone, and so is another copy's daemon.
-It refuses outright on a `just install` dev symlink; that's not its install to remove.
+already gone — removes the dira skill unless you changed it, then removes `dira` and `dirad`
+from the bin directory. A service that starts another copy of dira, from another directory, is
+left alone, and so is another copy's daemon. It refuses outright on a `just install` dev
+symlink; that's not its install to remove.
 
-**What is *not* removed:** config, local capture data, and cache. Uninstalling only ever
-touches the two binaries and the service unit. To see exactly where your config lives,
+**What is *not* removed:** config, local capture data, cache, and the hooks in your agents'
+settings. To see exactly where your config lives,
 run `dira config path` before uninstalling (the uninstaller prints it too, if `dira` is
 still runnable at that point). By default:
 
@@ -269,6 +270,22 @@ delete those directories by hand. `dira nuke` deletes every locally-stored event
 row — the full statistics history on this device — but **keeps the device identity, signing
 key, cloud link, and config**; it does not touch anything already synced to the cloud, and
 it does not remove the installed binaries (that's what `--uninstall` is for).
+
+## Moving from 0.15
+
+dira 1.0 starts with an empty store. [`scripts/switch-to-v1.sh`](../scripts/switch-to-v1.sh) moves a
+machine over (macOS and Linux). Close your coding agents, then run it from a terminal:
+
+```sh
+./switch-to-v1.sh           # shows what it would do, changes nothing
+./switch-to-v1.sh --apply
+```
+
+It checks that everything 0.15 recorded is in the cloud, stops the old daemon, makes a backup in
+`~/dira-0.x-backup` and verifies it. Then it removes the 0.x hooks, login service, keychain
+entries and data directory, printing each one. It stops at the first check that fails, and running
+it again is harmless. It never touches the backup, a 1.0 install or other tools' hooks. Install 1.0
+afterwards and run `dira onboard`.
 
 ## Side by side with another version
 

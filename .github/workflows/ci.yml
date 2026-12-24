@@ -54,6 +54,12 @@ jobs:
         run: shellcheck -s sh install.sh dev-install.sh
       - name: shfmt -d -s -ln posix -i 2 install.sh dev-install.sh
         run: shfmt -d -s -ln posix -i 2 install.sh dev-install.sh
+      - name: shellcheck + shfmt scripts/*.sh
+        run: |
+          shellcheck scripts/*.sh
+          shfmt -d -s -ln bash -i 2 scripts/*.sh
+      - name: switch-to-v1.sh
+        run: scripts/switch-to-v1.test.sh
 
   # Lint install.ps1: PSScriptAnalyzer at Warning severity, install.sh's Windows sibling.
   # Lightweight — stays on GitHub-hosted runners, same as shell-lint above. `shell: pwsh`
@@ -144,7 +150,7 @@ jobs:
           if printf '%s\n' "$files" | grep -Eq '^Cargo\.(toml|lock)$|/Cargo\.toml$|^\.cargo/|^\.github/workflows/(ci|build-release)\.yml$'; then
             echo "targets=true" >> "$GITHUB_OUTPUT"
           fi
-          pattern='^(cli|contract)/|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain|^install\.ps1$|^\.github/workflows/ci\.yml$'
+          pattern='^(cli|contract|scripts)/|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain|^install\.ps1$|^\.github/workflows/ci\.yml$'
           if printf '%s\n' "$files" | grep -Eq "$pattern"; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "Windows lane runs: this PR changes Rust or its build inputs."
@@ -252,6 +258,10 @@ jobs:
         run: cargo test -p dira-core -p dirad --lib -- --test-threads=1 instance config
       - name: daemons side by side
         run: cargo test -p dira-core -p dirad --test instances
+      # With macOS's own bash 3.2, sqlite3, awk and sed. launchctl and security are
+      # stand-ins, and HOME is a temporary directory.
+      - name: switch-to-v1.sh
+        run: scripts/switch-to-v1.test.sh
 
   # Every release target still builds and can hold a TLS handshake. build-release.yml
   # only ever builds a tag, so without this a dependency that breaks one target is

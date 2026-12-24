@@ -419,6 +419,7 @@ fn batch() -> AttestationBatch {
             output: 3400,
             cache_read: 90000,
             cache_create: 5000,
+            cache_create_1h: 3000,
             est_cost_usd: Some(0.30000000000000004),
             at: "2026-06-27T09:12:00Z".to_string(),
         }],

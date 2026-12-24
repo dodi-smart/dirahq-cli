@@ -1,0 +1,28 @@
+{
+  "$comment": "Hand-maintained: what a one-hour cache write costs, USD per 1M tokens, by model id. From https://platform.claude.com/docs/en/about-claude/pricing (\"1h cache writes\"), read 2026-12-24. models.json holds only the five-minute rate, so `just pricing-sync` never touches this. An id that models.json does not have yet changes nothing until it does. A model missing here is priced by the fallback in pricing.rs.",
+  "models": {
+    "claude-fable-5": 20,
+    "claude-fable-5-1": 20,
+    "claude-fable-5-2": 16,
+    "claude-haiku-4-5": 2,
+    "claude-haiku-5-5": 0.2,
+    "claude-mythos-5": 20,
+    "claude-mythos-5-1": 20,
+    "claude-mythos-5-2": 16,
+    "claude-opus-4": 30,
+    "claude-opus-4-1": 30,
+    "claude-opus-4-5": 10,
+    "claude-opus-4-6": 10,
+    "claude-opus-4-7": 10,
+    "claude-opus-4-8": 10,
+    "claude-opus-5": 10,
+    "claude-opus-5-5": 8,
+    "claude-opus-5-6": 8,
+    "claude-sonnet-4": 6,
+    "claude-sonnet-4-5": 6,
+    "claude-sonnet-4-6": 6,
+    "claude-sonnet-5": 4,
+    "claude-sonnet-5-5": 4,
+    "claude-sonnet-5-6": 4
+  }
+}

@@ -30,6 +30,10 @@ pub struct TokenTurn {
     pub output: u64,
     pub cache_read: u64,
     pub cache_create: u64,
+    /// How many of `cache_create` were written for one hour, at a higher price.
+    /// Part of that count, never on top of it. 0 when the harness does not say.
+    #[serde(default)]
+    pub cache_create_1h: u64,
     /// The working directory the harness recorded ON THIS LINE (Claude Code writes
     /// `cwd` on every `type:"assistant"` line). Capture-time provenance only —
     /// resolved to a project by the daemon, never persisted or synced. `None` for
@@ -47,15 +51,18 @@ impl TokenTurn {
         self.output = self.output.max(other.output);
         self.cache_read = self.cache_read.max(other.cache_read);
         self.cache_create = self.cache_create.max(other.cache_create);
+        self.cache_create_1h = self.cache_create_1h.max(other.cache_create_1h);
     }
 
     /// Estimated USD cost for this turn under the bundled pricing table.
     pub fn est_cost_usd(&self) -> f64 {
         let p = pricing_for(&self.model);
+        let one_hour = self.cache_create_1h.min(self.cache_create);
         (self.input as f64 * p.input
             + self.output as f64 * p.output
             + self.cache_read as f64 * p.cache_read
-            + self.cache_create as f64 * p.cache_write)
+            + (self.cache_create - one_hour) as f64 * p.cache_write
+            + one_hour as f64 * p.cache_write_1h)
             / 1_000_000.0
     }
 }
@@ -67,6 +74,7 @@ pub struct ModelPricing {
     pub output: f64,
     pub cache_read: f64,
     pub cache_write: f64,
+    pub cache_write_1h: f64,
 }
 
 /// The fallback when the bundled table has no entry — mid-market sonnet shape,
@@ -77,6 +85,7 @@ const FALLBACK: ModelPricing = ModelPricing {
     output: 15.0,
     cache_read: 0.3,
     cache_write: 3.75,
+    cache_write_1h: 6.0,
 };
 
 /// Which bundled table key a model id resolves to, or `None` when nothing
@@ -121,6 +130,7 @@ pub fn pricing_for(model: &str) -> ModelPricing {
             output: p.output,
             cache_read: p.cache_read,
             cache_write: p.cache_write,
+            cache_write_1h: p.cache_write_1h,
         })
         .unwrap_or(FALLBACK)
 }
@@ -171,6 +181,12 @@ pub fn parse_transcript_usage(jsonl: &str) -> Vec<TokenTurn> {
             .unwrap_or("unknown")
             .to_string();
         let u = |k: &str| usage.get(k).and_then(|n| n.as_u64()).unwrap_or(0);
+        let cache_create = u("cache_creation_input_tokens");
+        let cache_create_1h = usage
+            .pointer("/cache_creation/ephemeral_1h_input_tokens")
+            .and_then(|n| n.as_u64())
+            .unwrap_or(0)
+            .min(cache_create);
         // Per-turn cwd (issue #93): Claude Code stamps every assistant line with
         // the cwd it was written from, so this is the turn's OWN provenance, not
         // the cwd of whichever event later triggers the capture pass. An empty
@@ -188,7 +204,8 @@ pub fn parse_transcript_usage(jsonl: &str) -> Vec<TokenTurn> {
             input: u("input_tokens"),
             output: u("output_tokens"),
             cache_read: u("cache_read_input_tokens"),
-            cache_create: u("cache_creation_input_tokens"),
+            cache_create,
+            cache_create_1h,
             cwd,
         };
         let key = turn.request_id.as_ref().unwrap_or(&turn.id).clone();
@@ -391,6 +408,7 @@ pub fn parse_grok_updates_usage(jsonl: &str) -> Vec<TokenTurn> {
                     output: u64_of(m, "outputTokens"),
                     cache_read,
                     cache_create: 0,
+                    cache_create_1h: 0,
                     // Grok's cwd lives only in the session PATH
                     // (`~/.grok/sessions/<encoded-cwd>/<id>/updates.jsonl`), not in
                     // any per-line field. Decoding that encoding is unverified
@@ -410,6 +428,7 @@ pub fn parse_grok_updates_usage(jsonl: &str) -> Vec<TokenTurn> {
                 output: u64_of(usage, "outputTokens"),
                 cache_read,
                 cache_create: 0,
+                cache_create_1h: 0,
                 cwd: None, // see the model_usage branch above
             });
         }
@@ -521,6 +540,7 @@ not-json
             output: 1_000_000,
             cache_read: 0,
             cache_create: 0,
+            cache_create_1h: 0,
             cwd: None,
         };
         // 1M input @ $5 + 1M output @ $25 = $30.
@@ -643,6 +663,7 @@ not-json
             output: 0,
             cache_read: 1_000_000,
             cache_create: 1_000_000,
+            cache_create_1h: 0,
             cwd: None,
         };
         // 1M cache_read @ $0.5 + 1M cache_write @ $6.25 = $6.75.
@@ -650,6 +671,42 @@ not-json
         // store), so this rate is the single biggest lever on the estimate — and
         // it was 3× too high while opus matched a family-wide rule.
         assert!((t.est_cost_usd() - 6.75).abs() < 1e-9);
+    }
+
+    /// Claude Code keeps much of its cache for an hour, which costs more.
+    #[test]
+    fn one_hour_cache_writes_are_read_and_priced_apart() {
+        let line = |uuid: &str, req: &str, total: u64, split: &str| {
+            format!(
+                r#"{{"type":"assistant","uuid":"{uuid}","requestId":"{req}","timestamp":"2026-12-23T10:00:00Z","message":{{"model":"claude-opus-5","usage":{{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":{total}{split}}}}}}}"#
+            )
+        };
+        let split = |h: u64, m: u64| {
+            format!(
+                r#","cache_creation":{{"ephemeral_1h_input_tokens":{h},"ephemeral_5m_input_tokens":{m}}}"#
+            )
+        };
+        let turns = parse_transcript_usage(
+            &[
+                line("a", "mixed", 1_000_000, &split(400_000, 600_000)),
+                line("b", "grows", 10, &split(4, 6)),
+                line("c", "grows", 30, &split(24, 6)),
+                line("d", "silent", 1_000_000, ""),
+                line("e", "odd", 5, &split(9, 0)),
+            ]
+            .join("\n"),
+        );
+        let got: Vec<_> = turns
+            .iter()
+            .map(|t| (t.cache_create, t.cache_create_1h))
+            .collect();
+        assert_eq!(
+            got,
+            [(1_000_000, 400_000), (30, 24), (1_000_000, 0), (5, 5)]
+        );
+        // 0.6M at $6.25 and 0.4M at $10; all at $6.25 when nobody says.
+        assert!((turns[0].est_cost_usd() - 7.75).abs() < 1e-9);
+        assert!((turns[2].est_cost_usd() - 6.25).abs() < 1e-9);
     }
 
     const GROK_SAMPLE: &str = r#"
@@ -743,6 +800,7 @@ not-json
             output: 0,
             cache_read: 1_000_000,
             cache_create: 0,
+            cache_create_1h: 0,
             cwd: None,
         };
         // 1M cache_read @ $0.75 = $0.75.

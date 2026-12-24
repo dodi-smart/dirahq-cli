@@ -1949,6 +1949,7 @@ mod tests {
             output: 20,
             cache_read: 3000,
             cache_create: 40,
+            cache_create_1h: 0,
             cwd: None,
         };
         state
@@ -2024,6 +2025,7 @@ mod tests {
             output: 1,
             cache_read: 0,
             cache_create: 0,
+            cache_create_1h: 0,
             cwd: None,
         };
         state
@@ -2138,6 +2140,7 @@ mod tests {
                 output: 1,
                 cache_read: 0,
                 cache_create: 0,
+                cache_create_1h: 0,
                 cwd: None,
             };
             state
@@ -2245,6 +2248,7 @@ mod tests {
                 output: 1,
                 cache_read: 0,
                 cache_create: 0,
+                cache_create_1h: 0,
                 cwd: None,
             };
             state
@@ -2278,6 +2282,7 @@ mod tests {
             output: 1,
             cache_read: 0,
             cache_create: 0,
+            cache_create_1h: 0,
             cwd: None,
         };
         state

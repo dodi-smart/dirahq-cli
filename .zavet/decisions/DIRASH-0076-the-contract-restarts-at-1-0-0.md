@@ -29,7 +29,9 @@ verified: false
   gone from the wire. The local store keeps one of each for display.
 - **No version-dependent rule.** `ServerMeta.capabilities` is gone, and with it the
   `restatement-windows` gate of DIRASH-0067. Applying `windows` in every workspace is part of the
-  contract. A receiver never derives a rule from a minor version.
+  contract. A receiver never derives a rule from a minor version. The check DIRASH-0067 names,
+  `server_meta_roundtrips_camel_case`, is gone with the field. Its replacement is
+  `cargo test -p dira-contract meta_must_name_its_generation`.
 - **One acknowledgement.** Ingest and knowledge both answer `SyncAck`: the `batchId` it answers and
   `recordsMissing`, both required (DIRASH-0079 says what each means).
 - **Token rows.** `requestId` joins `tokenUsage`. A row can arrive again under the same `id` with

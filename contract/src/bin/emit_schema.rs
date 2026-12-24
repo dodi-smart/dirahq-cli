@@ -67,6 +67,14 @@ fn main() -> std::io::Result<()> {
     std::fs::write(&auth_out, auth_json + "\n")?;
     eprintln!("wrote {}", auth_out.display());
 
+    // Anonymous product analytics (DIRASH-0097). Unsigned, apart from everything
+    // else a device sends.
+    let analytics = schemars::schema_for!(dira_contract::analytics::AnalyticsRequest);
+    let analytics_json = serde_json::to_string_pretty(&analytics).expect("schema serializes");
+    let analytics_out = dir.join("analytics.schema.json");
+    std::fs::write(&analytics_out, analytics_json + "\n")?;
+    eprintln!("wrote {}", analytics_out.display());
+
     // The check catalogue (DIRASH-0069): loop and change check ids in one
     // format. Data, not a schema: the cloud vendors it and pins proba's
     // registry to it.

@@ -324,6 +324,7 @@ jobs:
             contract/knowledge.schema.json \
             contract/responses.schema.json \
             contract/device-auth.schema.json \
+            contract/analytics.schema.json \
             contract/check-catalogue.json \
             contract/testdata/signing-vector.json \
             contract/testdata/rfc10073-mldsa65-ed25519.json \

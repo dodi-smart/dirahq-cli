@@ -1,0 +1,190 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AnalyticsRequest",
+  "description": "`POST /api/device/v1/analytics`. Unsigned.",
+  "type": "object",
+  "properties": {
+    "client": {
+      "$ref": "#/$defs/AnalyticsClient"
+    },
+    "events": {
+      "description": "Oldest first.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/AnalyticsEvent"
+      },
+      "maxItems": 100,
+      "minItems": 1
+    },
+    "installId": {
+      "description": "A random UUID (version 4), made for this and used for nothing else. It\nis not derived from the machine, the device key or the account. Turning\nanalytics off deletes it, and turning them on makes a new one.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "schemaVersion": {
+      "description": "Semver of this contract.",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "installId",
+    "client",
+    "events"
+  ],
+  "$defs": {
+    "AnalyticsArch": {
+      "type": "string",
+      "enum": [
+        "aarch64",
+        "x86_64",
+        "other"
+      ]
+    },
+    "AnalyticsClient": {
+      "description": "The dira that sends the request.",
+      "type": "object",
+      "properties": {
+        "arch": {
+          "$ref": "#/$defs/AnalyticsArch"
+        },
+        "os": {
+          "$ref": "#/$defs/AnalyticsOs"
+        },
+        "version": {
+          "description": "The version of dira, e.g. `1.0.0`.",
+          "type": "string",
+          "maxLength": 32,
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "os",
+        "arch"
+      ]
+    },
+    "AnalyticsCommand": {
+      "description": "The command, from this list. Never its arguments.",
+      "type": "string",
+      "enum": [
+        "cloud_init",
+        "cloud_refresh",
+        "config",
+        "daemon",
+        "device_link",
+        "device_resync",
+        "device_rotate_key",
+        "device_status",
+        "device_unlink",
+        "doctor",
+        "init",
+        "log",
+        "login",
+        "loop_lint",
+        "meetings",
+        "nuke",
+        "onboard",
+        "otel",
+        "repo_add",
+        "report",
+        "sessions",
+        "skill",
+        "start",
+        "status",
+        "stop",
+        "update",
+        "version",
+        "watch",
+        "zavet"
+      ]
+    },
+    "AnalyticsEvent": {
+      "description": "One thing that happened.",
+      "type": "object",
+      "properties": {
+        "day": {
+          "description": "The UTC day, `YYYY-MM-DD`. Never a time.",
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "event": {
+          "$ref": "#/$defs/AnalyticsKind"
+        },
+        "id": {
+          "description": "Counts up within one `installId`, with gaps. An event sent twice has the\nsame one.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "day",
+        "event"
+      ]
+    },
+    "AnalyticsKind": {
+      "description": "What happened, by `name`.",
+      "oneOf": [
+        {
+          "description": "A person ran a command in a terminal, and it ended.",
+          "type": "object",
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/AnalyticsCommand"
+            },
+            "durationMs": {
+              "description": "Whole milliseconds, at most [`MAX_DURATION_MS`].",
+              "type": "integer",
+              "format": "uint32",
+              "maximum": 3600000,
+              "minimum": 0
+            },
+            "name": {
+              "type": "string",
+              "const": "command"
+            },
+            "outcome": {
+              "$ref": "#/$defs/AnalyticsOutcome"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "command",
+            "outcome",
+            "durationMs"
+          ]
+        }
+      ]
+    },
+    "AnalyticsOs": {
+      "type": "string",
+      "enum": [
+        "macos",
+        "linux",
+        "windows",
+        "other"
+      ]
+    },
+    "AnalyticsOutcome": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "ok"
+          ]
+        },
+        {
+          "description": "The command failed. What the error said is never sent.",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    }
+  }
+}

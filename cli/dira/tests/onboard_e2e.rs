@@ -882,4 +882,26 @@ async fn ci_links_by_token_and_leaves_nothing_behind() {
     assert_eq!(meta("secrets_in_store").await.as_deref(), Some("1"));
     let in_store = meta(dira_core::identity::META_SECRET_FALLBACK).await;
     assert!(in_store.is_some_and(|s| !s.is_empty()));
+    drop(store);
+
+    // The token is revoked, and the runner gets another one.
+    let out = ci(true);
+    assert_eq!(step(&json(&out), "login")["status"], "already_done");
+    let store = dira_core::Store::open(&home.join("isolated.db"))
+        .await
+        .unwrap();
+    store
+        .meta_set("sync_health", r#"{"lastErrorKind":"runner_revoked"}"#)
+        .await
+        .unwrap();
+    cloud.push(
+        claim,
+        MockResp::ok(format!(
+            r#"{{"deviceId":"R2","generation":"{GENERATION}"}}"#
+        )),
+    );
+    let out = ci(true);
+    assert_eq!(step(&json(&out), "login")["status"], "done");
+    let id = store.meta_get("device_id").await.unwrap();
+    assert_eq!(id.as_deref(), Some("R2"));
 }

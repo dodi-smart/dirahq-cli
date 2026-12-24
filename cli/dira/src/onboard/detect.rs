@@ -111,7 +111,8 @@ pub(crate) struct State {
     /// is present, so offering it costs nothing, while wrongly skipping it
     /// leaves the user without the thing they asked for.
     pub zavet_installed: bool,
-    /// This device is already linked to a cloud workspace.
+    /// This device is linked to a cloud workspace, and as far as the last sync
+    /// knows the cloud still accepts it. A revoked runner token ends that.
     pub device_linked: bool,
     /// The currently resolved knowledge sync tier.
     pub knowledge: dira_core::config::KnowledgeSyncMode,
@@ -353,7 +354,10 @@ async fn device_linked(config: &dira_core::Config) -> bool {
     let Ok(store) = dira_core::Store::open_readonly(&config.db_path).await else {
         return false;
     };
-    matches!(dira_core::identity::device_id(&store).await, Ok(Some(_)))
+    matches!(
+        crate::device::rebind(&store).await,
+        Ok(crate::device::Rebind::Linked(_))
+    )
 }
 
 #[cfg(test)]

@@ -64,7 +64,7 @@ once, and calls the steps in `mod::apply`. Each returns a `StepOutcome`: `Done`,
 | harness:`id` | Wires every present harness at **global** scope | none detected, or all wired |
 | skill | Writes or updates `SKILL.md` for the present harnesses | `--no-skill`, `--ci`, no harness; a changed copy is left alone |
 | daemon | Stops a bare daemon, then `daemon install`; with `--ci`, starts one | `--no-service`, already supervised |
-| login | Browser login; with `--ci`, claims with `DIRA_RUNNER_TOKEN`. A link updates `State` in place, so later steps see it | already linked, `--no-login`, nobody at a terminal, no token |
+| login | Browser login; with `--ci`, claims with `DIRA_RUNNER_TOKEN`. A link updates `State` in place, so later steps see it | already linked and not refused by the cloud, `--no-login`, nobody at a terminal, no token |
 | zavet | Installs the zavet Claude Code plugin | `--no-zavet`, `claude` not on `PATH`, already installed |
 | zavet:repo | Scaffolds `.zavet/` in the current repo via the plugin's own `bin/zavet` | `--no-zavet`, not a git repo, `.zavet/` already present, Windows |
 | zavet:specs | Links detected spec frameworks | `--no-zavet`, none, already linked |

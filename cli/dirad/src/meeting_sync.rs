@@ -319,7 +319,13 @@ async fn step(
                 now,
             )
         };
-        match post_chained(state, device_key, client, link, &mut chain, batch).await {
+        let about = cloud::Sent {
+            stream: "meetings",
+            position: format!("{seqs:?}"),
+            // A resync rebuilds the restatement from these events.
+            since: Some(lo - idle),
+        };
+        match post_chained(state, device_key, client, link, &mut chain, batch, about).await {
             Ok(_) => {
                 let _ = state.store.meta_set(META_MEETING_STREAK, "").await;
                 done.extend(seqs);

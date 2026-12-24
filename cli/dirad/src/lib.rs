@@ -858,6 +858,11 @@ pub async fn maintenance_sweep(
     if let Some(floor) = crate::meeting_sync::compaction_floor(state, state.config.idle()).await {
         cutoff = cutoff.min(floor);
     }
+    // Nor the events behind records the cloud could not store: a resync still
+    // needs them (DIRASH-0079).
+    if let Some(floor) = dira_core::sync::gaps::compaction_floor(&state.store).await {
+        cutoff = cutoff.min(floor);
+    }
     match state
         .store
         .compact(cursor.as_deref(), cutoff, state.config.agent_policy())

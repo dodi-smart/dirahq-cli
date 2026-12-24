@@ -163,7 +163,7 @@ async fn link_is_dead(store: &Store) -> Result<bool> {
         .and_then(dira_core::sync::parse_sync_health);
     Ok(matches!(
         health.and_then(|h| h.last_error_kind).as_deref(),
-        Some("wrong_generation" | error_codes::UNKNOWN_DEVICE)
+        Some("wrong_generation" | error_codes::UNKNOWN_DEVICE | error_codes::RUNNER_REVOKED)
     ))
 }
 
@@ -270,6 +270,16 @@ pub async fn link(
         // cleanly unlinked — but the nonce we just sent stays in `meta` so the
         // next `dira device link` retries with the SAME `clientNonce`, which is
         // what makes that retry idempotent on the cloud side.
+        if is_error_code(&text, error_codes::INVALID_CODE) {
+            return Err(anyhow!(match auth {
+                ClaimAuth::Code(_) =>
+                    "this link code is not valid. It may be mistyped or expired: get a new one \
+                     from the dashboard's Connections page",
+                ClaimAuth::RunnerToken(_) =>
+                    "this runner token is not valid. It may be mistyped, expired or revoked: \
+                     create a new one on the dashboard's Connections page",
+            }));
+        }
         return Err(anyhow!("link failed ({status}): {}", message_of(&text)));
     };
     if binding.generation != meta.generation {
@@ -290,6 +300,7 @@ pub async fn link(
     let _ = store.meta_set(META_SYNC_HEALTH, "").await;
 
     println!("linked as {}", binding.device_id);
+    println!("key:       {}", key.short_fingerprint());
     println!("sync will start on the next event or backstop (no daemon restart needed)");
     Ok(())
 }
@@ -566,7 +577,7 @@ pub async fn rotate_key(config: &Config) -> Result<()> {
     .await?;
 
     println!("rotated device key for {device_id}");
-    println!("new key fingerprint: {}", pending_key.fingerprint());
+    println!("new key: {}", pending_key.short_fingerprint());
     if env_seeded {
         // The only copy the operator can put into the env var — without this
         // the device is bricked (env seed wins every load, cloud already
@@ -1710,6 +1721,31 @@ mod tests {
         );
         again().await.unwrap();
         assert_eq!(cloud.requests(routes::CLAIM).len(), 2, "linked for good");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_credential_says_what_to_do() {
+        let _keychain_lock = keychain_lock().await;
+        use_mock_keychain();
+        let cloud = MockCloud::start(&[routes::CLAIM]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_for(&cloud, &dir);
+        let refuse = || {
+            cloud.push(
+                routes::CLAIM,
+                MockResp::status(400, r#"{"error":"invalid_code"}"#),
+            )
+        };
+        refuse();
+        let err = link(&config, Some("X".into()), None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("link code is not valid"), "{err}");
+        refuse();
+        let err = link(&config, None, None, Some("t".into()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("expired or revoked"), "{err}");
     }
 
     /// The keychain kept the key of a device whose store is gone.

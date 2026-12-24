@@ -5,6 +5,7 @@
 pub mod batch;
 pub mod billing;
 pub mod drift;
+pub mod gaps;
 pub mod handshake;
 pub mod health;
 pub mod knowledge;
@@ -65,6 +66,8 @@ pub async fn forget_acknowledgements(store: &crate::Store) -> Result<(), crate::
             (META_MEETING_CURSOR, "0"),
             (META_CLOUD_WATERMARK, ""),
             (META_LAST_EPOCH, ""),
+            // Everything goes out again, what was missing included.
+            (gaps::META_SYNC_GAPS, ""),
             (META_KNOWLEDGE_DECISION_CURSOR, ""),
             (META_KNOWLEDGE_SPEC_CURSOR, ""),
             (META_KNOWLEDGE_TRAILER_CURSOR, ""),

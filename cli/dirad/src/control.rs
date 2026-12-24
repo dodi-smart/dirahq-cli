@@ -200,36 +200,22 @@ pub async fn dispatch(state: &AppState, req: Request) -> Response {
 /// re-send); `Some(id)` to that event id. Safe — the cloud dedups attestations by
 /// id and intervals by content, so a re-send never double-counts.
 async fn resync_cursor(state: &AppState, from: Option<String>) -> Response {
-    use dira_core::sync::{META_ARTIFACTS_CURSOR, META_SYNC_CURSOR, META_TOKEN_CURSOR};
+    use dira_core::sync::{META_SYNC_CURSOR, META_TOKEN_CURSOR};
     let new_cursor = from.clone().unwrap_or_default();
-    if let Err(e) = state.store.meta_set(META_SYNC_CURSOR, &new_cursor).await {
+    // A full rewind re-sends every stream: artifacts and token usage ride their
+    // own rowid cursors, the re-sent work is clipped around meetings, and a gap
+    // the cloud reported can be in any of them (DIRASH-0079).
+    let rewound = match &from {
+        Some(id) => state.store.meta_set(META_SYNC_CURSOR, id).await,
+        None => dira_core::sync::forget_acknowledgements(&state.store).await,
+    };
+    if let Err(e) = rewound {
         return Response::Error {
-            message: format!("resync failed (set cursor): {e}"),
+            message: format!("resync failed (rewind): {e}"),
         };
     }
-    // A full rewind also re-sends artifacts and token usage (both ride their own
-    // rowid cursors, so rewinding the event cursor alone would leave them put),
-    // and meetings: the re-sent work is clipped around them, so they must follow.
     if from.is_none() {
-        if let Err(e) = state
-            .store
-            .meta_set(dira_core::sync::META_MEETING_CURSOR, "0")
-            .await
-        {
-            return Response::Error {
-                message: format!("resync failed (reset meeting cursor): {e}"),
-            };
-        }
-        if let Err(e) = state.store.meta_set(META_ARTIFACTS_CURSOR, "").await {
-            return Response::Error {
-                message: format!("resync failed (reset artifacts cursor): {e}"),
-            };
-        }
-        if let Err(e) = state.store.meta_set(META_TOKEN_CURSOR, "").await {
-            return Response::Error {
-                message: format!("resync failed (reset token cursor): {e}"),
-            };
-        }
+        let _ = state.knowledge_sync.trigger.try_send(());
     }
     let cursor_ref = Some(new_cursor.as_str()).filter(|s| !s.is_empty());
     let pending = match state.store.count_events_after(cursor_ref).await {
@@ -746,6 +732,11 @@ async fn status(state: &AppState) -> Response {
             .and_then(|j| dira_core::sync::parse_sync_health(&j))
             .unwrap_or_default();
         Some(SyncHealthView {
+            records_missing: dira_core::sync::gaps::load(&state.store)
+                .await
+                .iter()
+                .map(|g| g.records_missing)
+                .sum(),
             device_key_waiting_since: crate::state::device_key_waiting_since(
                 time::OffsetDateTime::now_utc(),
             ),

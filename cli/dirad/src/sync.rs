@@ -212,13 +212,15 @@ async fn run(state: AppState, mut rx: mpsc::Receiver<()>) {
     }
 }
 
-/// How long to leave the cloud alone after `err`. Zero for the two a person
+/// How long to leave the cloud alone after `err`. Zero for those a person
 /// resolves with a new link: the next tick then notices it, and costs one
 /// request.
 pub(crate) fn wait_after(err: &SyncError, current: StdDuration) -> StdDuration {
     match err {
         SyncError::Transient { retry_after, .. } => transient_wait(*retry_after, current),
-        SyncError::ReLinkRequired | SyncError::WrongGeneration(_) => StdDuration::ZERO,
+        SyncError::ReLinkRequired | SyncError::RunnerRevoked | SyncError::WrongGeneration(_) => {
+            StdDuration::ZERO
+        }
         // Identical bytes cannot succeed, so do not hot-loop them.
         SyncError::SignatureRejected(_) | SyncError::SchemaSkew(_) => MAX_BACKOFF,
         SyncError::CloudMissing(_)
@@ -233,6 +235,10 @@ fn log_failure(err: &SyncError, wait: StdDuration) {
     match err {
         SyncError::ReLinkRequired => tracing::error!(
             "sync: the cloud does not know this device. Paused until `dira device link`"
+        ),
+        SyncError::RunnerRevoked => tracing::error!(
+            "sync: the runner token this device was linked with was revoked. Paused until \
+             `dira device link` with a valid one"
         ),
         SyncError::WrongGeneration(m) => tracing::error!(
             "sync: {m}. Paused; nothing is lost. It resumes when the right cloud is back, \
@@ -802,6 +808,8 @@ async fn flush(
     // reset. See the comment at the gate below for the full argument.
     let mut epoch_reset = false;
     let chunk_count = chunks.len();
+    // The last event of the chunk before, to tell which events a chunk covers.
+    let mut chunk_start = cursor.clone();
     // The batch hash chain: stamped at send time, advanced on each ack.
     let mut chain = crate::chain::Chain::load(&state.store).await;
     // Capture health rides the first chunk; acknowledged once, then deltas.
@@ -859,6 +867,21 @@ async fn flush(
             artifact_rowid: artifact_rowid_high,
             token_rowid: token_rowid_high,
         };
+        let sent = cloud::Sent {
+            stream: "events",
+            // The chain position is held until the chunk is acknowledged.
+            position: format!("{}/{}", batch.chain_epoch, batch.seq),
+            since: events
+                .iter()
+                .filter(|e| {
+                    Some(&e.id) > chunk_start.as_ref() && Some(&e.id) <= cursor_event_id.as_ref()
+                })
+                .map(|e| e.at)
+                .min(),
+        };
+        if cursor_event_id.is_some() {
+            chunk_start = cursor_event_id.clone();
+        }
         let envelope = Envelope {
             schema_version: SCHEMA_VERSION.to_string(),
             generation: link.generation.clone(),
@@ -911,8 +934,8 @@ async fn flush(
             // single-shot version already accepted.
             if !epoch_reset {
                 // Not everything arrived: this chunk stays owed, and so does the
-                // rest of the window.
-                cloud::all_stored(&ack)?;
+                // rest of the window, until it was sent often enough.
+                cloud::settle(state, sent, &ack).await?;
                 chain
                     .advance(&state.store, batch_hash)
                     .await
@@ -1141,7 +1164,17 @@ async fn resend_lineage(
                 stamp_runtime(&mut batch.sessions);
                 let count = batch.sessions.len();
                 last_post = Some(Instant::now());
-                post_chained(state, device_key, client, &link, &mut chain, batch).await?;
+                let about = cloud::Sent {
+                    stream: "lineage",
+                    // Made from the content, so the same on a retry.
+                    position: batch.batch_id.clone(),
+                    since: batch
+                        .sessions
+                        .iter()
+                        .filter_map(|s| rfc3339(&s.started_at))
+                        .min(),
+                };
+                post_chained(state, device_key, client, &link, &mut chain, batch, about).await?;
                 sent += count;
             }
             // Same pacing as a long flush drain (D-0020).
@@ -1288,6 +1321,10 @@ fn count_or_unknown(n: Option<u64>) -> String {
     n.map_or_else(|| "-".to_string(), |n| n.to_string())
 }
 
+fn rfc3339(s: &str) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()
+}
+
 /// Send ONE attestation batch: stamp the chain and client, hash, sign, POST
 /// (zstd when the cloud takes it), and once it is acknowledged in full advance
 /// the chain and record the batch for day rollups.
@@ -1303,6 +1340,7 @@ pub(crate) async fn post_chained(
     link: &Link,
     chain: &mut crate::chain::Chain,
     mut batch: dira_contract::AttestationBatch,
+    sent: cloud::Sent<'_>,
 ) -> Result<(), SyncError> {
     chain.stamp(&mut batch);
     let canonical = dira_core::signing::canonical_bytes(&batch)
@@ -1323,7 +1361,7 @@ pub(crate) async fn post_chained(
         return Err(cloud::refusal(&state.cloud, resp).await);
     }
     let ack = cloud::ack(&state.cloud, resp, &envelope.payload.batch_id).await?;
-    cloud::all_stored(&ack)?;
+    cloud::settle(state, sent, &ack).await?;
     chain
         .advance(&state.store, batch_hash)
         .await
@@ -1375,7 +1413,20 @@ async fn send_pending_day_rollups(
         windows: vec![],
     };
     let mut chain = crate::chain::Chain::load(&state.store).await;
-    post_chained(state, device_key, client, link, &mut chain, batch).await?;
+    let sent = cloud::Sent {
+        stream: "days",
+        // The batch id is random; the days it carries are not.
+        position: keys
+            .iter()
+            .map(|(day, repo)| format!("{day} {}", repo.as_deref().unwrap_or("-")))
+            .collect::<Vec<_>>()
+            .join(","),
+        since: keys
+            .iter()
+            .filter_map(|(day, _)| rfc3339(&format!("{day}T00:00:00Z")))
+            .min(),
+    };
+    post_chained(state, device_key, client, link, &mut chain, batch, sent).await?;
     state
         .store
         .mark_day_rollups_sent(&keys)
@@ -3473,22 +3524,150 @@ mod tests {
         syncs_once(&state, &cloud, bodies.len()).await;
     }
 
+    /// Missing records keep the batch owed for a few attempts, and a cloud that
+    /// catches up leaves no trace.
     #[tokio::test]
-    async fn missing_records_keep_the_batch_owed() {
+    async fn missing_records_keep_the_batch_owed_until_they_are_stored() {
+        let cloud = MockCloud::start(&[routes::INGEST]).await;
+        let state = linked_state_with_one_event(&cloud).await;
+        let key = DeviceKey::generate();
+        let tries = cloud::GAP_ATTEMPTS as usize - 1;
+        for _ in 0..tries {
+            cloud.push(routes::INGEST, MockResp::ok(ONE_MISSING));
+            let err = flush(&state, &key, &state.http).await.unwrap_err();
+            assert_eq!(err.kind(), "records_missing");
+        }
+        assert_nothing_lost(&state).await;
+        let sent = cloud.requests(routes::INGEST);
+        assert!(sent
+            .windows(2)
+            .all(|w| batch_id_of(&w[0]) == batch_id_of(&w[1])));
+        syncs_once(&state, &cloud, tries).await;
+        assert!(gaps::load(&state.store).await.is_empty());
+    }
+
+    const ONE_MISSING: &str = r#"{"batchId":"$BATCH","recordsMissing":1}"#;
+    use dira_core::sync::gaps;
+
+    /// One record the cloud can never store must not hold back what comes after
+    /// it, and must not be forgotten either.
+    #[tokio::test]
+    async fn a_poisoned_record_blocks_nothing_and_is_kept() {
+        let cloud = MockCloud::start(&[routes::INGEST]).await;
+        let state = linked_state_with_one_event(&cloud).await;
+        let key = DeviceKey::generate();
+        for n in 1..cloud::GAP_ATTEMPTS {
+            cloud.push(routes::INGEST, MockResp::ok(ONE_MISSING));
+            // New activity joins the window: another batch id, the same place.
+            state
+                .store
+                .append(&test_event(
+                    &format!("s{n}"),
+                    time::OffsetDateTime::now_utc(),
+                ))
+                .await
+                .unwrap();
+            flush(&state, &key, &state.http).await.unwrap_err();
+        }
+        cloud.push(routes::INGEST, MockResp::ok(ONE_MISSING));
+        flush(&state, &key, &state.http).await.expect("moves on");
+        let noted = gaps::load(&state.store).await;
+        assert_eq!(noted.len(), 1);
+        assert_eq!(
+            (noted[0].stream.as_str(), noted[0].records_missing),
+            ("events", 1)
+        );
+        let last = state.store.max_event_id().await.unwrap();
+        assert_eq!(state.store.meta_get(META_SYNC_CURSOR).await.unwrap(), last);
+        assert!(crate::quarantine::entries(&state.store).await.is_empty());
+
+        // The next batch goes through, chained to the incomplete one.
+        let before = cloud.requests(routes::INGEST).len();
+        state
+            .store
+            .append(&test_event("later", time::OffsetDateTime::now_utc()))
+            .await
+            .unwrap();
+        flush(&state, &key, &state.http).await.unwrap();
+        let sent = cloud.requests(routes::INGEST);
+        assert!(sent[before].contains("\"intervals\""));
+        assert_eq!(payload_of(&sent[before])["seq"], 1);
+        assert_eq!(gaps::load(&state.store).await.len(), 1, "still shown");
+
+        // The raw events outlive compaction, so a resync can send them.
+        let floor = gaps::compaction_floor(&state.store).await.unwrap();
+        assert!(floor <= time::OffsetDateTime::now_utc());
+        let status = crate::control::dispatch(&state, dira_core::protocol::Request::Status).await;
+        let dira_core::protocol::Response::Status(status) = status else {
+            panic!("{status:?}");
+        };
+        assert_eq!(status.sync_health.unwrap().records_missing, 1);
+        let before = cloud.requests(routes::INGEST).len();
+        crate::control::dispatch(
+            &state,
+            dira_core::protocol::Request::ResyncCursor { from: None },
+        )
+        .await;
+        assert!(gaps::load(&state.store).await.is_empty());
+        flush(&state, &key, &state.http).await.unwrap();
+        let sent = cloud.requests(routes::INGEST);
+        let first = |b: &String| payload_of(b)["intervals"][0]["startedAt"].clone();
+        assert!(first(&sent[0]).is_string());
+        assert_eq!(first(&sent[before]), first(&sent[0]), "from the start");
+    }
+
+    /// The lineage re-send starts from its first batch on every retry. Two bad
+    /// batches in it must not restart each other's count.
+    #[tokio::test]
+    async fn two_poisoned_places_in_one_stream_both_end() {
+        let cloud = MockCloud::start(&[routes::INGEST]).await;
+        let state = linked_state_with_one_event(&cloud).await;
+        let ack = |missing| SyncAck {
+            batch_id: "b".into(),
+            records_missing: missing,
+            ..Default::default()
+        };
+        let send = |position: &str, missing| {
+            let about = cloud::Sent {
+                stream: "lineage",
+                position: position.into(),
+                since: None,
+            };
+            let (state, ack) = (&state, ack(missing));
+            async move { cloud::settle(state, about, &ack).await }
+        };
+        let mut runs = 0;
+        loop {
+            runs += 1;
+            assert!(runs < 20, "never ends");
+            // a: bad, b: fine, c: bad.
+            if send("a", 1).await.is_err() {
+                continue;
+            }
+            send("b", 0).await.unwrap();
+            if send("c", 2).await.is_ok() {
+                break;
+            }
+        }
+        assert_eq!(gaps::load(&state.store).await.len(), 2);
+        send("a", 0).await.unwrap();
+        let left = gaps::load(&state.store).await;
+        assert_eq!(left.len(), 1, "stored after all");
+        assert_eq!(left[0].records_missing, 2);
+    }
+
+    /// Revoking a runner token stops the runner. Its batches are not at fault.
+    #[tokio::test]
+    async fn a_revoked_runner_stops_and_loses_nothing() {
         let cloud = MockCloud::start(&[routes::INGEST]).await;
         let state = linked_state_with_one_event(&cloud).await;
         for _ in 0..crate::quarantine::THRESHOLD + 2 {
             cloud.push(
                 routes::INGEST,
-                MockResp::ok(r#"{"batchId":"$BATCH","recordsMissing":1}"#),
+                MockResp::status(403, r#"{"error":"runner_revoked"}"#),
             );
         }
-        keep_failing(&state, "records_missing").await;
-        let sent = cloud.requests(routes::INGEST);
-        assert!(sent
-            .windows(2)
-            .all(|w| batch_id_of(&w[0]) == batch_id_of(&w[1])));
-        syncs_once(&state, &cloud, sent.len()).await;
+        keep_failing(&state, "runner_revoked").await;
     }
 
     /// The device's own cloud judged the batch, five times: step past it.

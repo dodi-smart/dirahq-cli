@@ -745,6 +745,10 @@ pub struct SyncHealthView {
     /// As `DaemonInfo`'s field of the same name.
     #[serde(default)]
     pub device_key_waiting_since: Option<String>,
+    /// Records the cloud could not store although they were sent repeatedly.
+    /// Sync went on; a full resync sends them again.
+    #[serde(default)]
+    pub records_missing: u64,
     /// RFC 3339 timestamp of the most recent flush attempt, or `None` before
     /// the first one.
     pub last_attempt_at: Option<String>,
@@ -1451,6 +1455,7 @@ mod tests {
             }),
             sync_health: Some(SyncHealthView {
                 device_key_waiting_since: None,
+                records_missing: 0,
                 last_attempt_at: Some("2026-07-09T10:00:00Z".into()),
                 last_success_at: Some("2026-07-09T09:55:00Z".into()),
                 last_error_kind: None,

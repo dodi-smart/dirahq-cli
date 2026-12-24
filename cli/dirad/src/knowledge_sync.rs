@@ -445,6 +445,16 @@ async fn post_chunks(
 ) -> Result<Outcome, KError> {
     let url = link.url(routes::KNOWLEDGE);
     for chunk in chunks {
+        let mut position = String::new();
+        for key in [
+            META_KNOWLEDGE_DECISION_CURSOR,
+            META_KNOWLEDGE_SPEC_CURSOR,
+            META_KNOWLEDGE_TRAILER_CURSOR,
+            META_KNOWLEDGE_GUARD_CURSOR,
+        ] {
+            let at = state.store.meta_get(key).await;
+            position += &format!("{}/", at.ok().flatten().unwrap_or_default());
+        }
         let sig = device_key
             .sign_payload(SigningPurpose::Knowledge, &chunk.batch)
             .map_err(|e| fatal(format!("sign: {e}")))?;
@@ -487,7 +497,12 @@ async fn post_chunks(
                 return Ok(Outcome::Synced);
             }
         }
-        cloud::all_stored(&ack)?;
+        let sent = cloud::Sent {
+            stream: "knowledge",
+            position,
+            since: None,
+        };
+        cloud::settle(state, sent, &ack).await?;
         if let Some(id) = &chunk.cursor_guard_id {
             meta_put(state, META_KNOWLEDGE_GUARD_CURSOR, id).await?;
         }

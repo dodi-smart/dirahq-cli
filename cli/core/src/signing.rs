@@ -121,6 +121,13 @@ impl DeviceKey {
         hex::encode(Sha256::digest(self.public_bytes()))
     }
 
+    /// The part of [`Self::fingerprint`] people compare: its first 16 digits, in
+    /// two groups, as the approval page shows them.
+    pub fn short_fingerprint(&self) -> String {
+        let full = self.fingerprint();
+        format!("{} {}", &full[..8], &full[8..16])
+    }
+
     /// Sign a payload over its canonical-JSON encoding; returns a base64
     /// signature valid for `purpose` only.
     pub fn sign_payload<T: Serialize>(

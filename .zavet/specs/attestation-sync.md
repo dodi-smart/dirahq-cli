@@ -41,7 +41,12 @@ single flush window (issue #40).
   | 404, 410, or a meta that is not one | `cloud_missing` | pause on the backoff ladder |
   | another generation | `wrong_generation` | pause; every tick reads the meta again |
   | a 2xx without a `SyncAck` for this batch | `transient` | the batch stays owed |
-  | `recordsMissing` above 0 | `records_missing` | the batch stays owed |
+  | `recordsMissing` above 0 | `records_missing` | sent again, five times in all; then the gap is noted and sync goes on |
+  | 403 `runner_revoked` | `runner_revoked` | stop until `dira device link` |
+
+  A noted gap (`sync_gaps`, DIRASH-0079) keeps the events behind it from being
+  compacted, shows in `dira status` and `dira doctor`, and closes when the cloud
+  stores the batch or on a full `dira device resync`.
 
   Nothing is lost in any of them. Linking to another generation blanks every
   cursor and starts a new chain epoch (`identity::bind_device`).

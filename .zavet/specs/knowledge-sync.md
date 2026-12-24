@@ -113,6 +113,9 @@ code rather than recorded as it was built.
 
 ## Interfaces & data
 
+- A batch the cloud could not store in full is sent five times, then its cursors
+  move and the gap is noted (DIRASH-0079). A full `dira device resync` also
+  rewinds the knowledge cursors, so it sends the missing items again.
 - Four cursors, in `meta`, because the four tables move differently:
 
   | key | tracks | why this shape |

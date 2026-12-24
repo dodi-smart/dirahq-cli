@@ -162,6 +162,8 @@ the interactive user entirely. That was a silent, total capture outage.
 
 ## Invariants
 
+- A full `resync` forgets every acknowledgement: events, artifacts, tokens,
+  meetings, knowledge and noted gaps (DIRASH-0079).
 - `resync --from <id>` rewinds ONLY the event cursor; the artifact and token
   rowid cursors deliberately stay put (D-0018/D-0020), and the response says so.
   A rewind that under-reports what it moved is the same class of defect as one

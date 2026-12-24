@@ -82,6 +82,7 @@ or yields (see Behavior below).
   (`sync_quarantine`).
   - Spooled hooks with no daemon running: fail, remedy `dira daemon start`.
   - Quarantined chunks: warn, remedy `dira device resync`.
+  - Records the cloud could not store (`sync_gaps`, DIRASH-0079): the same.
   - Spooled hooks while the daemon replays them: warn.
   - `hook.breadcrumb` now says the failed hooks are kept in the spool, not lost.
 
@@ -90,7 +91,7 @@ or yields (see Behavior below).
   keychain. `sync.health` also warns when rows wait and the last sync attempt is
   15 minutes old, because a success recorded before dirad got stuck looks healthy.
 - `sync.health` says in words why sync is paused: no 1.x cloud at the address,
-  another cloud than the linked one, or no device key.
+  another cloud than the linked one, a revoked runner token, or no device key.
 
 - Checks run in cause-first order: daemon reachability, then the daemon's own
   self-report, then the store, then hook wiring, then the cloud. A user reading

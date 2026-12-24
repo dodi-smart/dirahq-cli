@@ -33,6 +33,7 @@ macro_rules! human_signal_kinds {
 }
 use human_signal_kinds;
 
+mod analytics;
 mod compat;
 mod history;
 mod meetings;
@@ -694,6 +695,7 @@ impl Store {
         // per day. A wipe starts the chain over (see below), so the day
         // rollups start over with it.
         for sql in [
+            "DELETE FROM analytics_queue",
             "DELETE FROM human_signals",
             "DELETE FROM session_history",
             "DELETE FROM otel_api_requests",

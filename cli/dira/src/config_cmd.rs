@@ -146,6 +146,11 @@ const KNOBS: &[Knob] = &[
         help: "apply updates in the background (dirad schedules them): on, off",
     },
     Knob {
+        key: "analytics.enabled",
+        kind: Kind::Enum(&["on", "off"]),
+        help: "anonymous product analytics (docs/TELEMETRY.md): on, off",
+    },
+    Knob {
         key: "update.channel",
         kind: Kind::Enum(&["stable", "prerelease"]),
         help: "release channel updates follow: stable, prerelease",
@@ -240,7 +245,7 @@ fn render_json_scalar(v: &serde_json::Value) -> String {
 /// "on"/"off" like the enum knobs do, so `get` echoes the same words rather
 /// than leaking the wire representation.
 fn render_scalar(key: &str, v: &serde_json::Value) -> String {
-    if key == "update.check" || key == "update.auto" {
+    if matches!(key, "update.check" | "update.auto" | "analytics.enabled") {
         if let Some(b) = v.as_bool() {
             return if b { "on" } else { "off" }.to_string();
         }
@@ -384,11 +389,13 @@ fn parse_and_validate(config: &Config, knob: &Knob, raw: &str) -> Result<toml_ed
         // knobs) onto the real `bool` `Config.update.check` field — a real
         // TOML boolean, not the string "on"/"off", since that's what
         // `UpdateKnobs` deserializes.
-        "update.check" | "update.auto" => match raw.trim().to_ascii_lowercase().as_str() {
-            "on" => Ok(value(true)),
-            "off" => Ok(value(false)),
-            _ => bail!("{} must be one of: on, off (got `{raw}`)", knob.key),
-        },
+        "update.check" | "update.auto" | "analytics.enabled" => {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "on" => Ok(value(true)),
+                "off" => Ok(value(false)),
+                _ => bail!("{} must be one of: on, off (got `{raw}`)", knob.key),
+            }
+        }
         key => match knob.kind {
             Kind::U64 => {
                 let n: u64 = raw

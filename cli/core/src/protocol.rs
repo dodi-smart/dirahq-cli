@@ -71,6 +71,14 @@ pub enum Request {
     Nuke,
     /// Build + runtime info for the running daemon (`dira version`).
     DaemonInfo,
+    /// Count one command for the anonymous analytics. Sent only once the person
+    /// was told, and only when nothing opts out (DIRASH-0097).
+    Analytics {
+        event: dira_contract::analytics::AnalyticsKind,
+    },
+    /// Something in the client's environment opts out of analytics: delete what
+    /// is queued.
+    AnalyticsForget,
     /// Manual escape hatch (`dira device resync`): rewind the sync cursor so the
     /// daemon re-sends events to the cloud, then trigger a flush. `from = None`
     /// rewinds to the beginning (full re-send); `Some(id)` rewinds to that event

@@ -28,13 +28,13 @@ verified: false
 ## Why
 
 The two sources disagree for good reasons, and a bare difference looks like a bug. In real 2.1.357
-sessions the token counts were identical for every request, and the whole cost gap was one thing:
-cache writes kept for an hour, which cost twice the input price, where dira's table has the
-five-minute rate.
+sessions the token counts were identical for every request. The cost was not, and the reason named
+was one-hour cache writes, which dira priced at the five-minute rate. DIRASH-0087 fixed that at the
+source, and the same sessions now agree on cost too.
 
 This also settles the question the receiver was built to answer. Telemetry is good enough to use:
-its counts match the transcripts, and its costs are better than dira's estimate. Using it for the
-synced figures needs a contract change and its own decision.
+its counts and costs match what dira works out itself. Using it for the synced figures needs a
+contract change and its own decision.
 
 ## Rejected
 

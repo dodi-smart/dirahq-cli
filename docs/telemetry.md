@@ -48,8 +48,8 @@ dira otel compare --week
 dira otel compare --session <id>
 ```
 
-This shows tokens and cost from both sources and why they differ. A common reason: dira prices
-cache writes at the five-minute rate, and Claude Code often keeps them for an hour, which costs more.
+This shows tokens and cost from both sources, and a reason for each difference: requests that failed,
+requests Claude Code makes for itself, sessions without telemetry, or a price dira does not know.
 
 ## Forward it to your own collector
 

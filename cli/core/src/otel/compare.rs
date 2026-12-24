@@ -4,7 +4,7 @@
 //! difference is split into named reasons, and the reasons always add up to it.
 
 use super::reduce::{ApiRequest, Outcome, Source};
-use crate::tokens::{pricing_family, pricing_for, TokenTurn};
+use crate::tokens::{pricing_family, TokenTurn};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use time::OffsetDateTime;
@@ -65,7 +65,8 @@ pub enum Reason {
     LoggedAgain,
     /// The two sources give different token counts for one request.
     CountsDiffer,
-    /// Cache writes kept for an hour cost more than the five-minute rate dira estimates with.
+    /// The two sources agree on how much was cached and not on how much of it
+    /// for an hour, which costs more.
     OneHourCache,
     /// Fast mode has its own price.
     FastMode,
@@ -116,21 +117,18 @@ fn tokens(c: [i64; 4]) -> i64 {
     c.iter().sum()
 }
 
-/// dira's own estimate for these counts.
-fn estimate(model: &str, c: [i64; 4]) -> f64 {
-    let p = pricing_for(model);
-    (c[0] as f64 * p.input
-        + c[1] as f64 * p.output
-        + c[2] as f64 * p.cache_read
-        + c[3] as f64 * p.cache_write)
-        / 1e6
-}
-
-/// What an hour of caching costs beyond the five-minute rate: Anthropic charges
-/// twice the input price for it.
-fn one_hour_extra(model: &str, r: &ApiRequest) -> f64 {
-    let p = pricing_for(model);
-    r.cache_create_1h.unwrap_or(0) as f64 * (2.0 * p.input - p.cache_write).max(0.0) / 1e6
+/// The transcript's request with telemetry's counts in place of its own, to be
+/// priced by the same code.
+fn recounted(turn: &TokenTurn, r: &ApiRequest) -> TokenTurn {
+    let n = |v: Option<i64>| v.unwrap_or(0).max(0) as u64;
+    TokenTurn {
+        input: n(r.input),
+        output: n(r.output),
+        cache_read: n(r.cache_read),
+        cache_create: n(r.cache_create),
+        cache_create_1h: n(r.cache_create_1h),
+        ..turn.clone()
+    }
 }
 
 pub fn compare(input: &Input) -> Comparison {
@@ -187,24 +185,21 @@ pub fn compare(input: &Input) -> Comparison {
 
         out.matched += 1;
         let ours = counts(main);
-        let mut priced = t.est_cost_usd;
-        if ours == theirs {
-            out.identical += 1;
-        } else {
-            let extra = estimate(&turn.model, ours) - estimate(&turn.model, theirs);
+        let recounted = recounted(turn, main);
+        let extra = recounted.est_cost_usd() - turn.est_cost_usd();
+        let priced = t.est_cost_usd + extra;
+        if ours != theirs {
             explain(Reason::CountsDiffer, tokens(ours) - tokens(theirs), extra);
-            priced += extra;
+        } else {
+            out.identical += 1;
+            if recounted.cache_create_1h != turn.cache_create_1h {
+                explain(Reason::OneHourCache, 0, extra);
+            }
         }
         let Some(cost) = main.cost_usd else {
             explain(Reason::NoCost, 0, -priced);
             continue;
         };
-        let hour = one_hour_extra(&turn.model, main);
-        // An unpriced model's stand-in prices say nothing about its cache rate.
-        if hour > 0.0 && !main.fast && pricing_family(&turn.model).is_some() {
-            explain(Reason::OneHourCache, 0, hour);
-            priced += hour;
-        }
         let rest = cost - priced;
         let reason = match () {
             () if rest == 0.0 => continue,
@@ -280,7 +275,7 @@ mod tests {
             output: 77,
             cache_read: 13_891,
             cache_create: 11_723,
-            cache_create_1h: 0,
+            cache_create_1h: 11_723,
             cwd: None,
         };
         TranscriptRequest {
@@ -303,16 +298,27 @@ mod tests {
         c.reasons.iter().map(|e| e.reason).collect()
     }
 
-    /// The numbers of a real 2.1.357 request: the whole cost gap is the
-    /// one-hour cache price.
+    /// The numbers of a real 2.1.357 request: dira's estimate is Claude Code's
+    /// own figure, so there is nothing to explain.
     #[test]
-    fn a_real_request_differs_only_by_the_one_hour_cache_price() {
+    fn a_real_request_agrees_on_tokens_and_cost() {
         let c = compare(&input(vec![event("r1", 1)], vec![line(Some("r1"), 1)]));
         assert_eq!((c.matched, c.identical), (1, 1));
         assert_eq!(c.telemetry.tokens, c.transcript.tokens);
+        assert!((c.telemetry.cost_usd - c.transcript.cost_usd).abs() < 1e-9);
+        assert_eq!(c.reasons, []);
+    }
+
+    #[test]
+    fn a_transcript_that_does_not_mark_one_hour_writes_is_explained() {
+        let mut l = line(Some("r1"), 1);
+        l.turn.cache_create_1h = 0;
+        l.est_cost_usd = l.turn.est_cost_usd();
+        let c = compare(&input(vec![event("r1", 1)], vec![l]));
+        assert_eq!(c.identical, 1);
         assert_eq!(reasons(&c), [Reason::OneHourCache]);
         let gap = c.telemetry.cost_usd - c.transcript.cost_usd;
-        assert!((c.reasons[0].amount.cost_usd - gap).abs() < 1e-9);
+        assert!(gap > 0.0 && (c.reasons[0].amount.cost_usd - gap).abs() < 1e-9);
     }
 
     #[test]

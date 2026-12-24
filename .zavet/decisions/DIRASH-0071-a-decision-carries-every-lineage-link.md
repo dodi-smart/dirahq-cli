@@ -1,7 +1,8 @@
 ---
 id: DIRASH-0071
 title: A decision carries every lineage link it declares, on the wire too
-status: active
+status: superseded
+superseded-by: DIRASH-0076
 guards:
   - cli/core/migrations/0012_zavet_links.sql
   - cli/core/testdata/zavet-dialect/expected/decision-links.tsv

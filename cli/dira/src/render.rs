@@ -2205,7 +2205,10 @@ pub fn print_status(s: &StatusView, detailed: bool) {
     // nothing extra. Omitted entirely for an older daemon (`sync_health:
     // None`, skew-safe).
     if let Some(h) = &s.sync_health {
-        if let Some(line) = sync_health_line(h) {
+        for line in sync_health_line(h)
+            .into_iter()
+            .chain(gaps_line(h.records_missing))
+        {
             println!("\n{}", theme::paint(&line, Role::Negative));
         }
     }
@@ -2265,6 +2268,16 @@ fn sync_health_line(h: &dira_core::protocol::SyncHealthView) -> Option<String> {
     )
 }
 
+/// What to say about records the cloud never managed to store, or `None`.
+pub(crate) fn gaps_line(records_missing: u64) -> Option<String> {
+    (records_missing > 0).then(|| {
+        format!(
+            "sync: the cloud could not store {records_missing} record(s). They are still on this \
+             device, and newer ones go through. `dira device resync` sends everything again"
+        )
+    })
+}
+
 /// What to say while dirad waits for the OS keychain (issue #270): since when,
 /// what to click, and that it costs nothing to be late.
 pub(crate) fn waiting_for_key(since: Option<&str>) -> String {
@@ -2319,6 +2332,13 @@ pub(crate) fn health_line(
             return Some(
                 "sync: paused, nothing at the cloud address answers as a dira 1.x cloud. Nothing \
                  is lost, and sync resumes by itself when it is back"
+                    .into(),
+            )
+        }
+        Some("runner_revoked") => {
+            return Some(
+                "sync: paused, the runner token this device was linked with was revoked. Nothing \
+                 is lost. Run `dira device link` with a valid token"
                     .into(),
             )
         }
@@ -3114,6 +3134,7 @@ mod tests {
     fn sync_health(kind: Option<&str>, consecutive_failures: u32) -> SyncHealthView {
         SyncHealthView {
             device_key_waiting_since: None,
+            records_missing: 0,
             last_attempt_at: Some("2026-07-09T10:00:00Z".into()),
             last_error_kind: kind.map(str::to_string),
             consecutive_failures,
@@ -3139,6 +3160,7 @@ mod tests {
         for (kind, says) in [
             ("cloud_missing", "resumes by itself"),
             ("wrong_generation", "dira device link"),
+            ("runner_revoked", "valid token"),
             ("waiting_for_key", "waiting for the device key"),
             ("key_unreadable", "allow dirad"),
         ] {

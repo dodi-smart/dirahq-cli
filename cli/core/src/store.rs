@@ -752,6 +752,7 @@ impl Store {
             crate::sync::META_TOKEN_CURSOR,
             crate::sync::META_LAST_EPOCH,
             crate::sync::META_CLOUD_WATERMARK,
+            crate::sync::gaps::META_SYNC_GAPS,
             crate::sync::knowledge::META_KNOWLEDGE_DECISION_CURSOR,
             crate::sync::knowledge::META_KNOWLEDGE_SPEC_CURSOR,
             crate::sync::knowledge::META_KNOWLEDGE_TRAILER_CURSOR,

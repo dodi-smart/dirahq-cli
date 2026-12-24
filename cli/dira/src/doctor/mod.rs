@@ -228,6 +228,8 @@ pub(crate) struct Facts {
     pub spooled: usize,
     /// Ingest chunks the cloud kept rejecting and the daemon stepped past.
     pub quarantined: usize,
+    /// Records the cloud took and could not store (`sync::gaps`).
+    pub records_missing: u64,
 }
 
 /// Everything the three `update.*` checks judge, gathered up front like the rest.
@@ -304,6 +306,14 @@ async fn gather(config: &Config, args: &Args) -> Facts {
             .flatten()
             .and_then(|v| serde_json::from_str::<Vec<serde_json::Value>>(&v).ok())
             .map_or(0, |l| l.len()),
+        Err(_) => 0,
+    };
+    let records_missing = match &store {
+        Ok(s) => dira_core::sync::gaps::load(s)
+            .await
+            .iter()
+            .map(|g| g.records_missing)
+            .sum(),
         Err(_) => 0,
     };
     let (store_write, device) = match &store {
@@ -438,6 +448,7 @@ async fn gather(config: &Config, args: &Args) -> Facts {
         device,
         spooled: dira_sources::spool::list(&dira_sources::spool::dir_for(&config.db_path)).len(),
         quarantined,
+        records_missing,
     }
 }
 
@@ -534,6 +545,7 @@ pub(crate) fn run_checks(f: &Facts, args: &Args) -> Vec<Check> {
     push(checks::capture_backlog(
         f.spooled,
         f.quarantined,
+        f.records_missing,
         f.daemon.info.is_some(),
     ));
     push(checks::project_resolves(f));

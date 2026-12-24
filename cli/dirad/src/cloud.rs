@@ -38,6 +38,8 @@ pub(crate) enum SyncError {
     RecordsMissing(u64),
     /// 401 `unknown_device`: the device needs a new link.
     ReLinkRequired,
+    /// 403 `runner_revoked`: the token this device was linked with was revoked.
+    RunnerRevoked,
     /// 401 `bad_signature`: the key we signed with is not the registered one
     /// (typically an interrupted rotation). Identical bytes cannot succeed.
     SignatureRejected(String),
@@ -62,6 +64,7 @@ impl SyncError {
             Self::WrongGeneration(_) => "wrong_generation",
             Self::RecordsMissing(_) => "records_missing",
             Self::ReLinkRequired => "unknown_device",
+            Self::RunnerRevoked => "runner_revoked",
             Self::SignatureRejected(_) => "signature_rejected",
             Self::SchemaSkew(_) => "schema_skew",
             Self::PayloadTooLarge(_) => "payload_too_large",
@@ -87,6 +90,7 @@ impl std::fmt::Display for SyncError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ReLinkRequired => write!(f, "unknown_device"),
+            Self::RunnerRevoked => write!(f, "the runner token was revoked"),
             Self::RecordsMissing(n) => write!(f, "the cloud could not store {n} record(s)"),
             Self::Transient { message: m, .. }
             | Self::CloudMissing(m)
@@ -277,6 +281,7 @@ pub(crate) async fn refusal_with_code(gate: &Gate, resp: reqwest::Response) -> (
         (404 | 410, _) => SyncError::CloudMissing(said()),
         (_, error_codes::WRONG_GENERATION) => SyncError::WrongGeneration(said()),
         (_, error_codes::UNKNOWN_DEVICE) => SyncError::ReLinkRequired,
+        (_, error_codes::RUNNER_REVOKED) => SyncError::RunnerRevoked,
         (_, error_codes::BAD_SIGNATURE) => SyncError::SignatureRejected(said()),
         (_, error_codes::UNSUPPORTED_SCHEMA_VERSION) => SyncError::SchemaSkew(said()),
         (413, _) => SyncError::PayloadTooLarge(said()),
@@ -293,7 +298,7 @@ pub(crate) async fn refusal_with_code(gate: &Gate, resp: reqwest::Response) -> (
 /// Read a 2xx answer as the acknowledgement of `batch_id`. An answer that is
 /// not one acknowledges nothing.
 ///
-/// `recordsMissing` is the caller's to act on, with [`all_stored`], after it
+/// `recordsMissing` is the caller's to act on, with [`settle`], after it
 /// has looked at the data epoch.
 pub(crate) async fn ack(
     gate: &Gate,
@@ -316,12 +321,82 @@ pub(crate) async fn ack(
     })
 }
 
-/// `Err` when the cloud says part of the batch is still missing.
-pub(crate) fn all_stored(ack: &SyncAck) -> Result<(), SyncError> {
-    match ack.records_missing {
-        0 => Ok(()),
-        n => Err(SyncError::RecordsMissing(n)),
+/// How often a batch goes out before the daemon accepts that some of its records
+/// stay missing. With the usual backoff that takes about half a minute.
+pub(crate) const GAP_ATTEMPTS: u32 = 5;
+
+/// What an acknowledgement is about, for [`settle`].
+pub(crate) struct Sent<'a> {
+    pub stream: &'a str,
+    /// Where in the stream the batch starts. Not the batch id: that changes when
+    /// new activity joins a retried window, and the attempts must still add up.
+    pub position: String,
+    /// The oldest event in the batch.
+    pub since: Option<time::OffsetDateTime>,
+}
+
+/// Decide whether an acknowledged batch is done with.
+///
+/// `Err` while records are missing and it is worth sending again. After
+/// [`GAP_ATTEMPTS`] the gap is written down and the answer is `Ok`: the caller
+/// moves on, so one record the cloud cannot store never blocks the rest.
+///
+/// Some streams start over on a retry and send acknowledged batches again. So a
+/// success ends only its own count, and a place with a known gap is not counted
+/// again. Otherwise two such batches would restart each other for ever.
+pub(crate) async fn settle(
+    state: &AppState,
+    sent: Sent<'_>,
+    ack: &SyncAck,
+) -> Result<(), SyncError> {
+    use dira_core::sync::gaps::{self, Gap};
+    let db = |e| SyncError::Fatal(format!("record an incomplete batch: {e}"));
+    let key = format!("sync_gap_attempts:{}", sent.stream);
+    let before = state.store.meta_get(&key).await.map_err(db)?;
+    let attempts: Option<u32> = before.as_deref().and_then(|s| {
+        let (count, position) = s.split_once(' ')?;
+        (position == sent.position)
+            .then(|| count.parse().ok())
+            .flatten()
+    });
+    if ack.records_missing == 0 {
+        if attempts.is_some() {
+            state.store.meta_set(&key, "").await.map_err(db)?;
+        }
+        return gaps::close(&state.store, sent.stream, &sent.position)
+            .await
+            .map_err(db);
     }
+    let count = attempts.unwrap_or(0) + 1;
+    if count < GAP_ATTEMPTS && !gaps::noted(&state.store, sent.stream, &sent.position).await {
+        let value = format!("{count} {}", sent.position);
+        state.store.meta_set(&key, &value).await.map_err(db)?;
+        return Err(SyncError::RecordsMissing(ack.records_missing));
+    }
+    gaps::note(
+        &state.store,
+        Gap {
+            at: crate::heartbeat::fmt_rfc3339(time::OffsetDateTime::now_utc()),
+            stream: sent.stream.to_string(),
+            position: sent.position,
+            batch_id: ack.batch_id.clone(),
+            records_missing: ack.records_missing,
+            since: sent.since.map(crate::heartbeat::fmt_rfc3339),
+        },
+    )
+    .await
+    .map_err(db)?;
+    if attempts.is_some() {
+        state.store.meta_set(&key, "").await.map_err(db)?;
+    }
+    tracing::warn!(
+        stream = sent.stream,
+        batch_id = %ack.batch_id,
+        missing = ack.records_missing,
+        "sync: the cloud could not store every record of this batch. \
+         Moving on; `dira device resync` sends everything again"
+    );
+    Ok(())
 }
 
 /// Whether to set a batch aside after `err`: it was refused
@@ -362,6 +437,7 @@ mod tests {
             SyncError::WrongGeneration(s()),
             SyncError::RecordsMissing(1),
             SyncError::ReLinkRequired,
+            SyncError::RunnerRevoked,
             SyncError::SignatureRejected(s()),
             SyncError::SchemaSkew(s()),
             SyncError::Fatal(s()),

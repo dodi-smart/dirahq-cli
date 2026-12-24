@@ -637,9 +637,16 @@ pub(crate) fn breadcrumb(h: Option<&Health>) -> Check {
 /// warning. With no daemon it is capture that will not land until one starts,
 /// so a failure. Quarantined chunks were rejected by the cloud and skipped:
 /// their data is local only until a resync.
-pub(crate) fn capture_backlog(spooled: usize, quarantined: usize, daemon_up: bool) -> Check {
+pub(crate) fn capture_backlog(
+    spooled: usize,
+    quarantined: usize,
+    records_missing: u64,
+    daemon_up: bool,
+) -> Check {
     const ID: &str = "capture.backlog";
-    let detail = json!({ "spooled": spooled, "quarantined": quarantined });
+    let detail = json!({
+        "spooled": spooled, "quarantined": quarantined, "records_missing": records_missing,
+    });
     if spooled > 0 && !daemon_up {
         return Check::fail(
             ID,
@@ -655,6 +662,11 @@ pub(crate) fn capture_backlog(spooled: usize, quarantined: usize, daemon_up: boo
         )
         .remedy("dira device resync")
         .detail(detail);
+    }
+    if let Some(line) = crate::render::gaps_line(records_missing) {
+        return Check::warn(ID, line)
+            .remedy("dira device resync")
+            .detail(detail);
     }
     if spooled > 0 {
         return Check::warn(ID, format!("{spooled} spooled hook(s) are being replayed"))
@@ -752,6 +764,7 @@ pub(crate) fn sync_health(d: &DeviceProbe, now: time::OffsetDateTime) -> Check {
                 Some("unauthorized")
                 | Some("unknown_device")
                 | Some("device_unknown")
+                | Some("runner_revoked")
                 | Some("wrong_generation") => "dira device link",
                 Some("cloud_missing") => "dira config get cloud_url  (is it the right address?)",
                 Some("schema_skew") => "dira update",
@@ -1374,6 +1387,7 @@ pub(crate) mod tests {
             spec_sources: SpecSourceFacts::default(),
             spooled: 0,
             quarantined: 0,
+            records_missing: 0,
         }
     }
 
@@ -1393,10 +1407,10 @@ pub(crate) mod tests {
 
     #[test]
     fn capture_backlog_fails_only_when_nothing_will_replay_the_spool() {
-        assert_eq!(capture_backlog(0, 0, true).level, Level::Ok);
-        assert_eq!(capture_backlog(3, 0, true).level, Level::Warn);
-        assert_eq!(capture_backlog(3, 0, false).level, Level::Fail);
-        assert_eq!(capture_backlog(0, 2, true).level, Level::Warn);
+        assert_eq!(capture_backlog(0, 0, 0, true).level, Level::Ok);
+        assert_eq!(capture_backlog(3, 0, 0, true).level, Level::Warn);
+        assert_eq!(capture_backlog(3, 0, 0, false).level, Level::Fail);
+        assert_eq!(capture_backlog(0, 2, 0, true).level, Level::Warn);
     }
 
     fn facts_with_project(p: Result<String, dira_core::project::ProjectMiss>) -> Facts {
@@ -1921,6 +1935,14 @@ pub(crate) mod tests {
             sync_health(&device(false), time::OffsetDateTime::now_utc()).level,
             Level::Skip
         );
+    }
+
+    #[test]
+    fn records_the_cloud_never_stored_are_shown_with_the_way_out() {
+        let c = capture_backlog(0, 0, 3, true);
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.summary.contains("3 record(s)"), "{}", c.summary);
+        assert_eq!(c.remedy.as_deref(), Some("dira device resync"));
     }
 
     /// Issue #270: a success seven minutes old was reported as healthy while

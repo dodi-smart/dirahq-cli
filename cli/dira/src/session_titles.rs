@@ -35,6 +35,13 @@ pub fn cached_claude_titles() -> HashMap<String, String> {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct TitleFile {
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    name: Option<String>,
+}
+
 fn from_dir(dir: &std::path::Path) -> HashMap<String, String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return HashMap::new();
@@ -72,11 +79,4 @@ mod tests {
         assert_eq!(t["abc"], "Roll out jactionlint");
         assert!(from_dir(&dir.path().join("missing")).is_empty());
     }
-}
-
-#[derive(serde::Deserialize)]
-struct TitleFile {
-    #[serde(rename = "sessionId")]
-    session_id: Option<String>,
-    name: Option<String>,
 }

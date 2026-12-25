@@ -760,15 +760,23 @@ mod tests {
         // listening and reported the daemon "down" while it was healthy.
         let home = std::env::var("HOME").expect("HOME must be set to resolve project dirs");
         figment::Jail::expect_with(|jail| {
+            // TMPDIR is process-wide, so tests on other threads create their
+            // temp files in whatever this one sets. Both folders must exist,
+            // and must never be removed: the second one is left behind on
+            // purpose, under a fixed name so that runs do not pile up.
+            let tmp_a = std::env::temp_dir();
+            let tmp_b = tmp_a.join("dira-tmpdir-b");
+            std::fs::create_dir_all(&tmp_b).expect("create the second temp folder");
+
             // `clear_env` also drops XDG_RUNTIME_DIR, pinning this on the
             // per-user fallback branch on both macOS and Linux. HOME goes back
             // because `project_dirs()` needs it.
             jail.clear_env();
             jail.set_env("HOME", &home);
 
-            jail.set_env("TMPDIR", "/tmp/dira-tmpdir-a");
+            jail.set_env("TMPDIR", tmp_a.display());
             let a = Config::default().socket_path;
-            jail.set_env("TMPDIR", "/tmp/dira-tmpdir-b");
+            jail.set_env("TMPDIR", tmp_b.display());
             let b = Config::default().socket_path;
 
             assert_eq!(a, b, "the control socket path must not depend on $TMPDIR");

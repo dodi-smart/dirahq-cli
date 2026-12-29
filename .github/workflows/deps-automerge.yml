@@ -49,7 +49,10 @@ on:
 jobs:
   merge:
     uses: dodi-smart/.github/.github/workflows/deps-automerge.yml@v1
-    secrets: inherit
+    secrets:
+      GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+      CI_OTLP_KEY: ${{ secrets.CI_OTLP_KEY }}
     # The union of what the called workflow's jobs request. A caller has to grant
     # every one of them or the run fails at startup; add to this block when the
     # shared workflow adds a permission. The merge itself uses the org App token.

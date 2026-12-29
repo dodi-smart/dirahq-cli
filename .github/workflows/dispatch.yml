@@ -32,11 +32,13 @@ concurrency:
 jobs:
   dispatch:
     uses: dodi-smart/.github/.github/workflows/dispatch.yml@v1
-    # Only the org App: its label starts issue-implement, a GITHUB_TOKEN one
-    # would not.
+    # The org App, because its label starts issue-implement and a GITHUB_TOKEN
+    # one would not. CI_OTLP_KEY is optional: empty, the job does not log its API
+    # budget.
     secrets:
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+      CI_OTLP_KEY: ${{ secrets.CI_OTLP_KEY }}
     # The union of what the called workflow's job requests.
     permissions:
       issues: read

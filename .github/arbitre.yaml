@@ -22,10 +22,11 @@ rules:
 self-hosted-runner:
   labels: [light, large, gpu]
 
-# The org's caller templates pass `secrets: inherit` to the shared workflows,
-# which this org owns and reviews. Each entry matches one caller file and only
-# its calls into the shared workflows, so a new workflow that inherits, or a
-# caller that inherits into anything else, still fails.
+# The org's caller templates name each secret they pass. A caller from before
+# that, or one edited by hand, may still say `secrets: inherit` to a shared
+# workflow, which this org owns and reviews. Each entry matches one caller file
+# and only its calls into the shared workflows, so a new workflow that inherits,
+# or a caller that inherits into anything else, still fails.
 #
 # Ignores for this repo's own workflows go at the end of this list. Fleet sync
 # keeps them and re-renders everything else, so `ignores` stays the last key.

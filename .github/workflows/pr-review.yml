@@ -15,17 +15,20 @@ jobs:
       github.event.action != 'labeled' ||
       github.event.label.name == 'agent:review'
     uses: dodi-smart/.github/.github/workflows/pr-review.yml@v1
-    secrets: inherit
-    # The union of what the called workflow's jobs request. A caller has to grant
-    # every one of them or the run fails at startup; add to this block when the
-    # shared workflow adds a permission.
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
+      GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
+      AGENT_ENV_SECRET: ${{ secrets.AGENT_ENV_SECRET }}
+    # The union of what the called workflow's jobs request. A caller that grants
+    # less fails at startup, and one that grants more fails the online permission
+    # check; change this block when the shared workflow adds or drops a permission.
     permissions:
       contents: read
       pull-requests: write
       issues: read
       checks: read
       actions: read
-      id-token: write
     # The default `sensitive-paths` names concepts (credentials, money,
     # permissions, crypto, request boundaries, schema, CI/deploy) rather than one
     # stack's vocabulary. Override it when this repo has its own sensitive

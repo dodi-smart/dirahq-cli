@@ -15,7 +15,7 @@ bun = "latest"
 # Pinned here so Renovate bumps them; keep hk in step with the version named in
 # the `amends` and `import` lines of hk.pkl.
 "aqua:jdx/hk" = "2.18.0"
-"aqua:koalaman/shellcheck" = "0.11.0"
+"aqua:koalaman/shellcheck" = "0.12.0"
 "aqua:crate-ci/typos" = "1.53.0"
 "aqua:gitleaks/gitleaks" = "8.30.1"
 # Not in the aqua registry yet, so the github: backend, which Renovate also reads.

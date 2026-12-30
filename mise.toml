@@ -6,7 +6,7 @@
 # shared compile cache across this checkout and every worktree, and target/
 # becomes a managed link that is pruned when the worktree goes or ages out.
 rust = { version = "stable", mr_boxington = true }
-"mr-boxington" = "1.31.0"
+"mr-boxington" = "1.32.0"
 just = "latest"
 # The test runner. CI pins the same version in .github/scripts/nextest.sh and ci.yml.
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.154"
@@ -17,7 +17,7 @@ bun = "latest"
 # Pinned here so Renovate bumps them; keep hk in step with the version named in
 # the `amends` and `import` lines of hk.pkl.
 "aqua:jdx/hk" = "2.18.0"
-"aqua:koalaman/shellcheck" = "0.11.0"
+"aqua:koalaman/shellcheck" = "0.12.0"
 "aqua:crate-ci/typos" = "1.53.0"
 "aqua:gitleaks/gitleaks" = "8.30.1"
 # Not in the aqua registry yet, so the github: backend, which Renovate also reads.

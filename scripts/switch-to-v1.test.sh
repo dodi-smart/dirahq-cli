@@ -308,6 +308,14 @@ t_a_changed_hook_stops_it() {
   expect "does not say which version"
 }
 
+# Taking the hook out would take this line with it.
+t_a_line_added_to_a_codex_hook_stops_it() {
+  awk '{ print } /^\[\[hooks\.SessionStart\.hooks\]\]/ { print "timeout = 5" }' "$H/.codex/config.toml" >"$H/x" &&
+    mv "$H/x" "$H/.codex/config.toml"
+  refused --apply
+  expect "without touching other lines"
+}
+
 t_other_hooks_are_not_touched() {
   local mine='{"hooks":{"stop":[{"command":"/opt/mydira hook cursor"},{"command":"echo dira"}]}}'
   printf '%s' "$mine" >"$H/.cursor/hooks.json"

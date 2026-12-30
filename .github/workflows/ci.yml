@@ -130,7 +130,7 @@ jobs:
             exit 0
           fi
           pattern='^(cli|contract)/|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain|^\.github/workflows/ci\.yml$'
-          if printf '%s\n' "$files" | grep -Eq "$pattern"; then
+          if grep -Eq "$pattern" <<<"$files"; then
             echo "rust=true" >> "$GITHUB_OUTPUT"
             echo "Windows lane runs: this PR changes Rust or its build inputs."
           else

@@ -3,14 +3,15 @@
 # Opt-in: install it only in a repo the independent judge covers, and install
 # the `dodi-judge` App on the same repo. `agent:judge` on a PR
 # asks Grok Bot, acting as `dodi-judge[bot]`, for a verdict on the head commit;
-# the shared workflow turns its review into the `judge / verdict` status. No
-# gate reads that status yet. Without this caller the label does nothing.
+# the shared workflow turns its review into the `judge / verdict` status. The
+# merge gate needs that status for an agent PR that is not a Chore, and for a
+# change request. Without this caller the label does nothing.
 #
 # Each event below moves one request. A run decides once and exits:
 #   pull_request labeled           someone applied `agent:judge`: pending
 #   pull_request synchronize       the head moved under a request: pending again
 #   pull_request_review submitted  dodi-judge reviewed: the verdict
-#   schedule                       requests with no verdict before the timeout: error
+#   schedule                       every 2 hours, requests with no verdict before the timeout: error
 # The shared workflow's own `if:` drops every other case before a runner is
 # booked, so there is no pre-filter here.
 name: Judge
@@ -20,12 +21,14 @@ on:
   pull_request_review:
     types: [submitted]
   schedule:
-    - cron: '17,47 * * * *'
-# One request per PR at a time. Never cancelled: a cancelled verdict run would
-# leave the request pending until the sweep times it out. "-caller" keeps this
-# group apart from the shared workflow's own.
+    # Only ends requests nobody answered. A request ends 4 to 6 hours after it was made.
+    - cron: '17 */2 * * *'
+# Never cancelled: a cancelled verdict run would leave the request pending until the
+# sweep times it out. GitHub keeps one waiting run per group and drops the older, so
+# each review and each label waits in its own. "-caller" keeps this group apart from
+# the shared workflow's own.
 concurrency:
-  group: ${{ github.workflow }}-caller-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-caller-${{ github.event.pull_request.number || github.ref }}-${{ github.event.review.id || github.event.label.name || github.event.action }}
   cancel-in-progress: false
 jobs:
   judge:

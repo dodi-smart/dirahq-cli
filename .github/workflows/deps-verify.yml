@@ -49,7 +49,6 @@ jobs:
       contents: read
       pull-requests: write
       actions: write
-      id-token: write
     with:
       stack: rust
       # Cargo resolves dependencies on demand, nextest compiles every target,

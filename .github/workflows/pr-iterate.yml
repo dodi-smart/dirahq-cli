@@ -38,11 +38,13 @@ jobs:
     # Exactly the secrets the shared workflow declares, instead of
     # `secrets: inherit`. The fix round runs the repo's own checks; if those
     # need a repo secret, the shared workflow has to declare it first.
+    # CI_OTLP_KEY is optional: empty, the gate does not log its API budget.
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       GH_APP_CLIENT_ID: ${{ secrets.GH_APP_CLIENT_ID }}
       GH_APP_PRIVATE_KEY: ${{ secrets.GH_APP_PRIVATE_KEY }}
       AGENT_ENV_SECRET: ${{ secrets.AGENT_ENV_SECRET }}
+      CI_OTLP_KEY: ${{ secrets.CI_OTLP_KEY }}
     # The union of what the called workflow's jobs request. A caller has to grant
     # every one of them or the run fails at startup; add to this block when the
     # shared workflow adds a permission. Pushes, labels and the merge use the

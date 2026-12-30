@@ -1,10 +1,10 @@
 ---
 title: Orchestration sessions and runs
-version: 7
+version: 8
 origin: session
 verified: false
 confidence: high
-date: 2026-12-23
+date: 2026-12-31
 paths:
   - cli/core/src/orchestration.rs
   - cli/core/src/runs.rs
@@ -16,7 +16,7 @@ paths:
   - cli/dirad/src/state.rs
   - cli/dirad/src/control.rs
   - cli/dira/src/format.rs
-decisions: [D-0001, DIRASH-0027, DIRASH-0041, DIRASH-0042, DIRASH-0044, DIRASH-0082]
+decisions: [D-0001, DIRASH-0027, DIRASH-0082, DIRASH-0103]
 ---
 
 ## Overview
@@ -29,14 +29,14 @@ links their children, and shows the whole thing as one run.
 
 ## Behavior
 
-- A session is an orchestrator only when it coordinates (DIRASH-0044): it
+- A session is an orchestrator only when it coordinates (DIRASH-0103): it
   spawned a child, or it worked from a scratch workspace and resolved at least
   one repo. Either way it never resolved a repo from a cwd outside every
   scratch workspace. A clone inside the workspace (`scratch-…/repos/x`) does
   not cancel the role. A scratch session that spawns nothing and resolves no
   repo (a scheduled dashboard refresh) is ordinary: no role, no workspaceRef,
   no repos, and its repo-less time stays unresolved.
-- A session that spawns from its own repo is a spawner (DIRASH-0042). It keeps
+- A session that spawns from its own repo is a spawner (DIRASH-0103). It keeps
   its sticky project and `repoCanonical`, has no role, and lists the repos it
   touched in `repos`. It heads a run because its children name it as parent.
 - A spawned child often runs its first events in the parent's scratch dir, then
@@ -49,8 +49,10 @@ links their children, and shows the whole thing as one run.
   child that then resolves a repo in its own worktree flips it off for good. Any change
   to what the rollup would carry (role, parent, repos, workspace, repo) ships
   a partial rollup on the next flush (see attestation-sync), so the cloud's live view follows
-  the flip. That early partial is only safe from contract 1.7, where the
-  later rollup's absent `role` retracts the preamble's.
+  the flip. That early partial is safe because a later rollup's absent
+  `role` retracts the preamble's.
+- A new generation of these rules re-sends the final rollups of recently ended
+  sessions once (DIRASH-0103, see attestation-sync).
 - The writer resolves an event's repo from the cwd first. When the cwd names no
   repo, it uses the tool input's evidence: a `cd` chain, `git -C`, `gh -R`,
   `gh api repos/…`, or an `Edit`/`Write`/`Read` path. Evidence naming two
@@ -82,21 +84,21 @@ links their children, and shows the whole thing as one run.
 
 ## Interfaces & data
 
-- Events gain `host_session`, `workspace` (16-hex FNV-1a digest of the path
+- Events carry `host_session`, `workspace` (16-hex FNV-1a digest of the path
   below the scratch root), `spawned` and `parent_session`. Compaction keeps
   the evidence behind the orchestrator verdict in `session_history`, so a
   session is judged by its whole life (DIRASH-0082).
-- `SessionView` gains `orchestrator`, `parent_session` and `repos`, all
+- `SessionView` carries `orchestrator`, `parent_session` and `repos`, all
   defaulted so an older daemon degrades to the flat view.
 - `SessionView` also carries `branch` (the ended rollup's `SessionBranch`
   rule), `spec`, and `tokens { total, est_cost_usd }` — the session's
   `token_usage` inside the listed window (#171). All defaulted. This is local
   IPC (`sessions --json`, `status --json`), not the attestation contract.
 - `StatusView.run_children` is defaulted and omitted when empty.
-- Contract 1.6 `SessionRollup` gains `role`, `parentSession`, `repos` and
+- `SessionRollup` carries `role`, `parentSession`, `repos` (at most 32) and
   `workspaceRef`. See attestation-sync.
-- From contract 1.7, `role`, `repos` and `workspaceRef` are authoritative on
-  every rollup. An absent field retracts what an earlier rollup sent, so a
+- `role`, `repos` and `workspaceRef` are authoritative on every rollup. An absent field retracts
+  what an earlier rollup sent, so a
   child whose scratch preamble read as an orchestrator heals in the cloud.
 - A run's repos are every member's `project` plus `repos`. Only an
   orchestrator's repos can be `direct`.

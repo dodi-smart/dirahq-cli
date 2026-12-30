@@ -1,10 +1,10 @@
 ---
 title: Daemon startup and ingress lifecycle
-version: 8
+version: 9
 origin: session
 verified: false
 confidence: high
-date: 2026-12-23
+date: 2026-12-31
 paths:
   - cli/dirad/src/lib.rs
   - cli/dirad/src/control.rs
@@ -15,7 +15,7 @@ paths:
   - cli/core/src/instance.rs
   - cli/core/src/process.rs
   - cli/ipc/**
-decisions: [D-0008, D-0009, D-0010, D-0016, D-0019, DIRASH-0048, DIRASH-0072, DIRASH-0080]
+decisions: [D-0008, D-0009, D-0014, D-0016, D-0019, DIRASH-0048, DIRASH-0072, DIRASH-0080, DIRASH-0086]
 ---
 
 ## Overview
@@ -26,7 +26,7 @@ ordering is not incidental. It decides whether a failing daemon can still be
 diagnosed.
 
 The control channel is platform-split behind `dira-ipc`: a Unix domain socket
-on unix, a named pipe on windows (D-0010). Everything below about socket
+on unix, a named pipe on windows (D-0014). Everything below about socket
 files, `flock`, and stale-path reclaim is the unix arm; on windows the pipe's
 `first_pipe_instance` bind is atomically the single-instance guard, and no
 filesystem state exists to go stale.
@@ -51,9 +51,10 @@ the interactive user entirely. That was a silent, total capture outage.
   The log sink resolves through the same `project_dirs()` and windows nulls
   stdio, so a bail is invisible exactly where it would fire, and an exiting
   daemon respawn-loops (D-0009). Both fields are `#[serde(default)]` for skew.
-- `run()` loads config, then binds the control channel **before opening the
-  store**, then opens the store, builds state, and binds the loopback HTTP hook
-  ingress. Both binds precede hydration, so `Ping`/`Status` answer immediately
+- `run()` loads config, installs the signal handlers, then binds the control
+  channel **before opening the store**. Then it opens the store, builds state,
+  answers on the control channel, and binds the loopback HTTP hook ingress.
+  Both binds precede hydration, so `Ping`/`Status` answer immediately
   and a status during warm-up reports `hydrating: true`.
 - A dira 0.x store is refused before SQLite opens it, and never changed
   (DIRASH-0080). `dirad` then keeps the control channel but serves no store:
@@ -69,9 +70,9 @@ the interactive user entirely. That was a silent, total capture outage.
   makes the refusal the earliest, cheapest and only side-effect-free thing a
   duplicate hits, and satisfies D-0009's directive that any startup step
   that can fail must bind after the control socket.
-- Nothing accepts on the listener until `serve_control`; that gap already
-  existed (the HTTP bind and the hydrate spawn sit inside it) and is only
-  extended by the store open.
+- Nothing accepts on the listener until `serve_control`, which runs right after
+  the store is open and before the HTTP bind and the other setup. Hooks that
+  arrive during that setup are therefore answered instead of timing out.
 - `bind_control_socket` creates the parent directory, takes an exclusive
   non-blocking `flock(2)` on `<sock>.lock` (held for the daemon's lifetime via
   `SocketLock`), then probes an existing socket file by `connect`. A held lock
@@ -109,6 +110,9 @@ the interactive user entirely. That was a silent, total capture outage.
   service supervises only its own instance. A daemon
   on its own endpoint (`DIRA_SOCKET_PATH`) is never labelled as service-run,
   and on windows its pidfile sits beside its own `DIRA_DB_PATH`.
+- `dira daemon install` refuses on Linux when no systemd user session answers (a
+  container, some SSH logins). It asks before it stops or writes anything, and
+  names `dira daemon start` instead.
 - `dira daemon install` waits up to 10 s for the daemon to answer and says
   so; a slow start is reported, never an error.
 - On windows `dirad` is a windows-subsystem binary: it never gets a console
@@ -130,12 +134,13 @@ the interactive user entirely. That was a silent, total capture outage.
 - Teardown logs a final `stopped` line with its total, offline-beat and
   WAL-checkpoint durations. Its absence in a log is itself the signal: the
   daemon was killed before finishing, or is still going.
-- `dira daemon status` exits 0 when any daemon is running (healthy, degraded,
-  or legacy) and 1 when none is; install.sh keys its restart-after-upgrade
-  decision off this. `dira version` and `dira daemon status` both point at a
-  legacy daemon when the fixed socket is silent. Both take `--json` (one
-  object on stdout: `state` is up, unexpected, legacy, denied, busy or down);
-  the exit code is the same as the text form's.
+- `dira daemon status` exits 0 when a daemon is running (healthy or degraded) and
+  1 when none is; install.sh keys its restart-after-upgrade decision off this.
+  It takes `--json` (one object on stdout: `state` is up, unexpected, denied,
+  busy or down) with the same exit code as the text form. `dira version --json`
+  reports the same words as `daemon_state`.
+- While dirad waits for the OS keychain, `dira daemon status` says since when and
+  what to click (DIRASH-0086).
 - A socket that refuses the client gets platform-true advice. Only a Windows
   pipe talks about elevation and Administrator terminals (D-0016); a Unix
   socket names its path, owner uid against the caller's, and its mode.

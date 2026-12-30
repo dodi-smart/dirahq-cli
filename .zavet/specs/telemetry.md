@@ -1,10 +1,10 @@
 ---
 title: Harness telemetry (OpenTelemetry)
-version: 1
+version: 2
 origin: session
 verified: false
 confidence: high
-date: 2026-12-23
+date: 2026-12-31
 paths:
   - cli/core/src/otel/**
   - cli/core/src/store/otel.rs
@@ -40,6 +40,14 @@ Off by default. Nothing of it reaches the dira cloud.
   `dira otel` command that changes it sends. No restart is needed.
 - **A lane** (one signal to one target) drains, then waits for new rows. After a
   failure it backs off, and a reload cuts that short.
+- **A lane's place.** Reduced rows wait behind a cursor per lane. Adding a target
+  again, for example with a corrected key, keeps the cursor. Only removing the
+  target forgets it.
+- **Target headers** are read from the keychain when a lane first sends and at
+  once on a reload. After a failed send they are read again, but at most every
+  five minutes, because each read can open a system dialog.
+- **`dira otel compare`** sets the telemetry's cost beside dira's own estimate,
+  which prices one-hour cache writes at their own rate.
 - **`dira status`** adds a line while telemetry is on, and names a lane that
   fails. `dira doctor` has `otel.receiver`: off is a skip, never a warning.
 

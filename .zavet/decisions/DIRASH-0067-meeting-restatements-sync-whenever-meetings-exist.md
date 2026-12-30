@@ -1,7 +1,8 @@
 ---
 id: DIRASH-0067
 title: Meeting restatements sync when the cloud advertises restatement windows, and the day ledger clips like the cloud
-status: active
+status: superseded
+superseded-by: DIRASH-0102
 guards:
   - cli/dirad/src/meeting_sync.rs
   - cli/core/src/sync/meetings.rs

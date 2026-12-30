@@ -1,10 +1,10 @@
 ---
 title: Loop recipe v0 and dira loop lint
-version: 3
+version: 4
 origin: session
 verified: false
 confidence: medium
-date: 2026-11-12
+date: 2026-12-31
 paths:
   - cli/core/src/loop_recipe/**
   - cli/dira/src/loop_cmd.rs
@@ -135,8 +135,8 @@ evaluate them.
 a required gate sets each proba check it names to `required` for the repo,
 and `required: false` sets them to `advisory`. When two gates name one check,
 the stricter wins. `loop_recipe::policy::proba_policy` computes this
-projection (check ids, severities, rung and dial, and no rule text). This PR
-computes it locally only. Sending it to the cloud is a separate decision
+projection (check ids, severities, rung and dial, and no rule text). It is
+only computed locally. Sending it to the cloud is a separate decision
 (DIRASH-0068).
 
 ## Lint

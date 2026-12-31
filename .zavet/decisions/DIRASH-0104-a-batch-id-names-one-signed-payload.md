@@ -3,7 +3,7 @@ id: DIRASH-0104
 title: A batch id names one signed payload, so a resync goes out in new batches
 status: active
 amends:
-  - DIRASH-0052
+  - DIRASH-0102
 guards:
   - cli/dirad/src/chain.rs
 checks:
@@ -24,7 +24,7 @@ drafted, for most batches the newest covered event.
 
 `meta` key `batch_attempt` keeps the place, content hash, id and `generatedAt` of the last stamped batch.
 A batch with the same content takes that id and time, so a plain retry is the same bytes, as
-DIRASH-0052 says it must be. Anything else is a new batch at the same `seq`. The cloud lets the
+DIRASH-0052 already required. Anything else is a new batch at the same `seq`. The cloud lets the
 larger id win at one `seq`, so when the new id would sort first, its time moves a millisecond past
 the last one.
 

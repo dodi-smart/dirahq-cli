@@ -1,7 +1,8 @@
 ---
 id: DIRASH-0044
 title: A scratch session is an orchestrator only when it coordinates
-status: active
+status: superseded
+superseded-by: DIRASH-0103
 amends: DIRASH-0041
 guards:
   - cli/core/src/orchestration.rs

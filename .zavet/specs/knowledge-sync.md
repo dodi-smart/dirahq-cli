@@ -1,15 +1,15 @@
 ---
 title: Knowledge sync — the consent-gated second channel
-version: 7
+version: 8
 origin: session
 verified: false
 confidence: medium
-date: 2026-12-24
+date: 2026-12-31
 paths:
   - cli/core/src/sync/knowledge.rs
   - cli/dirad/src/knowledge_sync.rs
   - cli/dirad/src/zavet_sources.rs
-decisions: [D-0001, D-0020, DIRASH-0028, DIRASH-0030, DIRASH-0039, DIRASH-0040, DIRASH-0070, DIRASH-0071, DIRASH-0081, DIRASH-0076, DIRASH-0079]
+decisions: [D-0001, D-0020, DIRASH-0028, DIRASH-0030, DIRASH-0039, DIRASH-0040, DIRASH-0070, DIRASH-0079, DIRASH-0081, DIRASH-0099, DIRASH-0102]
 ---
 
 ## Overview
@@ -34,30 +34,29 @@ code rather than recorded as it was built.
   table until DIRASH-0030, so the only routes in were hand-editing
   `config.toml` or the env var. That made a consent prompt impossible to
   offer honestly.
-- **Where consent is asked.** `dira onboard`'s knowledge step, in a prompt of
-  its own that names what `full` sends (record bodies, trailer values, guard
-  check commands), defaulting to `full` and declining to `metadata`. It is
-  never bundled into device linking or billing consent, and the resulting tier
-  is restated in the summary on every path including `--yes`. That prompt is
-  the only consent UX this channel has: the tier appears in no status or
+- **Where consent is given.** `dira onboard --knowledge <tier>` (DIRASH-0099).
+  The plan then names what `full` sends (record bodies, trailer values, guard
+  check commands). Without the option the tier stays as it is, with `--yes`
+  too. It is never bundled into device linking or billing consent, and the
+  resulting tier is restated in the summary. The tier appears in no status or
   doctor view (DIRASH-0030).
 - Same debounce/backstop shape as attestation sync, at a slower cadence:
   3 s debounce, 120 s backstop. Knowledge moves at commit speed, not event
   speed. Triggers are lossy `try_send` nudges; the backstop covers a miss.
-- Cursors advance only on an acknowledgement, per chunk, exactly as attestation sync does
-  (D-0020). Guard events chunk at 500 items; decisions, specs, trailers and the
-  repo-stats snapshot ride the final chunk, mirroring how artifacts ride the
-  last attestation chunk.
+- Cursors advance only on an acknowledgement (D-0020). Guard events chunk at 500
+  items, and their cursor moves with each chunk. Decisions, specs, trailers and
+  the repo-stats snapshot ride the final chunk, so their cursors move with it.
 - Two channel-specific error paths, neither of which wedges the channel:
   - **`knowledge_disabled` (403)**: the workspace opted out. Back off at the
     ceiling with a distinct health kind; nothing is wrong locally.
   - **`content_not_allowed` (400)**: the batch carried content the workspace
     has not opted into. `KnowledgeBatch::strip_content()` downgrades the same
-    window to the metadata tier and retries **once**.
+    window to the metadata tier and retries **once**. The retry leaves out the
+    repo-stats snapshot.
   - Everything else reads as for attestations: the same gate, the same
     acknowledgement (`SyncAck`), the same pauses (DIRASH-0079).
-- The per-repo coverage snapshot rides a throttle (`knowledge_stats_at:<repo>`)
-  so the git pass behind it is not repeated per flush. Its window is
+- The per-repo coverage snapshot rides a throttle (`knowledge_stats_at:<repo>`,
+  6 hours) so the git pass behind it is not repeated per flush. Its window is
   `STATS_WINDOW_DAYS` (90), clamped down to the period `.zavet/` has actually
   existed in the repo. A rolling window must not span history that predates
   the practice it measures.
@@ -87,10 +86,10 @@ code rather than recorded as it was built.
     version, unit count, counts by state; `removed` units are history, not
     census) and `spec_cited_commits` (non-trivial commits in the window whose
     `Spec:` names a captured slug; `None` when the repo has no spec). Both
-    stay in the metadata retry.
+    are metadata, so `strip_content` keeps them.
   - `SessionRollup.spec` is the slug only (D-0001).
 
-- **Lineage links** (DIRASH-0076). `KnowledgeDecision.links`
+- **Lineage links** (DIRASH-0102). `KnowledgeDecision.links`
   lists every `{kind, to}` pointer a record declares. Ids and an enum word, so
   metadata at every tier. They are the only
   lineage on the wire.
@@ -104,7 +103,7 @@ code rather than recorded as it was built.
   acknowledged for that repo (`knowledge_loop_lint:<repo>` in `meta`), so an
   unchanged recipe is not re-sent every flush, and a dira whose rules changed
   re-sends the new statuses. The final chunk carries these keys as its acks,
-  written only on a 2xx like a cursor, and a `dataEpoch` change or `nuke`
+  written only on an acknowledgement like a cursor, and a `dataEpoch` change or `nuke`
   deletes them all. Entries ride the final chunk and join the batch id with
   the build time, so a recipe reverted to an earlier blob is not no-op'd as a
   replay. The blob oid comes from `git hash-object` when the checkout has CRLF
@@ -149,8 +148,8 @@ code rather than recorded as it was built.
   (D-0001).
 - Content requires BOTH consents. A producer at `full` against a workspace that
   has not opted in ships metadata, never content.
-- Consent for content is obtained by an explicit question that names the
-  content, never as a side effect of another step. Any change to what `full`
+- Consent for content is given by an explicit option, and the plan names the
+  content. It is never a side effect of another step. Any change to what `full`
   transmits changes `steps::KNOWLEDGE_DISCLOSURE` in the same commit.
 - A tier set on an unlinked machine is reported as pending, never as active:
   the flush is gated on a cloud URL and a linked device, so the setting is

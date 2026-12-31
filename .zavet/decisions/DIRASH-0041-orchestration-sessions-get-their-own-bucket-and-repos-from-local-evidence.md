@@ -1,7 +1,8 @@
 ---
 id: DIRASH-0041
 title: Orchestration sessions keep repo-less time in their own bucket and take repos only from local tool evidence
-status: active
+status: superseded
+superseded-by: DIRASH-0103
 guards:
   - cli/core/src/orchestration.rs
   - cli/core/src/runs.rs

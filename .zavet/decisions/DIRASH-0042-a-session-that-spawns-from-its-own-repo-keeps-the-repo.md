@@ -1,7 +1,8 @@
 ---
 id: DIRASH-0042
 title: A session that spawns from its own repo keeps the repo, and 1.7 rollups can retract a verdict
-status: active
+status: superseded
+superseded-by: DIRASH-0103
 guards:
   - cli/core/src/orchestration.rs
   - cli/core/src/runs.rs

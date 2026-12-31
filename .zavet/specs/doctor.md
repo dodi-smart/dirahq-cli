@@ -1,10 +1,10 @@
 ---
 title: Diagnostics — dira doctor and the capture probe
-version: 8
+version: 9
 origin: session
 verified: false
 confidence: high
-date: 2026-12-24
+date: 2026-12-31
 paths:
   - cli/dira/src/doctor/**
   - cli/dirad/src/probe.rs
@@ -45,7 +45,7 @@ was listening, commit capture worked, and cloud sync was green. The one
 broken link was the hook shim's connect to the control channel, and nothing
 exercised it.
 
-The command has two halves. Twenty-two **static checks** read the daemon, the
+The command has two halves. Twenty-five **static checks** read the daemon, the
 store, the harness configs, the cloud state and whether self-update is landing.
 One opt-in **capture probe** (`--probe`) injects a synthetic hook through the
 command string the harness config actually invokes and verifies a row lands.
@@ -92,6 +92,8 @@ or yields (see Behavior below).
   15 minutes old, because a success recorded before dirad got stuck looks healthy.
 - `sync.health` says in words why sync is paused: no 1.x cloud at the address,
   another cloud than the linked one, a revoked runner token, or no device key.
+  Where only a new link helps, the remedy is `dira login`, as it is for
+  `device.link` on a device that is not linked.
 
 - Checks run in cause-first order: daemon reachability, then the daemon's own
   self-report, then the store, then hook wiring, then the cloud. A user reading
@@ -315,9 +317,10 @@ changing what a level means for an existing id, does.
   platform we build on. `elevation::is_elevated()` gives a runner exactly one
   token. Both are covered by pure judge tests only, following `elevation.rs`'s
   own testability rule, and neither has been verified on a real Windows host.
-- Only Claude Code is probed. The other five harnesses are covered by
-  `hooks.config`/`hooks.exe_path` but not end to end; Codex is absent entirely
-  because `dira init codex` only prints a snippet, so there is no file we own.
+- Only Claude Code is probed. Gemini, Cursor and Grok are covered by
+  `hooks.config`/`hooks.exe_path` but not end to end. Codex and OpenCode are
+  absent, although `dira init` wires both: the wiring report reads JSON hook
+  files, and theirs are a TOML config and a plugin.
 - `install.sh` does not yet key off the 0/1/2 exit codes. Once it does, the
   scheme becomes an external contract and changing a check's level becomes a
   breaking change.

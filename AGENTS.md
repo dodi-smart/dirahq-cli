@@ -28,7 +28,7 @@ agent context at session start. Keep it short and non-negotiable.
 - Linux artifacts are static musl; macOS is one universal binary; Windows is
   two MSVC zip legs. Never add an arch branch on Darwin, a libc probe, or a
   Windows case to install.sh. Windows installs go through install.ps1.
-  See D-0002/D-0010.
+  See D-0014.
 - Never create the Windows control pipe without its explicit security descriptor
   (user-only DACL + medium integrity label). Set it in `bind` **and** in the
   accept loop, or connection #2 silently loses it. Never report
@@ -131,18 +131,18 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0038 — dira update refreshes the cwd repo's cloud pin through the new binary, never installs, never sweeps (active)
 - DIRASH-0039 — dira consumes source-backed specs only through the installed plugin's `zavet specs --json`, never the repo's vendored zavet (active)
 - DIRASH-0040 — Framework rule sources are local metadata read through the plugin's `spec-sources --json`, never text, never synced (active)
-- DIRASH-0041 — Orchestration sessions keep repo-less time in their own bucket and take repos only from local tool evidence (active)
-- DIRASH-0042 — A session that spawns from its own repo keeps the repo, and 1.7 rollups can retract a verdict (active)
+- DIRASH-0041 — Orchestration sessions keep repo-less time in their own bucket and take repos only from local tool evidence (superseded)
+- DIRASH-0042 — A session that spawns from its own repo keeps the repo, and 1.7 rollups can retract a verdict (superseded)
 - DIRASH-0043 — Store time columns hold one fixed-width UTC form, bound only through StoredAt or RawAt (active)
-- DIRASH-0044 — A scratch session is an orchestrator only when it coordinates (active)
-- DIRASH-0045 — A lineage rule change re-sends the ended rollups once, sessions only (active)
+- DIRASH-0044 — A scratch session is an orchestrator only when it coordinates (superseded)
+- DIRASH-0045 — A lineage rule change re-sends the ended rollups once, sessions only (superseded)
 - DIRASH-0046 — A scheduled-task slug may cross the wire as triggerName, only when its directory exists (active)
 - DIRASH-0047 — A headless run withholds human signals at the hook shim, and forwards everything else (active)
 - DIRASH-0048 — The Windows daemon is a windowless binary, registered per user by an XML logon task or a Run key, and started at once (active)
 - DIRASH-0049 — A hook event is stored or spooled, never dropped, and the spool holds normalized metadata only (active)
 - DIRASH-0050 — Updates apply in the background by default; dirad schedules, the CLI performs (active)
 - DIRASH-0051 — The installers register the per-user service by default and hand off to dira onboard (active)
-- DIRASH-0052 — Contract 2.0: chained batches, day rollups and count-only session stats (active)
+- DIRASH-0052 — Contract 2.0: chained batches, day rollups and count-only session stats (superseded)
 - DIRASH-0060 — Meeting time comes from local device-in-use signals, never a bot or call content (proposed)
 - DIRASH-0061 — Meeting detection is gated by OS notifications; the per-process walk runs only while a call is a candidate (proposed)
 - DIRASH-0062 — Meetings are their own versioned wire record; meeting time rides intervals with a meetingId (proposed)
@@ -150,7 +150,7 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0064 — Calendar facts are reduced on the device; attribution resolves locally; no titles, attendees or domains cross (proposed)
 - DIRASH-0065 — Meeting titles ride only their own consent-gated labels channel, never the attestation wire (proposed)
 - DIRASH-0066 — The daemon obeys the workspace meeting policy; admins can disable but never force capture on, and the user's opt-out always wins (proposed)
-- DIRASH-0067 — Meeting restatements sync when the cloud advertises restatement windows, and the day ledger clips like the cloud (active)
+- DIRASH-0067 — Meeting restatements sync when the cloud advertises restatement windows, and the day ledger clips like the cloud (superseded)
 - DIRASH-0068 — The loop recipe schema lives in dira-core, not the contract (active)
 - DIRASH-0069 — The check catalogue ships in the contract, the recipe still does not (active)
 - DIRASH-0070 — Loop lint results ride the knowledge channel as ids and statuses (active)
@@ -159,7 +159,7 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0073 — A release is offered only with its signed manifest, and never across a major in the background (active)
 - DIRASH-0074 — Only a binary the release workflow built may replace an install (active)
 - DIRASH-0075 — TLS uses aws-lc-rs and prefers X25519MLKEM768; the bundled roots stay (active)
-- DIRASH-0076 — The contract restarts at 1.0.0, on its own routes, with links as the only lineage (active)
+- DIRASH-0076 — The contract restarts at 1.0.0, on its own routes, with links as the only lineage (superseded)
 - DIRASH-0077 — Device signatures are RFC 10073 composites of ML-DSA-65 and Ed25519, one context per purpose (active)
 - DIRASH-0078 — A device proves it holds its key when it claims, logs in or rotates; browser login follows RFC 8628 (active)
 - DIRASH-0079 — A device sends only to the cloud generation it is linked to, and only that cloud's own answer moves a cursor (active)
@@ -181,6 +181,8 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0099 — Onboarding shows one plan and asks once, and content is only sent when it was named (active)
 - DIRASH-0100 — The dira skill carries its own checksum, so dira replaces and removes only what it wrote (active)
 - DIRASH-0101 — The switch to 1.0 removes 0.x only after every check passed and the backup was verified (active)
+- DIRASH-0102 — The contract is 1.0.0: one route prefix, a hash chain per device, count-only stats and no version gates (active)
+- DIRASH-0103 — Only a session that coordinates is an orchestrator, and a change to the lineage rules re-sends ended rollups once (active)
 - DIRASH-0104 — A batch id names one signed payload, so a resync goes out in new batches (active)
 
 ### Living specs (.zavet/specs/ — keep current while you work)

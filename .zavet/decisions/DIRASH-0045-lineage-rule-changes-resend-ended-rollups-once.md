@@ -1,7 +1,8 @@
 ---
 id: DIRASH-0045
 title: A lineage rule change re-sends the ended rollups once, sessions only
-status: active
+status: superseded
+superseded-by: DIRASH-0103
 guards:
   - cli/core/src/orchestration.rs
   - cli/core/src/sync/batch.rs

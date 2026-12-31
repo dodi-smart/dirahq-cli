@@ -1,18 +1,19 @@
 ---
 title: Harness sources and hook ingestion
-version: 6
+version: 7
 origin: session
 verified: false
 confidence: high
-date: 2026-12-23
+date: 2026-12-31
 paths:
-  - cli/sources/src/
+  - cli/sources/src/**
   - cli/dira/src/init.rs
   - cli/dira/src/headless.rs
   - cli/dira/src/autostart.rs
   - cli/dirad/src/spool.rs
+  - cli/dirad/src/http.rs
   - contract/src/lib.rs
-decisions: [D-0001, DIRASH-0041, DIRASH-0047, DIRASH-0049, DIRASH-0083]
+decisions: [D-0001, DIRASH-0047, DIRASH-0049, DIRASH-0083, DIRASH-0102, DIRASH-0103]
 ---
 
 ## Overview
@@ -53,7 +54,11 @@ a per-harness source in `cli/sources` normalizes the payload into the shared
   - The daemon spills to the same spool when its ingest queue is full, and
     replays the spool at startup, the moment it spills, every 2 s while records
     remain and on a 5-minute backstop, while the queue has room,
-    keeping each event's original time.
+    keeping each event's original time. Over 100,000 records the oldest go,
+    and are counted as dropped.
+- The HTTP route needs the daemon's bearer token and refuses a cross-origin
+  `Origin`. OpenCode's plugin holds that token, so `dira init opencode` makes
+  it when the daemon never ran (`Store::bearer`); both read the same one.
 - Alias spelling lives ONLY in `canonical_harness_id()`. `dira init` and hook
   dispatch both resolve through it, so accepted spellings can never drift.
 - A source returns `None` for unknown events or malformed payloads; the daemon
@@ -67,6 +72,8 @@ a per-harness source in `cli/sources` normalizes the payload into the shared
   their error text, messages, summaries or tool input is read. A Claude Code
   older than 2.1.101 is wired with the first eight, because it ignored a whole
   settings file over one unknown event name (DIRASH-0083).
+- A Claude Code `Notification` counts as a permission prompt only when its type
+  is `permission_prompt` or `elicitation_dialog`, or when it has no type.
 - `dira init grok` writes a dedicated `~/.grok/hooks/dira.json` (grok-build
   merges every `*.json` in `~/.grok/hooks/`; user scope is always trusted,
   project scope would prompt for folder trust). Grok's envelope is camelCase
@@ -90,10 +97,11 @@ a per-harness source in `cli/sources` normalizes the payload into the shared
   `normalize(payload) -> Option<Normalized>`. Registered in `registry()`.
 - `Normalized` carries only metadata: session_id, kind, cwd, tool name,
   optional transcript path, and the optional lifecycle reasons `source` /
-  `reason`, plus boxed orchestration `hints`. Prompt text is never read.
-  Tool arguments and outputs are read only by the Claude source, only to
-  derive `hints` (repo evidence, a spawned child's host id), and never leave
-  `normalize` (D-0001, DIRASH-0041).
+  `reason`, plus boxed orchestration `hints` and `facts`. Prompt text is never
+  read. Tool arguments and outputs are read only by the Claude source, only to
+  derive `hints` (repo evidence, a spawned child's host id) and `facts` (lines
+  added and removed, a path hash), and never leave `normalize` (D-0001,
+  DIRASH-0102, DIRASH-0103).
 - `hints.host_session` comes from the `dira_env` object the `dira hook` shim
   injects from `CLAUDE_CODE_HOST_SESSION_ID`. The harness never sets
   `dira_env`, and a payload without it (old shim, HTTP hook) is accepted.

@@ -182,6 +182,7 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0100 — The dira skill carries its own checksum, so dira replaces and removes only what it wrote (active)
 - DIRASH-0101 — The switch to 1.0 removes 0.x only after every check passed and the backup was verified (active)
 - DIRASH-0104 — A batch id names one signed payload, so a resync goes out in new batches (active)
+- DIRASH-0105 — A sync reset is counted in the store, and what was sent before it advances nothing (active)
 
 ### Living specs (.zavet/specs/ — keep current while you work)
 

@@ -60,6 +60,27 @@ pub fn meta(generation: &str) -> MockResp {
 
 type Queue = Arc<Mutex<VecDeque<MockResp>>>;
 
+/// One request the mock cloud took and has not answered yet, from
+/// [`MockCloud::hold_next`]: what a test does meanwhile happens in the middle of
+/// a send.
+#[derive(Clone, Default)]
+pub struct Held {
+    arrived: Arc<tokio::sync::Notify>,
+    answer: Arc<tokio::sync::Notify>,
+}
+
+impl Held {
+    /// Wait until the request is there.
+    pub async fn arrived(&self) {
+        self.arrived.notified().await;
+    }
+
+    /// Let the answer go out.
+    pub fn answer(&self) {
+        self.answer.notify_one();
+    }
+}
+
 /// A minimal mock cloud bound to an OS-assigned loopback port. Recorded
 /// request bodies are kept per-path so a test can assert on what was sent
 /// (e.g. that a retry reused the identical rotation envelope). Each registered
@@ -76,6 +97,7 @@ pub struct MockCloud {
     base_url: String,
     routes: HashMap<&'static str, Queue>,
     recorded: HashMap<&'static str, Arc<Mutex<Vec<String>>>>,
+    held: Arc<Mutex<HashMap<&'static str, Held>>>,
     meta: Arc<Mutex<MockResp>>,
     meta_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -108,6 +130,7 @@ impl MockCloud {
     pub async fn start(paths: &[&'static str]) -> Self {
         let mut routes = HashMap::new();
         let mut recorded = HashMap::new();
+        let held: Arc<Mutex<HashMap<&'static str, Held>>> = Default::default();
         let meta = Arc::new(Mutex::new(meta(GENERATION)));
         let meta_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (m, reads) = (meta.clone(), meta_reads.clone());
@@ -124,12 +147,14 @@ impl MockCloud {
             routes.insert(path, q.clone());
             recorded.insert(path, rec.clone());
             let stored = Arc::new(Mutex::new(HashMap::new()));
+            let holds = held.clone();
             router = router.route(
                 path,
                 post(move |body: Bytes| {
                     let q = q.clone();
                     let rec = rec.clone();
                     let stored = stored.clone();
+                    let hold = holds.lock().unwrap().remove(path);
                     async move {
                         rec.lock()
                             .unwrap()
@@ -142,6 +167,10 @@ impl MockCloud {
                             if !store(&mut stored.lock().unwrap(), id, &body) {
                                 resp = MockResp::status(422, r#"{"error":"batch_id_reused"}"#);
                             }
+                        }
+                        if let Some(hold) = hold {
+                            hold.arrived.notify_one();
+                            hold.answer.notified().await;
                         }
                         respond(resp, batch)
                     }
@@ -159,9 +188,18 @@ impl MockCloud {
             base_url: format!("http://{addr}"),
             routes,
             recorded,
+            held,
             meta,
             meta_reads,
         }
+    }
+
+    /// Take the next request to `path` as usual, and keep its answer back until
+    /// [`Held::answer`].
+    pub fn hold_next(&self, path: &'static str) -> Held {
+        let hold = Held::default();
+        self.held.lock().unwrap().insert(path, hold.clone());
+        hold
     }
 
     /// Change what the meta route answers from now on: another cloud, or none.

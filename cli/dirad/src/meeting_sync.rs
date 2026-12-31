@@ -224,6 +224,10 @@ pub(crate) async fn step_paced(
                 *g = None;
             }
         }
+        // No failure: the changes are owed again, from the start.
+        Err(SyncError::Reset) => {
+            let _ = state.sync.trigger.try_send(());
+        }
         Err(e) => {
             let prev = NOT_BEFORE
                 .lock()
@@ -246,7 +250,7 @@ pub(crate) async fn step_paced(
 
 /// Send every settled pending meeting change. Returns how many restatements
 /// were sent.
-async fn step(
+pub(crate) async fn step(
     state: &AppState,
     device_key: &DeviceKey,
     client: &reqwest::Client,
@@ -337,7 +341,9 @@ async fn step(
                     artifact_rowid: None,
                     token_rowid: None,
                 };
-                let err = match cloud::set_aside(state, META_MEETING_STREAK, &bounds, &err).await {
+                let aside =
+                    cloud::set_aside(state, link.since, META_MEETING_STREAK, &bounds, &err).await;
+                let err = match aside {
                     Ok(true) => {
                         tracing::warn!(
                             "meetings: the cloud kept rejecting a restatement; quarantined it (see `dira doctor`)"
@@ -366,11 +372,8 @@ async fn step(
         }
     }
     if to > after {
-        state
-            .store
-            .meta_set(META_MEETING_CURSOR, &to.to_string())
-            .await
-            .map_err(|e| SyncError::Fatal(format!("advance meeting cursor: {e}")))?;
+        let to = to.to_string();
+        cloud::advance(&state.store, link.since, &[(META_MEETING_CURSOR, &to)]).await?;
     }
     match failure {
         Some(e) => Err(e),

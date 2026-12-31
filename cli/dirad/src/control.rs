@@ -215,13 +215,13 @@ pub async fn dispatch(state: &AppState, req: Request) -> Response {
 /// them by their own ids and lets the later place win, so a re-send counts nothing
 /// twice and fills what was missing (DIRASH-0104).
 async fn resync_cursor(state: &AppState, from: Option<String>) -> Response {
-    use dira_core::sync::{META_SYNC_CURSOR, META_TOKEN_CURSOR};
+    use dira_core::sync::META_TOKEN_CURSOR;
     let new_cursor = from.clone().unwrap_or_default();
     // A full rewind re-sends every stream: artifacts and token usage ride their
     // own rowid cursors, the re-sent work is clipped around meetings, and a gap
     // the cloud reported can be in any of them (DIRASH-0079).
     let rewound = match &from {
-        Some(id) => state.store.meta_set(META_SYNC_CURSOR, id).await,
+        Some(id) => dira_core::sync::rewind_events(&state.store, id).await,
         None => dira_core::sync::forget_acknowledgements(&state.store).await,
     };
     if let Err(e) = rewound {

@@ -25,7 +25,7 @@ use dira_contract::{
     error_codes, routes, KnowledgeEnvelope, KnowledgeLoopLint, KnowledgeRepoStats, SCHEMA_VERSION,
 };
 use dira_core::signing::{DeviceKey, SigningPurpose};
-use dira_core::store::{ZavetDecisionRow, ZavetSpecRow};
+use dira_core::store::{ResetMark, ZavetDecisionRow, ZavetSpecRow};
 use dira_core::sync::knowledge::{
     apply_spec_refs, build_knowledge_batches, knowledge_batch_id, loop_lint_ack, trailer_spec_refs,
     KnowledgeChunk, KnowledgeTier, KNOWLEDGE_CHUNK_ITEMS, META_KNOWLEDGE_DECISION_CURSOR,
@@ -108,6 +108,8 @@ async fn run(state: AppState, mut rx: mpsc::Receiver<()>) {
                 consecutive_failures = 0;
                 record_health(&state, None, 0, 0).await;
             }
+            // The next flush is asked for already, and says how it went.
+            Ok(Outcome::Reset) => {}
             Ok(Outcome::Skipped(kind)) => {
                 backoff = StdDuration::ZERO;
                 consecutive_failures = 0;
@@ -167,6 +169,8 @@ enum Outcome {
     Nothing,
     /// Not running, with the health kind saying why (`"off"`, `"skipped"`).
     Skipped(&'static str),
+    /// Sync was reset in between ([`SyncError::Reset`]). Another flush is asked for.
+    Reset,
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -244,7 +248,7 @@ async fn flush_knowledge(
     // Resolved once: both snapshots walk the same repos, and each lookup
     // shells out to git.
     let roots = known_repo_roots(state);
-    let repo_stats = compute_repo_stats(state, &roots).await;
+    let repo_stats = compute_repo_stats(state, link.since, &roots).await;
     let loop_lints = compute_loop_lints(state, &roots).await;
 
     let now = crate::heartbeat::fmt_rfc3339(time::OffsetDateTime::now_utc());
@@ -292,7 +296,7 @@ async fn flush_knowledge(
         }
     }
 
-    match post_chunks(state, device_key, client, &link, &chunks).await {
+    let sent = match post_chunks(state, device_key, client, &link, &chunks).await {
         Err(KError::ContentNotAllowed) if tier == KnowledgeTier::Full => {
             // The workspace accepts metadata only — downgrade THIS window in
             // place ([`KnowledgeBatch::strip_content`]) and retry once. The
@@ -317,13 +321,19 @@ async fn flush_knowledge(
                     chunk
                 })
                 .collect();
-            match post_chunks(state, device_key, client, &link, &stripped).await {
-                Err(KError::ContentNotAllowed) => Err(metadata_rejected()),
-                other => other,
-            }
+            post_chunks(state, device_key, client, &link, &stripped).await
         }
-        Err(KError::ContentNotAllowed) => Err(metadata_rejected()),
         other => other,
+    };
+    match sent {
+        Ok(()) => Ok(Outcome::Synced),
+        Err(KError::ContentNotAllowed) => Err(metadata_rejected()),
+        Err(KError::Sync(SyncError::Reset)) => {
+            tracing::info!("knowledge sync: reset in the middle of a flush; sending again");
+            let _ = state.knowledge_sync.trigger.try_send(());
+            Ok(Outcome::Reset)
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -442,9 +452,10 @@ async fn post_chunks(
     client: &reqwest::Client,
     link: &Link,
     chunks: &[KnowledgeChunk],
-) -> Result<Outcome, KError> {
+) -> Result<(), KError> {
     let url = link.url(routes::KNOWLEDGE);
     for chunk in chunks {
+        cloud::check(&state.store, link.since).await?;
         let mut position = String::new();
         for key in [
             META_KNOWLEDGE_DECISION_CURSOR,
@@ -487,14 +498,8 @@ async fn post_chunks(
         // Epoch handling first, then advance cursors.
         let ack = cloud::ack(&state.cloud, resp, &chunk.batch.batch_id).await?;
         if let Some(epoch) = ack.data_epoch.as_deref() {
-            if crate::sync::note_data_epoch(state, epoch)
-                .await
-                .map_err(fatal)?
-            {
-                // The cloud was reset: every cursor (attestation + knowledge)
-                // was just blanked. Abort this flush — the next one re-sends
-                // from scratch.
-                return Ok(Outcome::Synced);
+            if crate::sync::note_data_epoch(state, link, epoch).await? {
+                return Err(SyncError::Reset.into());
             }
         }
         let sent = cloud::Sent {
@@ -502,27 +507,25 @@ async fn post_chunks(
             position,
             since: None,
         };
-        cloud::settle(state, sent, &ack).await?;
-        if let Some(id) = &chunk.cursor_guard_id {
-            meta_put(state, META_KNOWLEDGE_GUARD_CURSOR, id).await?;
-        }
+        cloud::settle(state, link.since, sent, &ack).await?;
+        let [decision, spec, trailer] = [chunk.decision_seq, chunk.spec_seq, chunk.trailer_rowid]
+            .map(|to| to.filter(|_| chunk.is_last).map(|to| to.to_string()));
+        let mut moved: Vec<(&str, &str)> = [
+            (META_KNOWLEDGE_GUARD_CURSOR, &chunk.cursor_guard_id),
+            (META_KNOWLEDGE_DECISION_CURSOR, &decision),
+            (META_KNOWLEDGE_SPEC_CURSOR, &spec),
+            (META_KNOWLEDGE_TRAILER_CURSOR, &trailer),
+        ]
+        .into_iter()
+        .filter_map(|(key, to)| Some((key, to.as_deref()?)))
+        .collect();
         if chunk.is_last {
-            if let Some(seq) = chunk.decision_seq {
-                meta_put(state, META_KNOWLEDGE_DECISION_CURSOR, &seq.to_string()).await?;
-            }
-            if let Some(seq) = chunk.spec_seq {
-                meta_put(state, META_KNOWLEDGE_SPEC_CURSOR, &seq.to_string()).await?;
-            }
-            if let Some(rowid) = chunk.trailer_rowid {
-                meta_put(state, META_KNOWLEDGE_TRAILER_CURSOR, &rowid.to_string()).await?;
-            }
             // Like a cursor: a snapshot counts as sent only once acknowledged.
-            for (key, value) in &chunk.acks {
-                meta_put(state, key, value).await?;
-            }
+            moved.extend(chunk.acks.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
+        cloud::advance(&state.store, link.since, &moved).await?;
     }
-    Ok(Outcome::Synced)
+    Ok(())
 }
 
 async fn meta_i64(state: &AppState, key: &str) -> Result<i64, KError> {
@@ -533,14 +536,6 @@ async fn meta_i64(state: &AppState, key: &str) -> Result<i64, KError> {
         .map_err(|e| fatal(format!("read {key}: {e}")))?
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0))
-}
-
-async fn meta_put(state: &AppState, key: &str, value: &str) -> Result<(), KError> {
-    state
-        .store
-        .meta_set(key, value)
-        .await
-        .map_err(|e| fatal(format!("store {key}: {e}")))
 }
 
 /// Every repo the daemon has a working directory for, with its root. A repo
@@ -596,6 +591,7 @@ fn coverage_globs(decisions: &[ZavetDecisionRow], specs: &[ZavetSpecRow]) -> Vec
 
 async fn compute_repo_stats(
     state: &AppState,
+    since: ResetMark,
     roots: &[(String, PathBuf)],
 ) -> Vec<KnowledgeRepoStats> {
     let now = time::OffsetDateTime::now_utc();
@@ -657,7 +653,7 @@ async fn compute_repo_stats(
         if activity.paths.is_empty() && activity.nontrivial_commits.is_empty() {
             // Nothing moved in the window — still stamp the throttle so quiet
             // repos don't re-walk 90 days of history every flush.
-            let _ = state.store.meta_set(&key, &now_str).await;
+            let _ = cloud::advance(&state.store, since, &[(&key, &now_str)]).await;
             continue;
         }
         let trailer_commits = activity
@@ -683,7 +679,7 @@ async fn compute_repo_stats(
             spec_sources,
             spec_cited_commits,
         });
-        let _ = state.store.meta_set(&key, &now_str).await;
+        let _ = cloud::advance(&state.store, since, &[(&key, &now_str)]).await;
     }
     out
 }
@@ -1158,17 +1154,49 @@ mod tests {
         let (state, _repo) =
             state_with_recipe(&cloud, KnowledgeSyncMode::Metadata, Some(LOOP_RECIPE)).await;
         let key = DeviceKey::generate();
-        crate::sync::note_data_epoch(&state, "e1").await.unwrap();
+        let link = state.cloud.open(&state).await.unwrap().unwrap();
+        crate::sync::note_data_epoch(&state, &link, "e1")
+            .await
+            .unwrap();
         cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         flush_knowledge(&state, &key, &state.http).await.unwrap();
         let out = flush_knowledge(&state, &key, &state.http).await.unwrap();
         assert!(matches!(out, Outcome::Nothing), "{out:?}");
 
-        assert!(crate::sync::note_data_epoch(&state, "e2").await.unwrap());
+        let changed = crate::sync::note_data_epoch(&state, &link, "e2").await;
+        assert!(changed.unwrap());
         cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
         flush_knowledge(&state, &key, &state.http).await.unwrap();
         let reqs = cloud.requests(routes::KNOWLEDGE);
         assert_eq!(loop_lints(&reqs[0]), loop_lints(&reqs[1]));
+    }
+
+    /// The knowledge cursors are reset with the others, so the answer to a flush
+    /// from before must not bring them back either.
+    #[tokio::test]
+    async fn a_resync_during_a_flush_sends_the_knowledge_again() {
+        let cloud = MockCloud::start(&[routes::KNOWLEDGE]).await;
+        let (state, _repo) =
+            state_with_recipe(&cloud, KnowledgeSyncMode::Metadata, Some(LOOP_RECIPE)).await;
+        let key = DeviceKey::generate();
+        let held = cloud.hold_next(routes::KNOWLEDGE);
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
+        let resync = async {
+            held.arrived().await;
+            dira_core::sync::forget_acknowledgements(&state.store)
+                .await
+                .unwrap();
+            held.answer();
+        };
+        let (out, ()) = tokio::join!(flush_knowledge(&state, &key, &state.http), resync);
+        assert!(matches!(out, Ok(Outcome::Reset)), "{out:?}");
+
+        cloud.push(routes::KNOWLEDGE, MockResp::ok(dira_testkit::ACK));
+        flush_knowledge(&state, &key, &state.http).await.unwrap();
+        let reqs = cloud.requests(routes::KNOWLEDGE);
+        assert_eq!(loop_lints(&reqs[0]), loop_lints(&reqs[1]));
+        let out = flush_knowledge(&state, &key, &state.http).await.unwrap();
+        assert!(matches!(out, Outcome::Nothing), "{out:?}");
     }
 
     #[tokio::test]
@@ -1303,7 +1331,7 @@ mod tests {
             MockResp::ok(r#"{"batchId":"$BATCH","recordsMissing":0,"dataEpoch":"ep-2"}"#),
         );
         let out = flush_knowledge(&state, &key, &state.http).await.unwrap();
-        assert!(matches!(out, Outcome::Synced));
+        assert!(matches!(out, Outcome::Reset), "{out:?}");
         for cursor in [
             META_KNOWLEDGE_DECISION_CURSOR,
             META_KNOWLEDGE_SPEC_CURSOR,

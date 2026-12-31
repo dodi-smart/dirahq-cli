@@ -5,6 +5,7 @@
 //! missing is kept here, and the events behind it are not compacted, until a
 //! full `dira device resync` sends everything again.
 
+use crate::store::ResetMark;
 use crate::{Error, Store};
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
@@ -54,19 +55,28 @@ pub async fn noted(store: &Store, stream: &str, position: &str) -> bool {
     load(store).await.iter().any(|g| g.is(stream, position))
 }
 
-/// The cloud now holds what it missed here.
-pub async fn close(store: &Store, stream: &str, position: &str) -> Result<(), Error> {
+/// The cloud now holds what it missed here. `false` when a reset since `mark`
+/// makes that old news.
+#[must_use = "`false` means that nothing was written"]
+pub async fn close(
+    store: &Store,
+    mark: ResetMark,
+    stream: &str,
+    position: &str,
+) -> Result<bool, Error> {
     let mut gaps = load(store).await;
     let before = gaps.len();
     gaps.retain(|g| !g.is(stream, position));
     if gaps.len() == before {
-        return Ok(());
+        return Ok(true);
     }
-    save(store, &gaps).await
+    save(store, mark, &gaps).await
 }
 
-/// Keep `gap`. The same one noted twice stays one.
-pub async fn note(store: &Store, gap: Gap) -> Result<(), Error> {
+/// Keep `gap`. The same one noted twice stays one. `false` when a reset since
+/// `mark` sends it all again anyway.
+#[must_use = "`false` means that nothing was written"]
+pub async fn note(store: &Store, mark: ResetMark, gap: Gap) -> Result<bool, Error> {
     let mut gaps = load(store).await;
     gaps.retain(|g| !g.is(&gap.stream, &gap.position));
     gaps.push(gap);
@@ -78,12 +88,12 @@ pub async fn note(store: &Store, gap: Gap) -> Result<(), Error> {
         next.position.clear();
         next.since = earlier(oldest.since, next.since.take());
     }
-    save(store, &gaps).await
+    save(store, mark, &gaps).await
 }
 
-async fn save(store: &Store, gaps: &[Gap]) -> Result<(), Error> {
+async fn save(store: &Store, mark: ResetMark, gaps: &[Gap]) -> Result<bool, Error> {
     let json = serde_json::to_string(gaps).unwrap_or_default();
-    store.meta_set(META_SYNC_GAPS, &json).await
+    store.meta_set_since(mark, &[(META_SYNC_GAPS, &json)]).await
 }
 
 fn earlier(a: Option<String>, b: Option<String>) -> Option<String> {
@@ -124,11 +134,12 @@ mod tests {
     #[tokio::test]
     async fn gaps_are_merged_and_never_dropped() {
         let store = Store::open_in_memory().await.unwrap();
-        note(&store, gap(0)).await.unwrap();
-        note(&store, gap(0)).await.unwrap();
+        let mark = store.reset_mark().await.unwrap();
+        assert!(note(&store, mark, gap(0)).await.unwrap());
+        assert!(note(&store, mark, gap(0)).await.unwrap());
         assert_eq!(load(&store).await.len(), 1, "noted twice is one");
         for n in 1..=KEEP + 5 {
-            note(&store, gap(n)).await.unwrap();
+            assert!(note(&store, mark, gap(n)).await.unwrap());
         }
         let gaps = load(&store).await;
         assert_eq!(gaps.len(), KEEP);

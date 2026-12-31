@@ -1,10 +1,10 @@
 ---
 title: Daemon startup and ingress lifecycle
-version: 8
+version: 9
 origin: session
 verified: false
 confidence: high
-date: 2026-12-23
+date: 2026-12-31
 paths:
   - cli/dirad/src/lib.rs
   - cli/dirad/src/control.rs
@@ -15,7 +15,7 @@ paths:
   - cli/core/src/instance.rs
   - cli/core/src/process.rs
   - cli/ipc/**
-decisions: [D-0008, D-0009, D-0010, D-0016, D-0019, DIRASH-0048, DIRASH-0072, DIRASH-0080]
+decisions: [D-0008, D-0009, D-0010, D-0016, D-0019, DIRASH-0048, DIRASH-0072, DIRASH-0080, DIRASH-0105]
 ---
 
 ## Overview
@@ -164,7 +164,9 @@ the interactive user entirely. That was a silent, total capture outage.
 
 - A full `resync` forgets every acknowledgement: events, artifacts, tokens,
   meetings, knowledge, noted gaps (DIRASH-0079) and quarantined chunks
-  (DIRASH-0104).
+  (DIRASH-0104). `nuke` forgets the same, from the same list.
+- `resync` and `nuke` hold in the middle of a flush too. The answer to a request
+  that was on its way does not bring the old cursors back (DIRASH-0105).
 - `resync --from <id>` rewinds ONLY the event cursor; the artifact and token
   rowid cursors deliberately stay put (D-0018/D-0020), and the response says so.
   A rewind that under-reports what it moved is the same class of defect as one

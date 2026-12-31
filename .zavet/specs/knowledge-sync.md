@@ -1,15 +1,15 @@
 ---
 title: Knowledge sync — the consent-gated second channel
-version: 7
+version: 8
 origin: session
 verified: false
 confidence: medium
-date: 2026-12-24
+date: 2026-12-31
 paths:
   - cli/core/src/sync/knowledge.rs
   - cli/dirad/src/knowledge_sync.rs
   - cli/dirad/src/zavet_sources.rs
-decisions: [D-0001, D-0020, DIRASH-0028, DIRASH-0030, DIRASH-0039, DIRASH-0040, DIRASH-0070, DIRASH-0071, DIRASH-0081, DIRASH-0076, DIRASH-0079]
+decisions: [D-0001, D-0020, DIRASH-0028, DIRASH-0030, DIRASH-0039, DIRASH-0040, DIRASH-0070, DIRASH-0071, DIRASH-0081, DIRASH-0076, DIRASH-0079, DIRASH-0105]
 ---
 
 ## Overview
@@ -155,7 +155,8 @@ code rather than recorded as it was built.
 - A tier set on an unlinked machine is reported as pending, never as active:
   the flush is gated on a cloud URL and a linked device, so the setting is
   recorded and inert until then.
-- A cursor advances only after the cloud acknowledges the chunk carrying it.
+- A cursor advances only after the cloud acknowledges the chunk carrying it, and
+  not at all when sync was reset while the chunk was on its way (DIRASH-0105).
 - Source-unit text (requirements, tasks, summaries, tracker refs, composed
   documents) is full-tier content: never stored locally, never sent below
   `full`, and any new text-bearing field joins `strip_content` and

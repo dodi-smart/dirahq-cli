@@ -12,6 +12,7 @@
 use crate::state::AppState;
 use dira_contract::{error_codes, ErrorResponse, SyncAck, SCHEMA_VERSION};
 use dira_core::identity;
+use dira_core::store::ResetMark;
 use dira_core::sync::meta::{read_meta, too_old_for, MetaError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,6 +52,10 @@ pub(crate) enum SyncError {
     PayloadTooLarge(String),
     /// 400 or 422 with a typed error: about this batch.
     Rejected(String),
+    /// A resync, a nuke, a new link or a cloud that lost its log came in between.
+    /// What was sent before it advances nothing (DIRASH-0105). No failure: send
+    /// again from where the reset put the cursors.
+    Reset,
     /// Anything else: a local failure, or an answer that names no cause.
     Fatal(String),
 }
@@ -69,6 +74,7 @@ impl SyncError {
             Self::SchemaSkew(_) => "schema_skew",
             Self::PayloadTooLarge(_) => "payload_too_large",
             Self::Rejected(_) => "rejected",
+            Self::Reset => "reset",
             Self::Fatal(_) => "fatal",
         }
     }
@@ -91,6 +97,7 @@ impl std::fmt::Display for SyncError {
         match self {
             Self::ReLinkRequired => write!(f, "unknown_device"),
             Self::RunnerRevoked => write!(f, "the runner token was revoked"),
+            Self::Reset => write!(f, "sync was reset in between"),
             Self::RecordsMissing(n) => write!(f, "the cloud could not store {n} record(s)"),
             Self::Transient { message: m, .. }
             | Self::CloudMissing(m)
@@ -128,11 +135,39 @@ pub(crate) struct Link {
     pub generation: String,
     /// Whether ingest takes zstd bodies.
     pub zstd: bool,
+    /// The resets seen when this link was opened. Whatever is learned over it is
+    /// written with [`advance`], or not at all.
+    pub since: ResetMark,
 }
 
 impl Link {
     pub fn url(&self, route: &str) -> String {
         format!("{}{route}", self.base)
+    }
+}
+
+/// Write down what the cloud now has: the only way a cursor, the chain or any
+/// other place in a stream moves forward (DIRASH-0105). [`SyncError::Reset`] when
+/// there was a reset since `since`, and nothing is written.
+pub(crate) async fn advance(
+    store: &dira_core::Store,
+    since: ResetMark,
+    pairs: &[(&str, &str)],
+) -> Result<(), SyncError> {
+    unless_reset(store.meta_set_since(since, pairs).await)
+}
+
+/// [`SyncError::Reset`] when there was a reset since `since`. Asked before each
+/// send, so that nothing more of an old window goes out.
+pub(crate) async fn check(store: &dira_core::Store, since: ResetMark) -> Result<(), SyncError> {
+    unless_reset(store.reset_mark().await.map(|now| now == since))
+}
+
+fn unless_reset(written: Result<bool, dira_core::Error>) -> Result<(), SyncError> {
+    match written {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(SyncError::Reset),
+        Err(e) => Err(SyncError::Fatal(format!("record the sync progress: {e}"))),
     }
 }
 
@@ -157,6 +192,8 @@ impl Gate {
             return Ok(None);
         };
         let read = |e| SyncError::Fatal(format!("read the device's link: {e}"));
+        // First: a reset after this is then always noticed.
+        let since = state.store.reset_mark().await.map_err(read)?;
         let Some(device_id) = identity::device_id(&state.store).await.map_err(read)? else {
             return Ok(None);
         };
@@ -202,6 +239,7 @@ impl Gate {
             device_id,
             generation,
             zstd,
+            since,
         }))
     }
 
@@ -346,6 +384,7 @@ pub(crate) struct Sent<'a> {
 /// again. Otherwise two such batches would restart each other for ever.
 pub(crate) async fn settle(
     state: &AppState,
+    since: ResetMark,
     sent: Sent<'_>,
     ack: &SyncAck,
 ) -> Result<(), SyncError> {
@@ -361,33 +400,27 @@ pub(crate) async fn settle(
     });
     if ack.records_missing == 0 {
         if attempts.is_some() {
-            state.store.meta_set(&key, "").await.map_err(db)?;
+            advance(&state.store, since, &[(&key, "")]).await?;
         }
-        return gaps::close(&state.store, sent.stream, &sent.position)
-            .await
-            .map_err(db);
+        return unless_reset(gaps::close(&state.store, since, sent.stream, &sent.position).await);
     }
     let count = attempts.unwrap_or(0) + 1;
     if count < GAP_ATTEMPTS && !gaps::noted(&state.store, sent.stream, &sent.position).await {
         let value = format!("{count} {}", sent.position);
-        state.store.meta_set(&key, &value).await.map_err(db)?;
+        advance(&state.store, since, &[(&key, &value)]).await?;
         return Err(SyncError::RecordsMissing(ack.records_missing));
     }
-    gaps::note(
-        &state.store,
-        Gap {
-            at: crate::heartbeat::fmt_rfc3339(time::OffsetDateTime::now_utc()),
-            stream: sent.stream.to_string(),
-            position: sent.position,
-            batch_id: ack.batch_id.clone(),
-            records_missing: ack.records_missing,
-            since: sent.since.map(crate::heartbeat::fmt_rfc3339),
-        },
-    )
-    .await
-    .map_err(db)?;
+    let gap = Gap {
+        at: crate::heartbeat::fmt_rfc3339(time::OffsetDateTime::now_utc()),
+        stream: sent.stream.to_string(),
+        position: sent.position,
+        batch_id: ack.batch_id.clone(),
+        records_missing: ack.records_missing,
+        since: sent.since.map(crate::heartbeat::fmt_rfc3339),
+    };
+    unless_reset(gaps::note(&state.store, since, gap).await)?;
     if attempts.is_some() {
-        state.store.meta_set(&key, "").await.map_err(db)?;
+        advance(&state.store, since, &[(&key, "")]).await?;
     }
     tracing::warn!(
         stream = sent.stream,
@@ -403,10 +436,11 @@ pub(crate) async fn settle(
 /// [`crate::quarantine::THRESHOLD`] times in a row, for its own content, by a
 /// cloud whose generation was just checked again.
 ///
-/// `Err` when that check fails. The refusal is then not counted, because
-/// nothing says it came from this device's cloud.
+/// `Err` when that check fails, or after a reset. The refusal is then not
+/// counted, because nothing says it came from this device's cloud.
 pub(crate) async fn set_aside(
     state: &AppState,
+    since: ResetMark,
     streak_key: &str,
     bounds: &crate::quarantine::ChunkBounds,
     err: &SyncError,
@@ -416,11 +450,8 @@ pub(crate) async fn set_aside(
     }
     state.cloud.forget();
     state.cloud.open(state).await?;
-    Ok(
-        crate::quarantine::note_rejection_on(&state.store, streak_key, bounds, &err.to_string())
-            .await
-            .is_some(),
-    )
+    let reason = err.to_string();
+    crate::quarantine::note_rejection(&state.store, since, streak_key, bounds, &reason).await
 }
 
 #[cfg(test)]
@@ -441,6 +472,7 @@ mod tests {
             SyncError::SignatureRejected(s()),
             SyncError::SchemaSkew(s()),
             SyncError::Fatal(s()),
+            SyncError::Reset,
         ] {
             assert!(!e.is_about_the_batch(), "{e:?}");
         }

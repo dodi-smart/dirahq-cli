@@ -380,35 +380,21 @@ pub async fn generation(store: &Store) -> Result<Option<String>, Error> {
 /// (called after a successful claim or login).
 ///
 /// On another generation than the last one, everything the device holds is owed
-/// again (DIRASH-0079), so what the old cloud acknowledged is forgotten first. A
-/// crash in between leaves the old link, which only re-sends. A new id also
-/// starts a new batch chain.
+/// again (DIRASH-0079), so what the old cloud acknowledged is forgotten with it. A
+/// chain that was used is not continued under a new id. All in one transaction:
+/// the daemon may be in the middle of a flush to the old link (DIRASH-0105).
 pub async fn bind_device(store: &Store, id: &str, generation: &str) -> Result<(), Error> {
-    use crate::sync::{META_BATCH_PREV_HASH, META_BATCH_SEQ, META_CHAIN_EPOCH};
-    if self::generation(store)
-        .await?
-        .is_some_and(|old| old != generation)
-    {
-        crate::sync::forget_acknowledgements(store).await?;
+    let mut reset = store.begin_reset().await?;
+    let last = reset.get(META_GENERATION).await?;
+    if last.is_some_and(|old| old != generation) {
+        reset.forget_acknowledgements().await?;
     }
-    let chained = store
-        .meta_get(META_BATCH_SEQ)
-        .await?
-        .is_some_and(|s| !s.is_empty());
-    let epoch: u32 = store
-        .meta_get(META_CHAIN_EPOCH)
-        .await?
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    store
-        .meta_set_many(&[
-            (META_DEVICE_ID, id),
-            (META_GENERATION, generation),
-            (META_CHAIN_EPOCH, &(epoch + u32::from(chained)).to_string()),
-            (META_BATCH_SEQ, ""),
-            (META_BATCH_PREV_HASH, ""),
-        ])
-        .await
+    if reset.get(crate::sync::META_BATCH_SEQ).await?.is_some() {
+        reset.restart_chain().await?;
+    }
+    reset.set(META_DEVICE_ID, id).await?;
+    reset.set(META_GENERATION, generation).await?;
+    reset.commit().await
 }
 
 /// Whether the device has been linked (has a non-empty `device_id`).
@@ -856,7 +842,7 @@ mod tests {
             async move { store.meta_get(k).await.unwrap().unwrap_or_default() }
         };
         bind_device(&store, "d1", "g1").await.unwrap();
-        assert_eq!(get(META_CHAIN_EPOCH).await, "0");
+        assert_eq!(get(META_CHAIN_EPOCH).await, "", "an unused chain goes on");
         store
             .meta_set_many(&[
                 (META_SYNC_CURSOR, "ev"),

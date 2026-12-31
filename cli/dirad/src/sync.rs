@@ -22,7 +22,9 @@
 //! (DIRASH-0104), because the cloud refuses an id it holds with another payload.
 //!
 //! Which cloud may be sent to, and what its answers mean, is [`crate::cloud`]'s
-//! to say (DIRASH-0079).
+//! to say (DIRASH-0079). A resync, a nuke or a new link can come in the middle of
+//! a flush; the flush then ends, advances nothing, and the next one sends again
+//! ([`cloud::advance`], DIRASH-0105).
 
 pub(crate) use crate::cloud::SyncError;
 use crate::cloud::{self, Link};
@@ -171,6 +173,8 @@ async fn run(state: AppState, mut rx: mpsc::Receiver<()>) {
         // (WP-B7) of a small set of process-wide counters on `ProgressTracker`.
         state.progress.mark_flush_attempt();
         match outcome {
+            // The next flush is asked for already, and says how it went.
+            Ok(FlushOutcome::Reset) => {}
             Ok(outcome) => {
                 backoff = StdDuration::ZERO;
                 consecutive_failures = 0;
@@ -219,9 +223,10 @@ async fn run(state: AppState, mut rx: mpsc::Receiver<()>) {
 pub(crate) fn wait_after(err: &SyncError, current: StdDuration) -> StdDuration {
     match err {
         SyncError::Transient { retry_after, .. } => transient_wait(*retry_after, current),
-        SyncError::ReLinkRequired | SyncError::RunnerRevoked | SyncError::WrongGeneration(_) => {
-            StdDuration::ZERO
-        }
+        SyncError::ReLinkRequired
+        | SyncError::RunnerRevoked
+        | SyncError::WrongGeneration(_)
+        | SyncError::Reset => StdDuration::ZERO,
         // Identical bytes cannot succeed, so do not hot-loop them.
         SyncError::SignatureRejected(_) | SyncError::SchemaSkew(_) => MAX_BACKOFF,
         SyncError::CloudMissing(_)
@@ -317,8 +322,9 @@ impl LineageResend {
                 tracing::debug!(sessions, "sync: lineage re-send complete");
                 self.done = true;
             }
-            // Not linked or sync off: stay owed, and look again on a later tick.
-            Ok(ResendOutcome::Skipped) => {}
+            // Not linked, sync off or reset in between: stay owed, and look
+            // again on a later tick.
+            Ok(ResendOutcome::Skipped) | Err(SyncError::Reset) => {}
             Err(e) => {
                 self.backoff = match wait_after(&e, self.backoff) {
                     // Never on every tick: this pass rebuilds a month.
@@ -366,30 +372,36 @@ async fn try_pending_key_flush(state: &AppState) -> bool {
     else {
         return false; // no rotation in flight — nothing to try
     };
-    match flush(state, &pending_key, &state.http).await {
-        // Promotion requires an actual authenticated exchange with the cloud —
-        // `Synced` (a batch was accepted) or `Nothing` (the window was empty,
-        // but the cloud still validated the signature to get there). `Skipped`
-        // means `flush` never even reached the cloud (no `cloud_url` / not
-        // linked yet) — it's a local no-op, not proof the pending key works,
-        // so it must NOT promote a key we have no evidence is actually valid.
-        Ok(FlushOutcome::Synced | FlushOutcome::Nothing) => {
-            if let Err(e) = dira_core::identity::promote_pending_key(&state.store).await {
-                // Extremely unlikely (a local store write failure right after a
-                // successful network round-trip) — surface it, but still report
-                // failure so the caller's normal path retries; the pending key
-                // material is untouched, so a later attempt (this same
-                // `try_pending_key_flush`, on the next SignatureRejected) will
-                // simply re-authenticate with it and try the promote again.
-                tracing::warn!("sync: promoting pending key after a successful flush failed: {e}");
-                return false;
-            }
-            state.invalidate_device_key();
-            true
-        }
-        Ok(FlushOutcome::Skipped) => false, // never reached the cloud — no proof the key works
-        Err(_) => false, // the pending key doesn't work either — not our problem to explain
+    if !flushes_with(state, &pending_key).await {
+        return false; // the pending key doesn't work either — not our problem to explain
     }
+    if let Err(e) = dira_core::identity::promote_pending_key(&state.store).await {
+        // Extremely unlikely (a local store write failure right after a
+        // successful network round-trip) — surface it, but still report
+        // failure so the caller's normal path retries; the pending key
+        // material is untouched, so a later attempt (this same
+        // `try_pending_key_flush`, on the next SignatureRejected) will
+        // simply re-authenticate with it and try the promote again.
+        tracing::warn!("sync: promoting pending key after a successful flush failed: {e}");
+        return false;
+    }
+    state.invalidate_device_key();
+    true
+}
+
+/// Whether the cloud takes `key`. That needs an actual authenticated exchange:
+/// `Synced` (a batch was accepted) or `Nothing` (the window was empty, but the
+/// cloud still validated the signature to get there). `Skipped` means `flush`
+/// never even reached the cloud (no `cloud_url` / not linked yet): a local no-op,
+/// not proof the key works, so it must NOT promote a key we have no evidence is
+/// actually valid. `Reset` may have come before the first answer, so it says
+/// nothing either and the flush runs once more.
+async fn flushes_with(state: &AppState, key: &DeviceKey) -> bool {
+    let mut outcome = flush(state, key, &state.http).await;
+    if matches!(outcome, Ok(FlushOutcome::Reset)) {
+        outcome = flush(state, key, &state.http).await;
+    }
+    matches!(outcome, Ok(FlushOutcome::Synced | FlushOutcome::Nothing))
 }
 
 /// Second-chance self-heal for a signature rejection when NO rotation is
@@ -418,15 +430,10 @@ async fn try_reloaded_key_flush(state: &AppState, rejected: &DeviceKey) -> bool 
     if fresh.public_base64() == rejected.public_base64() {
         return false; // the store still holds the dead key — same key, same rejection
     }
-    match flush(state, &fresh, &state.http).await {
-        // Same promotion bar as `try_pending_key_flush`: only an actual
-        // authenticated round-trip proves the reloaded key works. (No
-        // promote step here — the reloaded key already IS the active one;
-        // `device_key()` cached it during the reload above.)
-        Ok(FlushOutcome::Synced | FlushOutcome::Nothing) => true,
-        Ok(FlushOutcome::Skipped) => false, // never reached the cloud — no proof
-        Err(_) => false, // the reloaded key doesn't work either — hard-stop path takes over
-    }
+    // Same promotion bar as `try_pending_key_flush`. (No promote step here — the
+    // reloaded key already IS the active one; `device_key()` cached it during the
+    // reload above.)
+    flushes_with(state, &fresh).await
 }
 
 /// One exponential-backoff ladder for BOTH device→cloud channels (attestation
@@ -602,6 +609,8 @@ enum FlushOutcome {
     Nothing,
     /// Sync is not configured (no cloud_url) or the device is not linked.
     Skipped,
+    /// Sync was reset in between ([`SyncError::Reset`]). Another flush is asked for.
+    Reset,
 }
 
 /// One sync attempt. Re-reads config/linkage each call so `dira device link`
@@ -611,12 +620,29 @@ async fn flush(
     device_key: &DeviceKey,
     client: &reqwest::Client,
 ) -> Result<FlushOutcome, SyncError> {
-    // 1. Gate on configuration, linkage and the cloud itself, every run.
+    // Gate on configuration, linkage and the cloud itself, every run.
     let Some(link) = state.cloud.open(state).await? else {
         return Ok(FlushOutcome::Skipped);
     };
+    match send_window(state, device_key, client, &link).await {
+        Err(SyncError::Reset) => {
+            tracing::info!("sync: reset in the middle of a flush; sending again");
+            // A new link comes from another process, which cannot ask for it.
+            let _ = state.sync.trigger.try_send(());
+            Ok(FlushOutcome::Reset)
+        }
+        outcome => outcome,
+    }
+}
 
-    // 2. Snapshot two independent windows — the event log and the captured-commit
+/// Send all that is owed over `link`.
+async fn send_window(
+    state: &AppState,
+    device_key: &DeviceKey,
+    client: &reqwest::Client,
+    link: &Link,
+) -> Result<FlushOutcome, SyncError> {
+    // 1. Snapshot two independent windows — the event log and the captured-commit
     //    backlog — and flush when *either* has something new. Each rides its own
     //    cursor; `until`/`art_until` are the snapshot upper bounds we advance to.
     let cursor = state
@@ -699,18 +725,18 @@ async fn flush(
         // Meeting changes ride their own restatements (a count, never a build),
         // on their own backoff: they never fail or delay this flush.
         if crate::meeting_sync::pending(state).await > 0 {
-            crate::meeting_sync::step_paced(state, device_key, client, &link).await;
+            crate::meeting_sync::step_paced(state, device_key, client, link).await;
         }
         // Day rollups still waiting (the last flush's changes, or days a late
         // event re-opened) go out on their own instead of waiting for new
         // activity to carry them.
-        if send_pending_day_rollups(state, device_key, client, &link).await? {
+        if send_pending_day_rollups(state, device_key, client, link).await? {
             return Ok(FlushOutcome::Synced);
         }
         return Ok(FlushOutcome::Nothing);
     }
 
-    // 3. Build deterministic, capped sub-batches for the window. Each chunk derives
+    // 2. Build deterministic, capped sub-batches for the window. Each chunk derives
     //    its own intervals/sessions (split only at idle breaks, so no counted gap is
     //    lost); the final chunk also carries tokens/artifacts/partial rollups.
     //    Chunking bounds request size and makes a from-scratch resync reproducible.
@@ -792,21 +818,13 @@ async fn flush(
         stamp_runtime(&mut chunk.batch.sessions);
     }
 
-    // 4. POST each chunk in order; advance the event cursor to that chunk's high-water
+    // 3. POST each chunk in order; advance the event cursor to that chunk's high-water
     //    only on its 2xx ack, so an interrupt mid-drain resumes from the last acked
     //    chunk. The final chunk's ack advances the artifact cursor and marks partials
     //    sent.
     let mut total_intervals = 0usize;
     let mut total_sessions = 0usize;
     let mut last_ack = SyncAck::default();
-    // D12: true once ANY chunk's ack in this flush has signaled a changed
-    // `dataEpoch` (the cloud's durable log was reset). From that point on we
-    // stop advancing cursors/marking partials for the REST of this flush —
-    // including the very chunk that triggered it — so the flush ends with the
-    // cursors fully blanked (via `apply_handshake`, applied per-chunk below)
-    // rather than a later chunk's success silently re-advancing them past the
-    // reset. See the comment at the gate below for the full argument.
-    let mut epoch_reset = false;
     let chunk_count = chunks.len();
     // The last event of the chunk before, to tell which events a chunk covers.
     let mut chunk_start = cursor.clone();
@@ -825,24 +843,13 @@ async fn flush(
             .unwrap_or_default(),
     );
     for chunk in chunks {
-        // A cloud data-epoch reset this flush restarted the chain and blanked
-        // the cursors: the remaining chunks go out again, freshly stamped, on
-        // the next flush. Sending them now would carry the old epoch's position
-        // and read as a fork.
-        if epoch_reset {
-            break;
-        }
+        cloud::check(&state.store, link.since).await?;
         let mut batch = chunk.batch;
         let carried_health = health.take();
         if let Some((h, _)) = &carried_health {
             batch.capture_health = Some(h.clone());
         }
-        let carried_days = day_rollups.take().unwrap_or_default();
-        let day_keys: Vec<(String, Option<String>)> = carried_days
-            .iter()
-            .map(|d| (d.day.clone(), d.repo_canonical.clone()))
-            .collect();
-        batch.day_rollups = carried_days;
+        batch.day_rollups = day_rollups.take().unwrap_or_default();
         add_session_facts(&state.store, &mut batch.sessions).await;
         chain
             .stamp(&state.store, &mut batch)
@@ -897,81 +904,40 @@ async fn flush(
         // round-trip counts toward the interval; skipped entirely for the ordinary
         // one- or two-chunk flush. See D-0020.
         let posted_at = Instant::now();
-        let resp = post_ingest(client, &link, &envelope).await?;
+        let resp = post_ingest(client, link, &envelope).await?;
 
         if resp.status().is_success() {
             let ack = cloud::ack(&state.cloud, resp, &envelope.payload.batch_id).await?;
 
-            // D12 fix: apply the advisory handshake from EVERY chunk's ack, not
-            // just the last. Previously `apply_handshake` ran once, after the
-            // whole `for` loop over chunks finished — so if chunk 1 of 3 signaled
-            // a changed `dataEpoch` but chunk 3 then failed, the function
-            // returned `Err` from inside this loop and the epoch reset was never
-            // applied at all THIS flush attempt (chunk 1's already-2xx'd body
-            // was simply dropped). The reset wasn't lost forever (the next
-            // flush's ack carries the same current epoch and would eventually
-            // trigger it), but it was needlessly delayed — this fixes that by
-            // reacting to the signal the instant we see it. `apply_handshake`
-            // is idempotent (stores the new epoch before resetting/triggering,
-            // so a same-epoch second call this flush is a no-op), so calling it
-            // once per chunk is exactly as safe as calling it once.
-            let reset_now = apply_handshake(state, &ack).await?;
-            epoch_reset = epoch_reset || reset_now;
-
-            // Once a reset has fired THIS flush, no further cursor/partial
-            // advance may happen for the rest of it — including for the
-            // triggering chunk's own high-water mark. Rationale: the epoch
-            // reset means the cloud's durable log lost everything at or before
-            // the cursor snapshotted at the TOP of this flush; blanking the
-            // cursor is meant to make the NEXT flush re-send the entire local
-            // event log from scratch to recover it. If a later chunk in this
-            // same flush were still allowed to push the cursor forward again
-            // (chunk 2/3 succeeding against the now-reset cloud), the blank
-            // would be silently undone before this flush even returns, and the
-            // pre-flush backlog the reset needs recovered would never get
-            // re-sent. Already-POSTed chunks are NOT re-sent within this same
-            // flush (no rollback) — they'll simply be re-sent, harmlessly
-            // idempotent, on the next (triggered) flush along with everything
-            // else. Nothing is ever lost; the only cost is some redundant
-            // re-transmission, exactly the tradeoff the pre-existing
-            // single-shot version already accepted.
-            if !epoch_reset {
-                // Not everything arrived: this chunk stays owed, and so does the
-                // rest of the window, until it was sent often enough.
-                cloud::settle(state, sent, &ack).await?;
-                chain
-                    .advance(&state.store, batch_hash)
-                    .await
-                    .map_err(SyncError::Fatal)?;
-                if let Some((_, snapshot)) = carried_health {
-                    crate::spool::mark_reported(snapshot);
-                }
-                // Mark the sent days first, then record this chunk's own
-                // content, so a day this chunk changed is marked again.
-                if let Err(e) = state.store.mark_day_rollups_sent(&day_keys).await {
-                    tracing::debug!("mark day rollups sent: {e}");
-                }
-                if let Err(e) = state.store.record_acked_batch(&envelope.payload).await {
-                    tracing::debug!("record acked batch for day rollups: {e}");
-                }
-                // Row cursors advance on the chunk that CARRIED the rows, to the
-                // watermark that chunk covered — not on `is_last`, and never to
-                // the flush-wide snapshot bound. Gating these on the final chunk
-                // made progress depend on an unbounded run of consecutive
-                // successes: a 49-chunk token drain against the cloud's 30/min
-                // ingest budget recorded nothing at all and restarted at row 1
-                // forever (#88), and any mid-drain restart cost the whole
-                // backlog the same way. See D-0020.
-                bounds
-                    .advance(&state.store)
-                    .await
-                    .map_err(SyncError::Fatal)?;
-                // Partial rollups are a live-registry snapshot, not a cursor over
-                // stored rows, so they stay on the final chunk. See D-0020.
-                if is_last && !partials.is_empty() {
-                    if let Ok(mut reg) = state.sessions.lock() {
-                        reg.mark_partials_sent(&partials);
-                    }
+            // From EVERY chunk's ack, not just the last: a later chunk may fail,
+            // and a changed epoch ends the flush here. Everything goes out again,
+            // this chunk included, which the cloud merges by id (D12).
+            apply_handshake(state, link, &ack).await?;
+            // Not everything arrived: this chunk stays owed, and so does the
+            // rest of the window, until it was sent often enough.
+            cloud::settle(state, link.since, sent, &ack).await?;
+            chain.advance(&state.store, link.since, batch_hash).await?;
+            if let Some((_, snapshot)) = carried_health {
+                crate::spool::mark_reported(snapshot);
+            }
+            let days = state.store.acknowledge_days(link.since, &envelope.payload);
+            if let Err(e) = days.await {
+                tracing::debug!("record acked batch for day rollups: {e}");
+            }
+            // Row cursors advance on the chunk that CARRIED the rows, to the
+            // watermark that chunk covered — not on `is_last`, and never to
+            // the flush-wide snapshot bound. Gating these on the final chunk
+            // made progress depend on an unbounded run of consecutive
+            // successes: a 49-chunk token drain against the cloud's 30/min
+            // ingest budget recorded nothing at all and restarted at row 1
+            // forever (#88), and any mid-drain restart cost the whole
+            // backlog the same way. See D-0020.
+            bounds.advance(&state.store, link.since).await?;
+            // Partial rollups are a live-registry snapshot, not a cursor over
+            // stored rows, so they stay on the final chunk. See D-0020.
+            if is_last && !partials.is_empty() {
+                if let Ok(mut reg) = state.sessions.lock() {
+                    reg.mark_partials_sent(&partials);
                 }
             }
             crate::quarantine::clear_streak(&state.store).await;
@@ -994,9 +960,8 @@ async fn flush(
         // The cloud judged this exact chunk, repeatedly: step past it instead of
         // retrying forever (DIRASH-0049). Nothing else ever counts, least of all
         // a cloud that is missing or another one.
-        if !epoch_reset
-            && cloud::set_aside(state, crate::quarantine::META_POISON, &bounds, &err).await?
-        {
+        let streak = crate::quarantine::META_POISON;
+        if cloud::set_aside(state, link.since, streak, &bounds, &err).await? {
             tracing::warn!(
                 reason = %err,
                 cursor = cursor_event_id.as_deref().unwrap_or(""),
@@ -1004,10 +969,7 @@ async fn flush(
                  moved past (see `dira doctor`)",
                 crate::quarantine::THRESHOLD
             );
-            bounds
-                .advance(&state.store)
-                .await
-                .map_err(SyncError::Fatal)?;
+            bounds.advance(&state.store, link.since).await?;
             continue;
         }
         return Err(err);
@@ -1034,7 +996,7 @@ async fn flush(
     );
     // Meeting changes after the event chunks (restatements), on
     // their own backoff: a failure there never fails this flush.
-    crate::meeting_sync::step_paced(state, device_key, client, &link).await;
+    crate::meeting_sync::step_paced(state, device_key, client, link).await;
     Ok(FlushOutcome::Synced)
 }
 
@@ -1189,14 +1151,9 @@ async fn resend_lineage(
         }
     }
 
-    state
-        .store
-        .meta_set(
-            META_LINEAGE_RULES_VERSION,
-            &LINEAGE_RULES_VERSION.to_string(),
-        )
-        .await
-        .map_err(|e| SyncError::Fatal(format!("write lineage rules version: {e}")))?;
+    let version = LINEAGE_RULES_VERSION.to_string();
+    let marker = [(META_LINEAGE_RULES_VERSION, version.as_str())];
+    cloud::advance(&state.store, link.since, &marker).await?;
     tracing::info!(
         sessions = sent,
         version = LINEAGE_RULES_VERSION,
@@ -1207,76 +1164,56 @@ async fn resend_lineage(
 
 /// Apply what an acknowledgement says beyond the batch itself.
 ///
-/// - **Epoch**: if the cloud's `dataEpoch` differs from the one we last stored (and
-///   we *had* stored one), the cloud's durable log was reset → blank both cursors so
-///   the next flush re-sends from scratch, store the new epoch FIRST (so this fires
-///   exactly once), and nudge a flush. Safe & idempotent: the cloud merges rows by
-///   id, so a full re-send never double-counts.
+/// - **Epoch**: see [`note_data_epoch`]. `Err(Reset)` when it changed: nothing
+///   that was sent before is worth recording.
 /// - **Watermark**: cache `syncedBatchId` for an honest `dira device status`. Display
 ///   only — never an automatic rewind (recovery is the cloud reconciler + a manual
 ///   `dira device resync`).
-///
-/// Called once per chunk ack (D12; see the call site in `flush`) — idempotent
-/// within a single flush, since the second and later calls in the same flush
-/// see `stored == epoch` (already updated by the first) and take the no-op
-/// branch. Returns `true` exactly when THIS call is the one that triggered the
-/// cursor blank, so the caller can gate its own cursor-advance logic on it.
-async fn apply_handshake(state: &AppState, ack: &SyncAck) -> Result<bool, SyncError> {
+async fn apply_handshake(state: &AppState, link: &Link, ack: &SyncAck) -> Result<(), SyncError> {
     use dira_core::sync::META_CLOUD_WATERMARK;
-    let mut reset = false;
     if let Some(epoch) = ack.data_epoch.as_deref() {
-        reset = note_data_epoch(state, epoch)
-            .await
-            .map_err(SyncError::Fatal)?;
+        if note_data_epoch(state, link, epoch).await? {
+            return Err(SyncError::Reset);
+        }
     }
     if let Some(wm) = ack.synced_batch_id.as_deref() {
-        // Display-only cache; never drives a rewind.
-        let _ = state.store.meta_set(META_CLOUD_WATERMARK, wm).await;
+        cloud::advance(&state.store, link.since, &[(META_CLOUD_WATERMARK, wm)]).await?;
     }
-    Ok(reset)
+    Ok(())
 }
 
 /// Adopt/compare the cloud's `dataEpoch`. On a CHANGE (the cloud's durable log
-/// was reset), blank every sync cursor — both attestation cursors AND the four
-/// knowledge cursors — and nudge both tasks, so the whole device re-sends from
-/// scratch as one coherent wipe-and-resync. Shared by the attestation ack path
-/// ([`apply_handshake`]) and the knowledge ack path
+/// was reset), start over: every sync cursor blank, a new batch chain, and a nudge
+/// for both tasks, so the whole device re-sends from scratch. Shared by the
+/// attestation ack path ([`apply_handshake`]) and the knowledge ack path
 /// (`crate::knowledge_sync::post_chunks`): whichever channel sees the new
 /// epoch first resets both. Returns `true` exactly when THIS call performed
 /// the reset.
-pub(crate) async fn note_data_epoch(state: &AppState, epoch: &str) -> Result<bool, String> {
+pub(crate) async fn note_data_epoch(
+    state: &AppState,
+    link: &Link,
+    epoch: &str,
+) -> Result<bool, SyncError> {
     use dira_core::sync::META_LAST_EPOCH;
 
     let stored = state
         .store
         .meta_get(META_LAST_EPOCH)
         .await
-        .map_err(|e| format!("read epoch: {e}"))?
+        .map_err(|e| SyncError::Fatal(format!("read epoch: {e}")))?
         .filter(|s| !s.is_empty());
     match stored.as_deref() {
+        // First epoch we've seen — adopt it, no action.
         None => {
-            // First epoch we've seen — adopt it, no action.
-            state
-                .store
-                .meta_set(META_LAST_EPOCH, epoch)
-                .await
-                .map_err(|e| format!("store epoch: {e}"))?;
+            cloud::advance(&state.store, link.since, &[(META_LAST_EPOCH, epoch)]).await?;
             Ok(false)
         }
         Some(prev) if prev != epoch => {
-            // The epoch last: a crash before it leaves none, and the next ack
-            // adopts one with every cursor already blank.
-            dira_core::sync::forget_acknowledgements(&state.store)
+            // An answer from before a reset names the log of the cloud before it.
+            cloud::check(&state.store, link.since).await?;
+            dira_core::sync::start_over(&state.store, epoch)
                 .await
-                .map_err(|e| format!("reset cursors: {e}"))?;
-            // The cloud lost its log: start a new batch-chain epoch too
-            // (DIRASH-0052), so the re-sent history forms a fresh chain.
-            crate::chain::Chain::restart(&state.store).await?;
-            state
-                .store
-                .meta_set(META_LAST_EPOCH, epoch)
-                .await
-                .map_err(|e| format!("store epoch: {e}"))?;
+                .map_err(|e| SyncError::Fatal(format!("start over: {e}")))?;
             tracing::warn!(
                 epoch = epoch,
                 "sync: cloud data epoch changed (cloud was reset) — re-sending from scratch"
@@ -1345,6 +1282,7 @@ pub(crate) async fn post_chained(
     mut batch: dira_contract::AttestationBatch,
     sent: cloud::Sent<'_>,
 ) -> Result<(), SyncError> {
+    cloud::check(&state.store, link.since).await?;
     chain
         .stamp(&state.store, &mut batch)
         .await
@@ -1367,12 +1305,10 @@ pub(crate) async fn post_chained(
         return Err(cloud::refusal(&state.cloud, resp).await);
     }
     let ack = cloud::ack(&state.cloud, resp, &envelope.payload.batch_id).await?;
-    cloud::settle(state, sent, &ack).await?;
-    chain
-        .advance(&state.store, batch_hash)
-        .await
-        .map_err(SyncError::Fatal)?;
-    if let Err(e) = state.store.record_acked_batch(&envelope.payload).await {
+    cloud::settle(state, link.since, sent, &ack).await?;
+    chain.advance(&state.store, link.since, batch_hash).await?;
+    let days = state.store.acknowledge_days(link.since, &envelope.payload);
+    if let Err(e) = days.await {
         tracing::debug!("record acked batch for day rollups: {e}");
     }
     Ok(())
@@ -1433,11 +1369,6 @@ async fn send_pending_day_rollups(
             .min(),
     };
     post_chained(state, device_key, client, link, &mut chain, batch, sent).await?;
-    state
-        .store
-        .mark_day_rollups_sent(&keys)
-        .await
-        .map_err(|e| SyncError::Fatal(format!("mark day rollups: {e}")))?;
     Ok(true)
 }
 
@@ -1518,7 +1449,10 @@ mod tests {
     const OK_INGEST: &str = dira_testkit::ACK;
 
     /// A minimal single-event window for `flush` to have something to send.
-    fn test_event(session: &str, at: time::OffsetDateTime) -> dira_core::model::RawEvent {
+    pub(super) fn test_event(
+        session: &str,
+        at: time::OffsetDateTime,
+    ) -> dira_core::model::RawEvent {
         test_event_with_id(&ulid::Ulid::generate().to_string(), session, at)
     }
 
@@ -2135,7 +2069,7 @@ mod tests {
 
     /// Seed `n` token rows on one session, ordered by rowid. `turn-<rowid>` ids make
     /// the assertion about *which* rows reached the wire readable.
-    async fn seed_token_rows(state: &AppState, n: usize) {
+    pub(super) async fn seed_token_rows(state: &AppState, n: usize) {
         for i in 0..n {
             let turn = dira_core::tokens::TokenTurn {
                 request_id: None,
@@ -3622,7 +3556,7 @@ mod tests {
     /// What a cloud that merges by id holds after these requests: the human
     /// seconds of every interval, the agent seconds of every session, and how
     /// many usage rows and commits there are.
-    fn merged(bodies: &[String]) -> (u64, u64, usize, usize) {
+    pub(super) fn merged(bodies: &[String]) -> (u64, u64, usize, usize) {
         let mut rows: [std::collections::BTreeMap<String, u64>; 4] = Default::default();
         for p in bodies.iter().map(|b| payload_of(b)) {
             for (rows, (list, id, amount)) in rows.iter_mut().zip([
@@ -3744,7 +3678,11 @@ mod tests {
             token_rowid: Some(1),
         };
         for _ in 0..crate::quarantine::THRESHOLD {
-            crate::quarantine::note_rejection(&state.store, &bounds, "422").await;
+            let since = state.store.reset_mark().await.unwrap();
+            let key = crate::quarantine::META_POISON;
+            crate::quarantine::note_rejection(&state.store, since, key, &bounds, "422")
+                .await
+                .unwrap();
         }
         for (from, left) in [(Some("0".to_string()), 1), (None, 0)] {
             crate::control::dispatch(&state, dira_core::protocol::Request::ResyncCursor { from })
@@ -3765,6 +3703,7 @@ mod tests {
             records_missing: missing,
             ..Default::default()
         };
+        let since = state.store.reset_mark().await.unwrap();
         let send = |position: &str, missing| {
             let about = cloud::Sent {
                 stream: "lineage",
@@ -3772,7 +3711,7 @@ mod tests {
                 since: None,
             };
             let (state, ack) = (&state, ack(missing));
-            async move { cloud::settle(state, about, &ack).await }
+            async move { cloud::settle(state, since, about, &ack).await }
         };
         let mut runs = 0;
         loop {
@@ -3881,7 +3820,7 @@ mod tests {
 
     /// A linked state holding one ended agent session (`done`) and one live
     /// session whose compaction-style end is followed by more work (`live`).
-    async fn state_with_ended_and_live_sessions(cloud: &MockCloud) -> AppState {
+    pub(super) async fn state_with_ended_and_live_sessions(cloud: &MockCloud) -> AppState {
         use dira_core::model::EventKind::*;
         let store = dira_core::Store::open_in_memory().await.unwrap();
         dira_core::identity::bind_device(&store, "01TESTDEVICE", dira_testkit::GENERATION)
@@ -3930,7 +3869,7 @@ mod tests {
             .unwrap()
     }
 
-    fn payload_of(body: &str) -> serde_json::Value {
+    pub(super) fn payload_of(body: &str) -> serde_json::Value {
         serde_json::from_str::<serde_json::Value>(body).unwrap()["payload"].clone()
     }
 
@@ -4087,6 +4026,9 @@ mod tests {
         assert!(cloud.requests(INGEST).is_empty());
     }
 }
+
+#[cfg(test)]
+mod reset_tests;
 
 #[cfg(test)]
 mod zstd_tests {

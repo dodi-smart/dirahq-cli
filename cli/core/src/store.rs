@@ -38,9 +38,11 @@ mod compat;
 mod history;
 mod meetings;
 mod otel;
+mod reset;
 pub use history::{agent_seconds, Compacted, HumanSignal, SessionHistory};
 pub use meetings::{wire_str, DetectionConfidence, MeetingState, NewMeeting, StoredMeeting};
 pub use otel::{OtelCursor, OtelWritten};
+pub use reset::ResetMark;
 
 impl Store {
     /// Refuse a store file dira 1.0 did not write (DIRASH-0080). Reads a few
@@ -681,27 +683,27 @@ impl Store {
     /// transaction so the two tables are never left half-cleared.
     ///
     /// Device identity (`device_id`, `device_pubkey_b64`, `device_secret_b64`) and
-    /// the `bearer` token in `meta` are deliberately **kept** — only stats are
-    /// nuked, so the device stays linked. The sync cursor is reset (cleared) so
-    /// the next sync run starts from an empty log rather than skipping the (now
-    /// gone) backlog.
+    /// the `bearer` token in `meta` are deliberately **kept**: only stats are
+    /// nuked, so the device stays linked. It is a sync reset too: everything the
+    /// cloud acknowledged is forgotten and a new batch chain starts.
     pub async fn nuke(&self) -> Result<(u64, u64), Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut reset = self.begin_reset().await?;
+        let tx = &mut reset.tx;
         let events = sqlx::query("DELETE FROM events")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected();
         let tokens = sqlx::query("DELETE FROM token_usage")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected();
         // Captured commits + their per-repo watermarks are stats too — wipe them so
         // a clean slate re-backfills from the current HEAD rather than re-shipping.
         sqlx::query("DELETE FROM artifacts")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query("DELETE FROM repo_baseline")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         // Everything else derived from capture goes too, compacted history
         // included, so a nuked slate reports from an empty history.
@@ -722,81 +724,39 @@ impl Store {
             "DELETE FROM day_tokens",
             "DELETE FROM day_commits",
             "DELETE FROM day_rollup_state",
-            // Meetings: detected spans are local state too, and the
-            // meeting sync cursor starts over with them. The change sequence's
-            // high-water mark (`meeting_seq`) is kept, so a new change is
-            // always past anything sync saw before.
+            // Meetings: detected spans are local state too. The change
+            // sequence's high-water mark (`meeting_seq`) is kept, so a new change
+            // is always past anything sync saw before.
             "DELETE FROM meetings",
-            "DELETE FROM meta WHERE key = 'meeting_cursor'",
         ] {
-            sqlx::query(sql).execute(&mut *tx).await?;
+            sqlx::query(sql).execute(&mut **tx).await?;
         }
         // Per-session token offsets (Phase 1c capture watermarks, meta keys
         // `token_offset:<session_id>`) are stats too — clear them so a nuked
         // slate re-captures token usage from the start of each session's
         // transcript rather than skipping past the (now gone) baseline.
         sqlx::query("DELETE FROM meta WHERE key LIKE 'token_offset:%'")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         // The prologue fingerprints are those offsets' siblings — they identify
         // WHICH file each offset belonged to. A fingerprint outliving its offset
         // is harmless (an absent offset already means "read from the top"), but
         // leaving them behind is drift, and `nuke` means a clean slate.
         sqlx::query("DELETE FROM meta WHERE key LIKE 'token_fp:%'")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        // Reset the sync cursors in the same transaction so they can't point past
-        // the wiped tables. We blank them rather than delete the keys to keep reads
-        // simple.
-        //
-        // For the two rowid cursors this is load-bearing, not tidiness: emptying a
-        // table lets SQLite hand out rowid 1 again to the next insert, so a cursor
-        // left at the old high-water mark would silently skip every re-captured row.
-        // For `token_usage` that would re-create the exact defect
-        // `META_TOKEN_CURSOR` exists to fix, since `nuke` also clears the
-        // `token_offset:%` watermarks above and thus guarantees a full re-import.
-        // A wipe starts a new batch-chain epoch at seq 0 (DIRASH-0052): the
-        // cloud keys a chain by (device, epoch), and restarting seq 0 in the
-        // old epoch would collide with batches it already holds.
-        sqlx::query(
-            "INSERT INTO meta (key, value) VALUES (?1, '1')
-             ON CONFLICT(key) DO UPDATE SET value = CAST(COALESCE(NULLIF(value, ''), '0') AS INTEGER) + 1",
-        )
-        .bind(crate::sync::META_CHAIN_EPOCH)
-        .execute(&mut *tx)
-        .await?;
         sqlx::query("DELETE FROM meta WHERE key = ?1")
             .bind(history::META_COMPACTED_BEFORE)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-        for key in [
-            crate::sync::META_BATCH_SEQ,
-            crate::sync::META_BATCH_PREV_HASH,
-            crate::sync::META_SYNC_CURSOR,
-            crate::sync::META_ARTIFACTS_CURSOR,
-            crate::sync::META_TOKEN_CURSOR,
-            crate::sync::META_LAST_EPOCH,
-            crate::sync::META_CLOUD_WATERMARK,
-            crate::sync::gaps::META_SYNC_GAPS,
-            crate::sync::knowledge::META_KNOWLEDGE_DECISION_CURSOR,
-            crate::sync::knowledge::META_KNOWLEDGE_SPEC_CURSOR,
-            crate::sync::knowledge::META_KNOWLEDGE_TRAILER_CURSOR,
-            crate::sync::knowledge::META_KNOWLEDGE_GUARD_CURSOR,
-        ] {
-            sqlx::query(
-                "INSERT INTO meta (key, value) VALUES (?1, '')
-                 ON CONFLICT(key) DO UPDATE SET value = ''",
-            )
-            .bind(key)
-            .execute(&mut *tx)
-            .await?;
-        }
-        // Acknowledged loop lints (DIRASH-0070) are per-repo cursors too.
-        sqlx::query("DELETE FROM meta WHERE substr(key, 1, length(?1)) = ?1")
-            .bind(crate::sync::knowledge::META_KNOWLEDGE_LOOP_LINT_PREFIX)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
+        // In the same transaction, so that no cursor can point past the wiped
+        // tables. For the two rowid cursors this is load-bearing, not tidiness:
+        // emptying a table lets SQLite hand out rowid 1 again to the next insert,
+        // so a cursor left at the old high-water mark would silently skip every
+        // re-captured row.
+        reset.forget_acknowledgements().await?;
+        reset.restart_chain().await?;
+        reset.commit().await?;
         Ok((events, tokens))
     }
 
@@ -3368,6 +3328,34 @@ impl Store {
         batch: &dira_contract::AttestationBatch,
     ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
+        Self::record_acked(&mut tx, batch).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Bring the day ledger up to date with an acknowledged batch: the day
+    /// rollups in it are sent, then its own rows are recorded, so a day this very
+    /// batch changed is owed again. Does nothing after a reset (DIRASH-0105).
+    pub async fn acknowledge_days(
+        &self,
+        since: ResetMark,
+        batch: &dira_contract::AttestationBatch,
+    ) -> Result<(), Error> {
+        let Some(mut tx) = self.begin_since(since).await? else {
+            return Ok(());
+        };
+        for d in &batch.day_rollups {
+            Self::mark_day_sent(&mut tx, &d.day, d.repo_canonical.as_deref()).await?;
+        }
+        Self::record_acked(&mut tx, batch).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn record_acked(
+        tx: &mut sqlx::SqliteConnection,
+        batch: &dira_contract::AttestationBatch,
+    ) -> Result<(), Error> {
         let mut days: std::collections::BTreeSet<(String, String)> = Default::default();
         // A batch that restates windows (a meeting re-decompose)
         // replaces this device's intervals inside its region (the windows plus
@@ -3572,7 +3560,6 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -3732,15 +3719,24 @@ impl Store {
     ) -> Result<(), Error> {
         let mut tx = self.pool.begin().await?;
         for (day, repo) in keys {
-            sqlx::query(
-                "UPDATE day_rollup_state SET dirty = 0, revision = revision + 1 WHERE day = ?1 AND repo = ?2",
-            )
-            .bind(day)
-            .bind(repo.clone().unwrap_or_default())
-            .execute(&mut *tx)
-            .await?;
+            Self::mark_day_sent(&mut tx, day, repo.as_deref()).await?;
         }
         tx.commit().await?;
+        Ok(())
+    }
+
+    async fn mark_day_sent(
+        tx: &mut sqlx::SqliteConnection,
+        day: &str,
+        repo: Option<&str>,
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "UPDATE day_rollup_state SET dirty = 0, revision = revision + 1 WHERE day = ?1 AND repo = ?2",
+        )
+        .bind(day)
+        .bind(repo.unwrap_or_default())
+        .execute(tx)
+        .await?;
         Ok(())
     }
 }

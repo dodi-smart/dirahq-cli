@@ -207,13 +207,13 @@ async fn events_behind_a_gap_are_not_compacted() {
         records_missing: 1,
         since: Some(old.format(&Rfc3339).unwrap()),
     };
-    note(&state.store, gap).await.unwrap();
+    let mark = state.store.reset_mark().await.unwrap();
+    assert!(note(&state.store, mark, gap).await.unwrap());
 
     let swept = dirad::maintenance_sweep(&state, 1, &mut false).await;
     assert_eq!(swept.deleted, 1, "only the event from before the gap");
-    dira_core::sync::gaps::close(&state.store, "events", "0/1")
-        .await
-        .unwrap();
+    let closed = dira_core::sync::gaps::close(&state.store, mark, "events", "0/1").await;
+    assert!(closed.unwrap());
     let swept = dirad::maintenance_sweep(&state, 1, &mut false).await;
     assert_eq!(swept.deleted, 1);
 }

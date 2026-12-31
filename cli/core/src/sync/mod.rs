@@ -52,36 +52,39 @@ pub fn client_info() -> dira_contract::ClientInfo {
         .clone()
 }
 
-/// Forget everything a cloud acknowledged, so all this device holds goes out
-/// again: to another cloud after a new link, or to the same one after it lost
-/// data ([`dira_contract::SyncAck::data_epoch`]). Receivers upsert, so it never
-/// counts twice. The batch chain is the caller's.
+/// Forget everything the cloud acknowledged, so all this device holds goes out
+/// again, further along the same batch chain: a full `dira device resync`.
+/// Receivers upsert, so it never counts twice.
+///
+/// This, [`rewind_events`], [`start_over`], [`crate::identity::bind_device`] and
+/// `Store::nuke` are the sync resets. A flush they land in the middle of advances
+/// nothing any more (DIRASH-0105).
 pub async fn forget_acknowledgements(store: &crate::Store) -> Result<(), crate::Error> {
-    use knowledge::*;
-    store
-        .meta_set_many(&[
-            (META_SYNC_CURSOR, ""),
-            (META_ARTIFACTS_CURSOR, ""),
-            (META_TOKEN_CURSOR, ""),
-            (META_MEETING_CURSOR, "0"),
-            (META_CLOUD_WATERMARK, ""),
-            (META_LAST_EPOCH, ""),
-            // Everything goes out again, what was missing or refused included.
-            (gaps::META_SYNC_GAPS, ""),
-            (META_SYNC_QUARANTINE, ""),
-            (META_KNOWLEDGE_DECISION_CURSOR, ""),
-            (META_KNOWLEDGE_SPEC_CURSOR, ""),
-            (META_KNOWLEDGE_TRAILER_CURSOR, ""),
-            (META_KNOWLEDGE_GUARD_CURSOR, ""),
-        ])
-        .await?;
-    // Per-repo snapshots: acknowledged loop lints (DIRASH-0070), and when the
-    // coverage counts were last sent.
-    for prefix in [META_KNOWLEDGE_LOOP_LINT_PREFIX, META_KNOWLEDGE_STATS_PREFIX] {
-        store.meta_delete_prefix(prefix).await?;
-    }
-    Ok(())
+    let mut reset = store.begin_reset().await?;
+    reset.forget_acknowledgements().await?;
+    reset.commit().await
 }
+
+/// Move the event cursor back to `event_id`, and nothing else (D-0018).
+pub async fn rewind_events(store: &crate::Store, event_id: &str) -> Result<(), crate::Error> {
+    let mut reset = store.begin_reset().await?;
+    reset.set(META_SYNC_CURSOR, event_id).await?;
+    reset.commit().await
+}
+
+/// The cloud lost its log and reports another `data_epoch`: send everything again
+/// in a new batch chain ([`dira_contract::SyncAck::data_epoch`]).
+pub async fn start_over(store: &crate::Store, data_epoch: &str) -> Result<(), crate::Error> {
+    let mut reset = store.begin_reset().await?;
+    reset.forget_acknowledgements().await?;
+    reset.restart_chain().await?;
+    reset.set(META_LAST_EPOCH, data_epoch).await?;
+    reset.commit().await
+}
+
+/// `meta` key: how many sync resets this store has seen. Written by
+/// `Store::begin_reset` only.
+pub(crate) const META_SYNC_RESETS: &str = "sync_resets";
 
 /// `meta` key: the last event id confirmed-synced to the cloud. The window for a
 /// flush is `(cursor, max_event_id]`. Lives here (rather than in the daemon) so

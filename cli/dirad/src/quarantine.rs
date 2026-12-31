@@ -14,6 +14,8 @@
 //! this device's own cloud judged this batch. A cloud that is missing (404, 410)
 //! or another one never counts (DIRASH-0079).
 
+use crate::cloud::{self, SyncError};
+use dira_core::store::ResetMark;
 use dira_core::Store;
 use serde::{Deserialize, Serialize};
 
@@ -38,27 +40,19 @@ impl ChunkBounds {
     /// marks. The one place a flush advances them, whether the chunk was
     /// acknowledged or stepped past (D-0020: per chunk, never the flush-wide
     /// bound).
-    pub async fn advance(&self, store: &Store) -> Result<(), String> {
+    pub(crate) async fn advance(&self, store: &Store, since: ResetMark) -> Result<(), SyncError> {
         use dira_core::sync::{META_ARTIFACTS_CURSOR, META_SYNC_CURSOR, META_TOKEN_CURSOR};
-        if let Some(ev) = &self.event_cursor {
-            store
-                .meta_set(META_SYNC_CURSOR, ev)
-                .await
-                .map_err(|e| format!("advance cursor: {e}"))?;
-        }
-        if let Some(u) = self.artifact_rowid {
-            store
-                .meta_set(META_ARTIFACTS_CURSOR, &u.to_string())
-                .await
-                .map_err(|e| format!("advance artifacts cursor: {e}"))?;
-        }
-        if let Some(u) = self.token_rowid {
-            store
-                .meta_set(META_TOKEN_CURSOR, &u.to_string())
-                .await
-                .map_err(|e| format!("advance token cursor: {e}"))?;
-        }
-        Ok(())
+        let artifact = self.artifact_rowid.map(|n| n.to_string());
+        let token = self.token_rowid.map(|n| n.to_string());
+        let moved: Vec<(&str, &str)> = [
+            (META_SYNC_CURSOR, &self.event_cursor),
+            (META_ARTIFACTS_CURSOR, &artifact),
+            (META_TOKEN_CURSOR, &token),
+        ]
+        .into_iter()
+        .filter_map(|(key, to)| Some((key, to.as_deref()?)))
+        .collect();
+        cloud::advance(store, since, &moved).await
     }
 }
 
@@ -76,26 +70,20 @@ pub struct Entry {
     pub bounds: ChunkBounds,
 }
 
-/// Record a content rejection of `bounds`. Returns `Some(bounds)` when this was
+/// Record a content rejection of `bounds` on `streak_key`. `true` when this was
 /// the [`THRESHOLD`]th in a row for the same chunk and the caller must advance
 /// the cursors past it. The quarantine entry is already written by then.
-pub async fn note_rejection(
+///
+/// A producer with its own cursor (meeting restatements) has its own streak key,
+/// so that the flush's successes do not reset it, nor the other way round.
+pub(crate) async fn note_rejection(
     store: &Store,
-    bounds: &ChunkBounds,
-    reason: &str,
-) -> Option<ChunkBounds> {
-    note_rejection_on(store, META_POISON, bounds, reason).await
-}
-
-/// [`note_rejection`] on its own streak key, so a producer with its own cursor
-/// (meeting restatements) is neither reset by the flush's successes nor resets
-/// them.
-pub async fn note_rejection_on(
-    store: &Store,
+    since: ResetMark,
     streak_key: &str,
     bounds: &ChunkBounds,
     reason: &str,
-) -> Option<ChunkBounds> {
+) -> Result<bool, SyncError> {
+    let json = |e| SyncError::Fatal(format!("record a refused chunk: {e}"));
     let prev: Option<Poison> = store
         .meta_get(streak_key)
         .await
@@ -107,14 +95,10 @@ pub async fn note_rejection_on(
         _ => 1,
     };
     if count < THRESHOLD {
-        let p = Poison {
-            bounds: bounds.clone(),
-            count,
-        };
-        if let Ok(s) = serde_json::to_string(&p) {
-            let _ = store.meta_set(streak_key, &s).await;
-        }
-        return None;
+        let bounds = bounds.clone();
+        let streak = serde_json::to_string(&Poison { bounds, count }).map_err(json)?;
+        cloud::advance(store, since, &[(streak_key, &streak)]).await?;
+        return Ok(false);
     }
     let mut list = entries(store).await;
     list.push(Entry {
@@ -126,11 +110,10 @@ pub async fn note_rejection_on(
         let drop = list.len() - KEEP;
         list.drain(..drop);
     }
-    if let Ok(s) = serde_json::to_string(&list) {
-        let _ = store.meta_set(META_QUARANTINE, &s).await;
-    }
-    let _ = store.meta_set(streak_key, "").await;
-    Some(bounds.clone())
+    let list = serde_json::to_string(&list).map_err(json)?;
+    let pairs = [(META_QUARANTINE, list.as_str()), (streak_key, "")];
+    cloud::advance(store, since, &pairs).await?;
+    Ok(true)
 }
 
 /// Forget a pending rejection streak (a chunk went through).
@@ -161,18 +144,19 @@ mod tests {
         }
     }
 
+    async fn reject(store: &Store, ev: &str) -> bool {
+        let since = store.reset_mark().await.unwrap();
+        let noted = note_rejection(store, since, META_POISON, &bounds(ev), "400 bad row").await;
+        noted.unwrap()
+    }
+
     #[tokio::test]
     async fn steps_past_only_after_the_threshold_for_the_same_chunk() {
         let store = Store::open_in_memory().await.unwrap();
         for _ in 1..THRESHOLD {
-            assert!(note_rejection(&store, &bounds("A"), "400 bad row")
-                .await
-                .is_none());
+            assert!(!reject(&store, "A").await);
         }
-        assert_eq!(
-            note_rejection(&store, &bounds("A"), "400 bad row").await,
-            Some(bounds("A"))
-        );
+        assert!(reject(&store, "A").await);
         let list = entries(&store).await;
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].bounds, bounds("A"));
@@ -182,12 +166,12 @@ mod tests {
     async fn a_different_chunk_or_a_success_resets_the_streak() {
         let store = Store::open_in_memory().await.unwrap();
         for _ in 1..THRESHOLD {
-            note_rejection(&store, &bounds("A"), "x").await;
+            reject(&store, "A").await;
         }
-        assert!(note_rejection(&store, &bounds("B"), "x").await.is_none());
+        assert!(!reject(&store, "B").await);
         clear_streak(&store).await;
         for _ in 1..THRESHOLD {
-            assert!(note_rejection(&store, &bounds("B"), "x").await.is_none());
+            assert!(!reject(&store, "B").await);
         }
         assert!(entries(&store).await.is_empty());
     }

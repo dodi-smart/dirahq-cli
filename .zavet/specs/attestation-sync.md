@@ -1,6 +1,6 @@
 ---
 title: Attestation sync and session rollups
-version: 17
+version: 18
 origin: session
 verified: false
 confidence: high
@@ -9,6 +9,7 @@ paths:
   - cli/core/src/sync/batch.rs
   - cli/core/src/store.rs
   - cli/core/src/store/history.rs
+  - cli/core/src/store/reset.rs
   - cli/core/src/stored_at.rs
   - cli/dirad/src/sync.rs
   - cli/dirad/src/state.rs
@@ -22,7 +23,7 @@ paths:
   - cli/core/src/sync/meetings.rs
   - cli/dirad/src/meeting_sync.rs
   - cli/dirad/src/quarantine.rs
-decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0043, DIRASH-0046, DIRASH-0049, DIRASH-0062, DIRASH-0063, DIRASH-0077, DIRASH-0079, DIRASH-0081, DIRASH-0082, DIRASH-0083, DIRASH-0084, DIRASH-0086, DIRASH-0087, DIRASH-0102, DIRASH-0103, DIRASH-0104]
+decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0043, DIRASH-0046, DIRASH-0049, DIRASH-0062, DIRASH-0063, DIRASH-0077, DIRASH-0079, DIRASH-0081, DIRASH-0082, DIRASH-0083, DIRASH-0084, DIRASH-0086, DIRASH-0087, DIRASH-0102, DIRASH-0103, DIRASH-0104, DIRASH-0105]
 ---
 
 ## Overview
@@ -72,7 +73,7 @@ single flush window (issue #40).
     new it is another batch at the same `seq`, and the cloud takes both. The
     larger id wins there, so the daemon makes the later one larger.
   - **Reset.** `nuke`, a changed `dataEpoch` and a new link start a new epoch at
-    seq 0.
+    seq 0. A chain on which nothing was acknowledged goes on after a new link.
   - **State.** Kept in `meta` as `batch_seq`, `batch_prev_hash` and
     `chain_epoch`. `batch_attempt` holds the last stamped batch's place, content
     hash, id and time.
@@ -84,6 +85,14 @@ single flush window (issue #40).
   counts, but takes `role`, `repos` and `workspaceRef` as sent: for a session
   whose first events are compacted, those come from what is left. `--from <id>` moves the event
   cursor only and keeps both lists.
+- **A reset during a flush (DIRASH-0105).** A resync, `resync --from`, a new link,
+  `nuke` and a changed `dataEpoch` each add one to `sync_resets` in `meta`, in the
+  transaction that makes the reset. A sender notes the number when it opens the
+  gate, and compares it before each request and in every write that follows an
+  answer. When it moved, the flush ends without advancing anything and another one
+  is asked for. That is no failure: no error is recorded and nothing backs off. The
+  number is in `meta` because a new link is written by another process. Meeting
+  restatements, the lineage re-send and the knowledge channel do the same.
 - **Producer fields.**
   - **`captureHealth`.** The first chunk of each flush carries spool and
     quarantine deltas since the last acknowledged report.
@@ -312,6 +321,8 @@ single flush window (issue #40).
 - A retried chunk after compaction may carry slightly different rollup
   content, under another `batchId`. Either version is right: records are
   upserts.
+- What the cloud acknowledged before a reset never moves a cursor, the chain, a
+  gap, the quarantine list or the day ledger after it (DIRASH-0105).
 - One `batchId` names one signed payload (DIRASH-0104). Nothing changes a batch
   between `Chain::stamp` and the signature.
 - The time part of a `batchId` is the newest event the batch covers, or 0 when it

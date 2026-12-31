@@ -184,6 +184,7 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0102 — The contract is 1.0.0: one route prefix, a hash chain per device, count-only stats and no version gates (active)
 - DIRASH-0103 — Only a session that coordinates is an orchestrator, and a change to the lineage rules re-sends ended rollups once (active)
 - DIRASH-0104 — A batch id names one signed payload, so a resync goes out in new batches (active)
+- DIRASH-0105 — A sync reset is counted in the store, and what was sent before it advances nothing (active)
 
 ### Living specs (.zavet/specs/ — keep current while you work)
 

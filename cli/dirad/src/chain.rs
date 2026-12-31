@@ -13,9 +13,12 @@
 //!
 //! State lives in `meta` (`batch_seq` = the next seq, `batch_prev_hash`,
 //! `chain_epoch`). A local wipe (`Store::nuke`), a cloud data-epoch reset and a
-//! new link start a new epoch at seq 0.
+//! new link start a new epoch at seq 0, all through `dira_core`'s sync resets
+//! (DIRASH-0105).
 
+use crate::cloud::{self, SyncError};
 use dira_contract::AttestationBatch;
+use dira_core::store::ResetMark;
 use dira_core::sync::{META_BATCH_ATTEMPT, META_BATCH_PREV_HASH, META_BATCH_SEQ, META_CHAIN_EPOCH};
 use dira_core::Store;
 use serde::{Deserialize, Serialize};
@@ -121,29 +124,23 @@ impl Chain {
     /// Record that the batch hashing to `hash` was acknowledged. The seq and
     /// the hash are written in one transaction: a crash between two writes
     /// would leave seq+1 with the old hash, and the next batch would read as a
-    /// fork.
-    pub async fn advance(&mut self, store: &Store, hash: String) -> Result<(), String> {
+    /// fork. After a reset nothing is written: the old seq in a new epoch would
+    /// read as a gap (DIRASH-0105).
+    pub(crate) async fn advance(
+        &mut self,
+        store: &Store,
+        since: ResetMark,
+        hash: String,
+    ) -> Result<(), SyncError> {
         let seq = (self.seq + 1).to_string();
-        store
-            .meta_set_many(&[(META_BATCH_SEQ, &seq), (META_BATCH_PREV_HASH, &hash)])
-            .await
-            .map_err(|e| format!("advance chain: {e}"))?;
+        let place = [
+            (META_BATCH_SEQ, seq.as_str()),
+            (META_BATCH_PREV_HASH, &hash),
+        ];
+        cloud::advance(store, since, &place).await?;
         self.seq += 1;
         self.prev_hash = hash;
         Ok(())
-    }
-
-    /// Start a new epoch at seq 0 (the cloud reset its data epoch).
-    pub async fn restart(store: &Store) -> Result<(), String> {
-        let epoch = Self::load(store).await.epoch + 1;
-        store
-            .meta_set_many(&[
-                (META_CHAIN_EPOCH, &epoch.to_string()),
-                (META_BATCH_SEQ, ""),
-                (META_BATCH_PREV_HASH, ""),
-            ])
-            .await
-            .map_err(|e| format!("restart chain: {e}"))
     }
 }
 
@@ -207,7 +204,8 @@ mod tests {
         chain.stamp(&store, &mut b).await.unwrap();
         let h = hash(&b).unwrap();
         assert_eq!(h.len(), 64);
-        chain.advance(&store, h.clone()).await.unwrap();
+        let since = store.reset_mark().await.unwrap();
+        chain.advance(&store, since, h.clone()).await.unwrap();
 
         let reloaded = Chain::load(&store).await;
         assert_eq!((reloaded.seq, reloaded.prev_hash.clone()), (1, h));
@@ -218,7 +216,7 @@ mod tests {
         assert_eq!(next.prev_batch_hash.len(), 64);
         assert!(next.client.is_some());
 
-        Chain::restart(&store).await.unwrap();
+        dira_core::sync::start_over(&store, "e2").await.unwrap();
         let fresh = Chain::load(&store).await;
         assert_eq!(
             (fresh.seq, fresh.epoch, fresh.prev_hash.as_str()),
@@ -271,7 +269,8 @@ mod tests {
 
         // The same rows after a resync, at the next position.
         let h = hash(&forgotten).unwrap();
-        chain.advance(&store, h).await.unwrap();
+        let since = store.reset_mark().await.unwrap();
+        chain.advance(&store, since, h).await.unwrap();
         let mut resent = build("t4");
         chain.stamp(&store, &mut resent).await.unwrap();
         assert_ne!(resent.batch_id, forgotten.batch_id);

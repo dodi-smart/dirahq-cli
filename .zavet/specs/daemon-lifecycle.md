@@ -1,6 +1,6 @@
 ---
 title: Daemon startup and ingress lifecycle
-version: 9
+version: 10
 origin: session
 verified: false
 confidence: high
@@ -168,7 +168,8 @@ the interactive user entirely. That was a silent, total capture outage.
 ## Invariants
 
 - A full `resync` forgets every acknowledgement: events, artifacts, tokens,
-  meetings, knowledge and noted gaps (DIRASH-0079).
+  meetings, knowledge, noted gaps (DIRASH-0079) and quarantined chunks
+  (DIRASH-0104).
 - `resync --from <id>` rewinds ONLY the event cursor; the artifact and token
   rowid cursors deliberately stay put (D-0018/D-0020), and the response says so.
   A rewind that under-reports what it moved is the same class of defect as one

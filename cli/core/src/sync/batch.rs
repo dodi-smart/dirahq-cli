@@ -220,10 +220,7 @@ fn assemble_batch(
     // sent as both work and meeting. Meeting time rides restatements.
     let unclipped = build_intervals_seeded(events, idle, seed);
     let intervals = super::meetings::overlay_intervals(&unclipped, meetings, false, "").0;
-    // Compute the batch id AFTER the intervals exist, folding the interval
-    // decomposition in (see `batch_id_for_chunk`): a re-derivation that changes an
-    // interval's (start,end) split of the same minutes yields a DIFFERENT batch id so
-    // the cloud re-unpacks it, while a byte-identical rebuild stays stable (issue #21).
+    // After the intervals exist: their split of the minutes is part of the id.
     let batch_id = batch_id_for_chunk(events, artifact_rows, token_rows, &intervals);
     let mut sessions = build_sessions(events, history, agent);
     // Drop degenerate sessions before shipping: no prompt, no engaged time AND no
@@ -790,9 +787,8 @@ impl SessionBranch {
 /// storage, so a session that outlives retention yields a partial — but always a
 /// superset of the old tail-only — rollup. Idempotency note: a retried chunk
 /// after compaction narrows the available history, so it may produce a rollup
-/// with slightly different content under the same `batch_id`; the cloud's
-/// batch-id dedup makes the FIRST accepted version stick, which is acceptable —
-/// it is still always a superset of the pre-#40 tail-only rollup.
+/// with slightly different content. It goes out under another batch id
+/// (DIRASH-0104) and the cloud keeps the larger of each count.
 fn build_sessions(
     events: &[RawEvent],
     history: &[RawEvent],
@@ -1016,9 +1012,10 @@ pub fn build_lineage_resend_rollups(
 /// always empty, so the re-send can never count a second of time twice, and
 /// the batches carry no cursor: the caller moves none.
 ///
-/// The batch id hashes the rules version and the rollup content, so a retry
-/// of the same chunk dedups at the cloud while a corrected rollup (or a later
-/// rules version) gets a fresh id. Its ULID timestamp is the newest covered
+/// The batch id hashes the rules version and the rollup content, so it names the
+/// same chunk on a retry, and a corrected rollup (or a later rules version) gets
+/// a fresh one. The daemon folds the rest of the payload in before it sends
+/// (DIRASH-0104). Its ULID timestamp is the newest covered
 /// event's, like [`batch_id_for_chunk`], so the cloud's `max(batchId)`
 /// watermark never runs ahead of the event cursor.
 pub fn build_lineage_resend_batches(
@@ -1125,12 +1122,14 @@ fn kind_of(harness: Harness) -> SessionKind {
     }
 }
 
-/// Deterministic batch id over the window's events + artifact shas + token rows
-/// with their counts + INTERVAL decomposition, so a crash-retry of the *same* window (same events AND same
-/// interval split) produces the *same* `batchId` and the cloud no-ops on it
-/// (idempotent ingest), while a re-derivation that changes the interval split of the
-/// same minutes (the per-gap fix, issue #21) produces a DIFFERENT `batchId` and
-/// forces the cloud to re-unpack rather than dedup-and-drop it.
+/// The id a batch is drafted under: a hash over the window's events, artifact
+/// shas, token rows with their counts and INTERVAL decomposition. The same window
+/// gives the same draft, another split of the same minutes another one (issue #21).
+///
+/// It is not the id on the wire. The daemon's `Chain::stamp` keeps the time part
+/// and hashes the whole payload in, once the payload is complete: the same window
+/// goes out at another place in the chain after a resync, and the cloud refuses
+/// one id with two payloads (DIRASH-0104).
 ///
 /// Events/artifacts are ULIDs/shas hashed into a 128-bit value rendered as a ULID.
 /// Artifact shas are folded so an *artifact-only* flush still gets a distinct id.
@@ -1148,9 +1147,6 @@ fn batch_id_for_chunk(
     tokens: &[TokenRow],
     intervals: &[Interval],
 ) -> String {
-    // Fold each interval's content id into the hash so a decomposition change (the
-    // per-gap fix, issue #21) produces a different batch id and forces a cloud re-
-    // unpack, while a byte-identical rebuild yields the same id (crash-retry dedup).
     let token_keys: Vec<String> = tokens
         .iter()
         .map(|t| {

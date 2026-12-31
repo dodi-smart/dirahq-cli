@@ -66,6 +66,10 @@ type Queue = Arc<Mutex<VecDeque<MockResp>>>;
 /// path serves a FIFO queue of canned responses. Once a queue drains it falls
 /// back to a well-behaved cloud: [`ACK`] for a batch, `200 {}` for the rest.
 ///
+/// Ingest keeps what it answered with a success, readable or not, and refuses
+/// another payload under a `batchId` it has: 422 `batch_id_reused`, as the cloud
+/// does. An answer that gets lost is a success with an unreadable body.
+///
 /// The meta route is always there. It answers [`GENERATION`] until
 /// [`MockCloud::set_meta`] says otherwise. A path nobody registered is a 404.
 pub struct MockCloud {
@@ -80,6 +84,14 @@ pub struct MockCloud {
 fn batch_id(body: &[u8]) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     Some(v["payload"]["batchId"].as_str()?.to_string())
+}
+
+/// Keep the payload of a request under its batch id. `false` when another
+/// payload already has that id.
+fn store(stored: &mut HashMap<String, serde_json::Value>, id: &str, body: &[u8]) -> bool {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let payload = &v["payload"];
+    stored.entry(id.to_string()).or_insert(payload.clone()) == payload
 }
 
 fn respond(resp: MockResp, batch: Option<String>) -> Response {
@@ -111,19 +123,26 @@ impl MockCloud {
             let rec: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             routes.insert(path, q.clone());
             recorded.insert(path, rec.clone());
+            let stored = Arc::new(Mutex::new(HashMap::new()));
             router = router.route(
                 path,
                 post(move |body: Bytes| {
                     let q = q.clone();
                     let rec = rec.clone();
+                    let stored = stored.clone();
                     async move {
                         rec.lock()
                             .unwrap()
                             .push(String::from_utf8_lossy(&body).to_string());
                         let batch = batch_id(&body);
-                        let resp = q.lock().unwrap().pop_front().unwrap_or_else(|| {
+                        let mut resp = q.lock().unwrap().pop_front().unwrap_or_else(|| {
                             MockResp::ok(if batch.is_some() { ACK } else { "{}" })
                         });
+                        if let (routes::INGEST, 200, Some(id)) = (path, resp.status, &batch) {
+                            if !store(&mut stored.lock().unwrap(), id, &body) {
+                                resp = MockResp::status(422, r#"{"error":"batch_id_reused"}"#);
+                            }
+                        }
                         respond(resp, batch)
                     }
                 }),

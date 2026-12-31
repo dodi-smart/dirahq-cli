@@ -1,6 +1,6 @@
 ---
 title: Cloud agent runtimes (teleport)
-version: 6
+version: 7
 origin: session
 verified: false
 confidence: high
@@ -313,14 +313,13 @@ live wiring instead (DIRASH-0037).
   (`SessionRollup.runtime` + `runtimeSessionRef`) is a runtime *name* and
   a harness session id — metadata, never content. The daemon stamps both at
   flush time from `dira_core::runtime::detect` (they are a property of the
-  running environment, not of stored events, and batch ids never derive from
-  session rollups, so the post-assembly stamp is safe); outside a cloud
-  runtime the keys stay off the wire.
-  **Caveat**: because the batch id derives only from events/artifacts/
-  intervals and token rows, never from the session rollups the runtime stamp
-  lives on, the same window sent again has the same batch id. A window flushed
-  (and acked) before the runtime marker became detectable carries no
-  `runtime`/`runtimeSessionRef`, and there is no path made to correct it later.
+  running environment, not of stored events, and the batch is named only once it
+  is complete, so the post-assembly stamp is safe); outside a cloud runtime the
+  keys stay off the wire.
+  A window acknowledged before the runtime marker became detectable carries no
+  `runtime`/`runtimeSessionRef`. A full `dira device resync` from that runtime
+  sends its sessions again with the stamp, in a new batch (DIRASH-0104), and the
+  cloud fills it in.
 - A committed hook config may never contain a machine-specific path, and never
   depends on an ambient variable being set: the repo-root anchor is spelled
   `${CLAUDE_PROJECT_DIR:-.}` so a harness build that does not export it falls

@@ -1,6 +1,6 @@
 ---
 title: Attestation sync and session rollups
-version: 16
+version: 17
 origin: session
 verified: false
 confidence: high
@@ -22,7 +22,7 @@ paths:
   - cli/core/src/sync/meetings.rs
   - cli/dirad/src/meeting_sync.rs
   - cli/dirad/src/quarantine.rs
-decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0043, DIRASH-0046, DIRASH-0049, DIRASH-0062, DIRASH-0063, DIRASH-0077, DIRASH-0079, DIRASH-0081, DIRASH-0082, DIRASH-0083, DIRASH-0084, DIRASH-0086, DIRASH-0087, DIRASH-0102, DIRASH-0103]
+decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0043, DIRASH-0046, DIRASH-0049, DIRASH-0062, DIRASH-0063, DIRASH-0077, DIRASH-0079, DIRASH-0081, DIRASH-0082, DIRASH-0083, DIRASH-0084, DIRASH-0086, DIRASH-0087, DIRASH-0102, DIRASH-0103, DIRASH-0104]
 ---
 
 ## Overview
@@ -62,12 +62,28 @@ single flush window (issue #40).
     `seq`, `prevBatchHash` (SHA-256 of the previous acknowledged batch's JCS
     payload, `""` at seq 0) and `chainEpoch`, plus `client`.
   - **When.** The chain is stamped before signing and advances only on an
-    acknowledgement. A retry takes the same `seq` again, with the same `batchId`
-    unless new activity joined the window. A quarantined chunk does not advance it.
+    acknowledgement. A retry takes the same `seq` again. A quarantined chunk does
+    not advance it.
+  - **The batch id (DIRASH-0104).** Stamping also names the batch after all it
+    says: its rows, its place in the chain, health, day rollups and time. The
+    cloud refuses a `batchId` it holds with another payload
+    (`batch_id_reused`), so no id may ever name two. A retry with nothing new to
+    say is the last batch again, id and `generatedAt` included. With anything
+    new it is another batch at the same `seq`, and the cloud takes both. The
+    larger id wins there, so the daemon makes the later one larger.
   - **Reset.** `nuke`, a changed `dataEpoch` and a new link start a new epoch at
     seq 0.
   - **State.** Kept in `meta` as `batch_seq`, `batch_prev_hash` and
-    `chain_epoch`.
+    `chain_epoch`. `batch_attempt` holds the last stamped batch's place, content
+    hash, id and time.
+- **Resync.** A full `dira device resync` blanks every cursor, the noted gaps and
+  the list of quarantined chunks, and sends everything the device still holds. The
+  rows go out in new batches further along the same chain epoch. The cloud merges
+  each row by its own id and the later place wins, so a resync can be repeated: it
+  counts nothing twice and fills what was missing. The cloud keeps the larger
+  counts, but takes `role`, `repos` and `workspaceRef` as sent: for a session
+  whose first events are compacted, those come from what is left. `--from <id>` moves the event
+  cursor only and keeps both lists.
 - **Producer fields.**
   - **`captureHealth`.** The first chunk of each flush carries spool and
     quarantine deltas since the last acknowledged report.
@@ -224,9 +240,10 @@ single flush window (issue #40).
 - `dira_core::sync::build_chunked_batches(events, tokens, artifacts,
   partials, device_id, idle, agent, now, seed, history, meetings)`. `history`
   feeds ONLY `build_sessions`; intervals and `batch_id_for_chunk` depend only
-  on the window and the rows the chunk carries, so batch ids are byte-identical
-  with or without history. `meetings` are the counted meetings that work is
-  clipped around.
+  on the window and the rows the chunk carries, so a drafted batch id is the
+  same with or without history. `Chain::stamp` keeps the draft's time part and
+  replaces the rest. `meetings` are the counted meetings that work is clipped
+  around.
 - `Store::events_for_sessions(session_ids, until)`. Per-id queries ride
   `idx_events_session_at`; no cross-session ordering guarantee.
 - History merging dedups by event id (ULID, the events PK) against the chunk
@@ -293,10 +310,14 @@ single flush window (issue #40).
   kept. Full-history aggregation is what keeps the terminal rollup's counts at
   or above the last partial's.
 - A retried chunk after compaction may carry slightly different rollup
-  content under the same `batch_id`. The cloud refuses a stored `batchId` that
-  comes with another payload (422 `batch_id_reused`).
-- The batch id covers events, artifacts, intervals, and token rows with their
-  counts. A token row that grew is therefore a new batch, not a duplicate.
+  content, under another `batchId`. Either version is right: records are
+  upserts.
+- One `batchId` names one signed payload (DIRASH-0104). Nothing changes a batch
+  between `Chain::stamp` and the signature.
+- The time part of a `batchId` is the newest event the batch covers, or 0 when it
+  has rows but no event. A meeting restatement takes the end of its window, and a
+  batch of day rollups alone takes the time it was made. The cloud's watermark is
+  read from it.
 - Exactly one chunk per flush carries `is_last`, and it is the final one.
   The partial-sent watermark hangs off it, so a second `is_last` would mark
   partials sent mid-drain. No row cursor does (D-0020).
@@ -327,8 +348,3 @@ single flush window (issue #40).
 - Sessions that outlive retention lose pre-retention prompts from the
   terminal rollup. `human_signals` still holds them and could backfill the
   count if this ever matters in practice.
-- A full `dira device resync` can be refused. It rebuilds a chunk that covers the
-  same rows under the same `batchId`, but with a new chain position, so the
-  payload differs and the cloud answers 422 `batch_id_reused`. After five
-  refusals the chunk is set aside, and a gap in it stays. It happens when the
-  chunk covers exactly what an earlier batch did, such as in a second resync.

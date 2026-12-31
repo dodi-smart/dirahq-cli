@@ -66,8 +66,9 @@ pub async fn forget_acknowledgements(store: &crate::Store) -> Result<(), crate::
             (META_MEETING_CURSOR, "0"),
             (META_CLOUD_WATERMARK, ""),
             (META_LAST_EPOCH, ""),
-            // Everything goes out again, what was missing included.
+            // Everything goes out again, what was missing or refused included.
             (gaps::META_SYNC_GAPS, ""),
+            (META_SYNC_QUARANTINE, ""),
             (META_KNOWLEDGE_DECISION_CURSOR, ""),
             (META_KNOWLEDGE_SPEC_CURSOR, ""),
             (META_KNOWLEDGE_TRAILER_CURSOR, ""),
@@ -114,6 +115,9 @@ pub const META_SYNC_QUARANTINE: &str = "sync_quarantine";
 pub const META_BATCH_SEQ: &str = "batch_seq";
 pub const META_BATCH_PREV_HASH: &str = "batch_prev_hash";
 pub const META_CHAIN_EPOCH: &str = "chain_epoch";
+/// `meta` key: the batch the daemon last stamped, so that a retry of it is the
+/// same batch, byte for byte (DIRASH-0104).
+pub const META_BATCH_ATTEMPT: &str = "batch_attempt";
 
 /// `meta` key: the last `dataEpoch` the cloud reported. A change means the cloud's
 /// durable log was reset → the daemon re-sends from scratch (see [`handshake`]).

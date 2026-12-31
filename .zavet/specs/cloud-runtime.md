@@ -1,19 +1,20 @@
 ---
 title: Cloud agent runtimes (teleport)
-version: 5
+version: 7
 origin: session
 verified: false
 confidence: high
-date: 2026-12-24
+date: 2026-12-31
 paths:
   - cli/dira/src/cloud_init.rs
-  - cli/dira/templates/
+  - cli/dira/templates/dira-bootstrap.sh
+  - cli/dira/templates/dira-hook.sh
   - cli/dira/src/hook_yield.rs
   - cli/core/src/runtime.rs
   - cli/core/src/httpclient.rs
   - cli/dira/src/device.rs
   - cli/dira/src/json_splice.rs
-decisions: [D-0001, D-0009, D-0011, DIRASH-0029, DIRASH-0033, DIRASH-0037, DIRASH-0038, DIRASH-0047, DIRASH-0073, DIRASH-0075, DIRASH-0078, DIRASH-0079]
+decisions: [D-0001, D-0009, D-0011, DIRASH-0029, DIRASH-0033, DIRASH-0037, DIRASH-0038, DIRASH-0047, DIRASH-0073, DIRASH-0075, DIRASH-0078, DIRASH-0079, DIRASH-0100]
 checks:
   - a committed hook command exits 0 without its script and passes the script's status through with it; refresh upgrades the unguarded spelling :: cargo test -p dira --bin dira -- cloud_init::tests::guarded_commands_exit_zero_without_the_script_and_run_it_with cloud_init::tests::replace_mode_upgrades_the_unguarded_spelling
   - status: freshness/pin/per-harness judgment matches what apply would do :: cargo test -p dira --bin dira -- cloud_init::tests::status_
@@ -23,7 +24,7 @@ checks:
   - injection replaces absolute-path entries, converges :: cargo test -p dira --bin dira -- cloud_init::tests::nested_injection_replaces_absolute_path_entries_and_is_idempotent
   - the merge keeps key order and untouched formatting, a re-run is byte-identical :: cargo test -p dira --bin dira -- json_splice:: cloud_init::tests::apply_keeps_a_biome_formatted_settings_file_as_written
   - end-to-end artifacts + idempotency + dry run + git-toplevel refusal + malformed-config refusal + gitignore warning :: cargo test -p dira --test cloud_init_e2e
-  - digest pinning: no-pin skips the fetch, a good pin survives a failed re-fetch, a pin is never reused for a different version :: cargo test -p dira --bin dira -- cloud_init::tests::resolve_digests_no_pin_never_fetches_and_is_empty cloud_init::tests::resolve_digests_keeps_a_good_pin_on_a_failed_refetch cloud_init::tests::resolve_digests_does_not_reuse_a_pin_for_a_different_version cloud_init::tests::fetch_release_digests_embeds_both_targets_from_a_scripted_server
+  - digest pinning: no-pin skips the fetch, a good pin survives a failed re-fetch, a pin is never reused for a different version :: cargo test -p dira --bin dira -- cloud_init::tests::resolve_digests_no_pin_never_fetches_and_is_empty cloud_init::tests::resolve_digests_keeps_a_good_pin_on_a_failed_refetch cloud_init::tests::resolve_digests_does_not_reuse_a_pin_for_a_different_version cloud_init::tests::fetch_release_digests_404_is_an_error
   - dira init over a cloud-wired project adds nothing at project scope, --global still writes :: cargo test -p dira --test cloud_init_e2e -- dira_init_over_a_cloud_init_repo_adds_nothing_and_global_still_writes
   - merge mode treats the portable wrapper as already wired, replace mode still matches exactly :: cargo test -p dira --bin dira -- init::reader_tests::merge_mode_treats_a_portable_wrapper_as_already_wired init::reader_tests::replace_mode_does_not_treat_an_arbitrary_wrapper_spelling_as_current
   - the portable hook yields to a live catch-all user-scope entry, never to a matcher-scoped or portable one; the marker alone never yields without a genuine project-scope portable wrapper too :: cargo test -p dira --bin dira -- hook_yield::
@@ -79,7 +80,8 @@ live wiring instead (DIRASH-0037).
   --after-update`, which refreshes the cwd repo's pin through the *new*
   binary and separately lists other repos the local store has seen events
   from that still pin an older `dira` (read-only listing, no writes to those
-  other repos). `dira update --no-cloud` opts out of this post-update step.
+  other repos). It also brings the dira skill's copies up to date (DIRASH-0100).
+  `dira update --no-cloud` opts out of this post-update step.
   See DIRASH-0038.
 - `dira cloud init` writes `.dira/hook.sh`, `.dira/bootstrap.sh` (version- and,
   unless `--no-pin`, digest-pinned from the generating binary), `.dira/
@@ -185,10 +187,10 @@ live wiring instead (DIRASH-0037).
   `--proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 120` alongside
   the existing `-fsSL --retry 3`.
 - **Digest pinning (optional, on by default).** `dira cloud init` fetches the
-  two musl `.sha256` release assets for the generating binary's own version
-  (reusing `update::artifact::parse_sha256_file` and the `DIRA_DOWNLOAD_URL`
-  seam so tests never touch the real network) and embeds the digests in
-  `.dira/bootstrap.sh`. `--no-pin` skips the fetch outright and writes the
+  release manifest of the generating binary's own version, verifies its
+  signatures like an update does (DIRASH-0073), and embeds the digests of the two
+  musl archives in `.dira/bootstrap.sh`. While no release key is pinned, that
+  check fails, so the script is written unpinned with a warning. `--no-pin` skips the fetch outright and writes the
   unpinned form. A failed fetch never fails the command: it warns and either
   reuses an existing on-disk pin for the exact same version (so
   `write_script`'s content-diff check leaves the file untouched — never a
@@ -307,13 +309,13 @@ live wiring instead (DIRASH-0037).
   (`claude-web`) can have someone typing; a CI job (`github-actions`) cannot.
   Presence is the hook shim's `DIRA_HEADLESS` / `GITHUB_ACTIONS` check, which
   withholds human signals from a headless run (DIRASH-0047).
-- The wire stays content-free (D-0001): the runtime marker shipped in schema
-  1.4 (`SessionRollup.runtime` + `runtimeSessionRef`) is a runtime *name* and
+- The wire stays content-free (D-0001): the runtime marker
+  (`SessionRollup.runtime` + `runtimeSessionRef`) is a runtime *name* and
   a harness session id — metadata, never content. The daemon stamps both at
   flush time from `dira_core::runtime::detect` (they are a property of the
-  running environment, not of stored events, and the batch is named
-  only once it is complete, so the post-assembly stamp is safe); outside a cloud
-  runtime the keys stay off the wire, byte-identical to 1.3.
+  running environment, not of stored events, and the batch is named only once it
+  is complete, so the post-assembly stamp is safe); outside a cloud runtime the
+  keys stay off the wire.
   A window acknowledged before the runtime marker became detectable carries no
   `runtime`/`runtimeSessionRef`. A full `dira device resync` from that runtime
   sends its sessions again with the stamp, in a new batch (DIRASH-0104), and the
@@ -358,7 +360,8 @@ The shapes are the contract's: `ClaimEnvelope` with `credential.kind =
   claims AND rejects further ingest/presence from every device the token
   minted — the kill switch for a leaked credential. Already-synced data is
   untouched. An unknown or revoked token is a 400 `invalid_code`; the CLI
-  prints the message. Never a 404, which means there is no cloud (DIRASH-0079).
+  says it may be mistyped, expired or revoked and to create a new one. Never a
+  404, which means there is no cloud (DIRASH-0079).
 - A successful claim makes an
   **ephemeral device** bound to the token (`devices.kind = 'runner'`,
   `runner_token_id` set). Runner devices never appear individually in the
@@ -383,7 +386,7 @@ The shapes are the contract's: `ClaimEnvelope` with `credential.kind =
 - end-to-end artifacts + idempotency + dry run + git-toplevel refusal + malformed-config refusal + gitignore warning ::
   cargo test -p dira --test cloud_init_e2e
 - digest pinning: no-pin skips the fetch, a good pin survives a failed re-fetch, a pin is never reused for a different version ::
-  cargo test -p dira --bin dira -- cloud_init::tests::resolve_digests_no_pin_never_fetches_and_is_empty cloud_init::tests::resolve_digests_keeps_a_good_pin_on_a_failed_refetch cloud_init::tests::resolve_digests_does_not_reuse_a_pin_for_a_different_version cloud_init::tests::fetch_release_digests_embeds_both_targets_from_a_scripted_server
+  cargo test -p dira --bin dira -- cloud_init::tests::resolve_digests_no_pin_never_fetches_and_is_empty cloud_init::tests::resolve_digests_keeps_a_good_pin_on_a_failed_refetch cloud_init::tests::resolve_digests_does_not_reuse_a_pin_for_a_different_version cloud_init::tests::fetch_release_digests_404_is_an_error
 - `dira init` over a cloud-wired project adds nothing at project scope, `--global` still writes ::
   cargo test -p dira --test cloud_init_e2e -- dira_init_over_a_cloud_init_repo_adds_nothing_and_global_still_writes
 - merge mode treats the portable wrapper as already wired, replace mode still matches exactly ::

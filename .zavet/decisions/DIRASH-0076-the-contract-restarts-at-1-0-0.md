@@ -1,7 +1,8 @@
 ---
 id: DIRASH-0076
 title: The contract restarts at 1.0.0, on its own routes, with links as the only lineage
-status: active
+status: superseded
+superseded-by: DIRASH-0102
 supersedes: DIRASH-0071
 amends:
   - DIRASH-0052

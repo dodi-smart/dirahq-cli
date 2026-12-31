@@ -1,10 +1,10 @@
 ---
 title: Distribution and self-update
-version: 12
+version: 13
 origin: session
 verified: false
 confidence: high
-date: 2026-12-25
+date: 2026-12-31
 paths:
   - install.sh
   - install.ps1
@@ -15,7 +15,7 @@ paths:
   - cli/release/**
   - cli/ipc/**
   - .github/workflows/build-release.yml
-decisions: [D-0003, D-0004, D-0006, D-0007, D-0008, D-0009, D-0011, D-0013, D-0014, D-0019, D-0021, DIRASH-0022, DIRASH-0024, DIRASH-0029, DIRASH-0031, DIRASH-0038, DIRASH-0048, DIRASH-0050, DIRASH-0072, DIRASH-0073, DIRASH-0074, DIRASH-0075]
+decisions: [D-0003, D-0004, D-0006, D-0007, D-0008, D-0009, D-0011, D-0013, D-0014, D-0019, D-0021, DIRASH-0022, DIRASH-0024, DIRASH-0029, DIRASH-0031, DIRASH-0038, DIRASH-0048, DIRASH-0050, DIRASH-0051, DIRASH-0072, DIRASH-0073, DIRASH-0074, DIRASH-0075, DIRASH-0100]
 checks:
   - tampered, unsigned, replayed and half-uploaded releases are refused :: cargo test -p dira-release
   - the post-update steps honour --no-zavet and --no-cloud :: cargo test -p dira --bin dira -- update::tests::post_update_steps_honour_no_zavet_and_no_cloud
@@ -104,14 +104,15 @@ both executables and restarts whatever is supervising the daemon.
 - **Channel.** `--channel`, else `update.channel`, else stable. In background
   mode only, an unset knob falls back to the installed version's channel, so a
   prerelease install keeps following prereleases. An explicit `--channel` is
-  persisted. The installers write `update.channel` on every install.
+  persisted.
 - **Installers record a chosen channel.** They write `update.channel` only when
   a channel was passed (`--channel`/`--prerelease`/`DIRA_CHANNEL`). Otherwise
   background updates follow the installed version's own channel, so a pinned
   prerelease keeps following prereleases. `dira update` keeps its backups and
   the `--rollback` copy in one owned directory, `bin_dir/.dira-update/`.
   Uninstall removes it, along with the `.old.<pid>` rename-aside files the
-  installers share with the updater (D-0003).
+  installers share with the updater (D-0003). It also runs `dira skill remove`,
+  which leaves a skill the person changed (DIRASH-0100).
 - **Rollback.** After every successful update the replaced binaries are kept as
   `.dira-update/{name}.prev`. `dira update --rollback` swaps them back (rename-only),
   restarts the daemon, and records the version it left in
@@ -119,30 +120,29 @@ both executables and restarts whatever is supervising the daemon.
 
 - `install.sh` detects OS/arch, resolves a version, downloads the archive and
   the release manifest, checks the sha256 it lists, then installs both binaries atomically. It
-  never edits a dotfile, never installs a service unless asked, and makes no
+  does not check the manifest's signatures, because it has no tool it can rely on
+  for that; neither does `install.ps1`. It never edits a dotfile and makes no
   network call beyond the artifact host. On WSL it prints a note pointing
   native-Windows users at `install.ps1`; on a native-Windows shell it errors
-  toward `install.ps1` (D-0010: no Windows branch in the POSIX script, ever).
+  toward `install.ps1` (D-0014: no Windows branch in the POSIX script, ever).
 - `install.ps1` mirrors install.sh section-for-section: PowerShell 5.1 floor,
   truncation-safe all-functions layout, mandatory `Get-FileHash` verify,
   same-dir staged swap that renames a locked running exe aside first
   (D-0003), dev-install refusal (D-0004), user-scope PATH via
   `[Environment]::SetEnvironmentVariable` (never `setx`), default bin dir
   `%USERPROFILE%\.local\bin`.
-- **The service handoff.** Neither installer registers a launchd/systemd agent
-  or a scheduled task silently. When a terminal exists, both *ask*, and install
-  it on yes. install.sh reads `/dev/tty` rather than stdin. Under
-  `curl … | sh` stdin is the script being read, which is why the script used to
-  claim it could not ask at all; install.ps1 gates on
+- **The service handoff.** Both installers register the per-user service by
+  default, with or without a terminal (DIRASH-0051). `--no-service`,
+  `--no-daemon`, `--no-interactive` and `CI=true` leave it out; `--service`
+  overrides all of them but `--no-daemon`. With a terminal, and without the last
+  two, they then run `dira onboard` themselves. install.sh reads `/dev/tty` rather than stdin, because under
+  `curl … | sh` stdin is the script being read; install.ps1 gates on
   `[Console]::IsInputRedirected`/`IsOutputRedirected` and its own `$Host.UI`.
-  With no terminal, or under `--no-interactive`/`-NoInteractive`, the
-  historical hands-off behaviour is unchanged. install.ps1's Administrator
-  branch keeps precedence and never prompts: a service installed from an
-  elevated shell is the broken setup that branch exists to warn about
-  (DIRASH-0029).
+  An elevated install.ps1 starts and registers nothing: a service installed from
+  an elevated shell is the broken setup its warning is about (DIRASH-0029).
   Both installers decide the service question **before** touching the daemon
-  at all, then take exactly one of three arms: want-service (flag or a "yes"
-  answer) does a best-effort, silent `dira daemon stop` followed by
+  at all, then take exactly one of three arms: want-service (the default, or the
+  flag) does a best-effort, silent `dira daemon stop` followed by
   `dira daemon install`; otherwise a daemon that was already running gets
   restarted; otherwise `--daemon`/`-Daemon` starts one. The old
   restart/start-then-install ordering left a freshly-installed launchd
@@ -183,7 +183,8 @@ both executables and restarts whatever is supervising the daemon.
   BusyBox `ps` has neither `-p` nor `-o`. A probe that cannot answer reports
   *alive*: absence of evidence is not exit, and over-reporting exit is the one
   direction D-0019 forbids.
-- **Next steps are one command.** Both installers end on `dira onboard`. The
+- **Next steps are one command.** Both installers end on `dira onboard`, run or
+  named. The
   previous three-line block (`--version` / `daemon start` / `status`) omitted
   `dira init`, so following it produced a daemon that captured nothing, and it
   recommended `daemon start`, which takes the control socket and blocks the
@@ -202,7 +203,7 @@ both executables and restarts whatever is supervising the daemon.
 - Target selection is deliberately coarse: macOS maps to one universal
   binary regardless of arch, Linux to `${arch}-unknown-linux-musl`, Windows
   to `${arch}-pc-windows-msvc` zips. There is no arch branch on macOS and no
-  libc probe on Linux (D-0002/D-0010).
+  libc probe on Linux (D-0014).
 - Version resolution has two paths. Unauthenticated scrapes `tag_name` with
   grep/sed and constructs asset URLs without `jq`. Authenticated (a token in the
   environment) resolves asset ids via `jq` and fetches with
@@ -246,7 +247,9 @@ both executables and restarts whatever is supervising the daemon.
   `--no-cloud` skips the step on `dira update`; under `--after-update` a
   failure is one printed line, never a non-zero exit — a step glued to every
   update must never turn its success into a failure over something as
-  recoverable as running `dira cloud refresh` by hand later.
+  recoverable as running `dira cloud refresh` by hand later. The same step
+  updates the copies of the dira skill that exist and that nobody changed
+  (DIRASH-0100).
 - Every network step is time-bounded, both by inactivity and by total
   duration, and the artifact download is also retried and size-capped. The
   download makes up to 4 attempts on a 500ms-seeded ladder capped at 4s,
@@ -358,39 +361,32 @@ both executables and restarts whatever is supervising the daemon.
   not a dead end.
 - Every one of those probes dials the control socket, so they all depend on
   client and daemon resolving the same path with no coordination, hence the
-  fixed per-user socket location (D-0008). `dira daemon restart` (and the
-  restart inside `dira update`) detects a bare pre-D-0008 daemon still bound
-  to the old `$TMPDIR` socket, kills it, removes its socket and pidfile, and
-  starts a fresh daemon on the fixed path, rather than treating it as
-  `NotRunning` and no-op'ing. If its pid can't be determined, restart errors
-  with manual instructions instead of starting a second daemon beside it.
-- `dira daemon status` exits 0 when any daemon is running: healthy,
-  degraded, or still on the legacy socket. It exits 1 when none is;
-  `install.sh` keys its post-upgrade restart decision off that exit code, so
-  a legacy daemon must count as "running" (a restart will migrate it) rather
-  than "down" (which would make install.sh skip the restart and strand it).
+  fixed per-user socket location (D-0008). Nothing looks for a 0.x daemon
+  (DIRASH-0072).
+- `dira daemon status` exits 0 when a daemon is running, healthy or degraded,
+  and 1 when none is; `install.sh` keys its post-upgrade restart decision off
+  that exit code.
   `--json` prints one object (`running`, `state`, `degraded`, `socket`,
-  `legacy_socket`, `supervision`, `supervision_label`, `daemon`) and keeps the
-  same exit code. `state` is `up` / `unexpected` / `legacy` / `denied` /
+  `supervision`, `supervision_label`, `daemon`) and keeps the
+  same exit code. `state` is `up` / `unexpected` / `denied` /
   `busy` / `down`: a refusing daemon is `denied`, never `down` (D-0016).
 - `dira version --json` prints one object with the same facts as the text:
   this CLI's `version` and `schema_version`, `daemon_state`, the daemon's
-  self-report under `daemon` (or `null`), `legacy_socket`, and the two
+  self-report under `daemon` (or `null`), and the two
   comparisons the text warns about, `version_skew` (bool) and
   `store_divergence` (`{cli_db_path, daemon_db_path}` or `null`). A daemon too
   old or too absent to say yields `false`/`null`, never an invented finding:
 
   ```json
   {
-    "daemon": { "version": "0.11.0", "schema_version": "1.8.0", "pid": 4242,
+    "daemon": { "version": "1.0.0", "schema_version": "1.0.0", "pid": 4242,
                 "uptime_seconds": 3600, "db_path": "/Users/u/.local/share/dira/dira.db",
                 "http_ingress_error": null, "control_channel_warning": null,
-                "storage_warning": null },
+                "storage_warning": null, "device_key_waiting_since": null },
     "daemon_state": "up",
-    "legacy_socket": null,
-    "schema_version": "1.8.0",
+    "schema_version": "1.0.0",
     "store_divergence": null,
-    "version": "0.11.1-develop.2",
+    "version": "1.0.1-develop.2",
     "version_skew": true
   }
   ```
@@ -464,8 +460,8 @@ both executables and restarts whatever is supervising the daemon.
   an update with a bumped plugin.
 - An update never *installs* a plugin the user never asked for. Absent or
   inconclusive detection is a silent no-op.
-- The installers prompt only where a terminal exists, and a non-interactive
-  run is byte-for-byte the behaviour that shipped before the prompt existed.
+- The installers prompt only where a terminal exists, and a run with
+  `--no-interactive` or `CI=true` registers no service it was not asked for.
   `install.sh`'s single prompt helper is `_confirm <prompt> [default]
   [notty]`: it reads from `/dev/tty`, never stdin (under `curl | sh` stdin is
   the script being read, so testing or reading it is meaningless. `/dev/tty`
@@ -477,10 +473,7 @@ both executables and restarts whatever is supervising the daemon.
   is shown. The two knobs are deliberately independent, not one shared
   fallback: a scripted `--uninstall` wants unattended runs to proceed
   (`_confirm`'s own default call has `notty=yes`), and the service
-  no longer prompts at all (DIRASH-0051): the per-user service is installed by
-  default, terminal or not, unless `--no-service`, `--no-daemon`,
-  `--no-interactive` or `CI=true`. With a terminal the installer then runs
-  `dira onboard` itself. Every call site is a single
+  has no prompt at all (DIRASH-0051). Every call site is a single
   `_confirm` invocation; there is no second hand-rolled `/dev/tty` read
   anywhere in the script.
 - Checksum verification is mandatory and has no override flag. An
@@ -548,7 +541,7 @@ both executables and restarts whatever is supervising the daemon.
 - The Windows binaries link the MSVC CRT **statically** (`.cargo/config.toml`,
   `-C target-feature=+crt-static`), so they need no VC++ Redistributable on the
   target host. This closes #60 and puts Windows on the same footing as the
-  other targets: static musl on Linux (D-0002), bundled TLS roots (D-0011).
+  other targets: static musl on Linux (D-0014), bundled TLS roots (D-0011).
   The artifact carries what it needs rather than depending on the host.
   A build-release step asserts the binaries import neither `VCRUNTIME140` nor
   `api-ms-win-crt-*`, because nothing else can catch a regression: every GitHub

@@ -2,6 +2,7 @@
 id: D-0012
 title: PR-triggered CI runs on GitHub-hosted runners only, never the self-hosted pool
 status: active
+corrected-by: D-0015
 guards:
   - .github/workflows/ci.yml
 origin: recorded

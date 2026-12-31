@@ -1,7 +1,8 @@
 ---
 id: DIRASH-0052
 title: "Contract 2.0: chained batches, day rollups and count-only session stats"
-status: active
+status: superseded
+superseded-by: DIRASH-0102
 guards:
   - contract/src/lib.rs
   - cli/dirad/src/chain.rs

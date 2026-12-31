@@ -17,7 +17,7 @@ agent context at session start. Keep it short and non-negotiable.
 - Linux artifacts are static musl; macOS is one universal binary; Windows is
   two MSVC zip legs. Never add an arch branch on Darwin, a libc probe, or a
   Windows case to install.sh. Windows installs go through install.ps1.
-  See D-0002/D-0010.
+  See D-0014.
 - Never create the Windows control pipe without its explicit security descriptor
   (user-only DACL + medium integrity label). Set it in `bind` **and** in the
   accept loop, or connection #2 silently loses it. Never report

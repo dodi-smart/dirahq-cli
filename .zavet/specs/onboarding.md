@@ -1,10 +1,10 @@
 ---
 title: Onboarding — dira onboard and the installer handoff
-version: 5
+version: 6
 origin: session
 verified: false
 confidence: high
-date: 2026-12-24
+date: 2026-12-31
 paths:
   - cli/dira/src/onboard/**
   - cli/dira/src/which.rs
@@ -46,9 +46,13 @@ onboarding calls them in the one order that works and reports what happened.
   - `install.sh`/`install.ps1` register the per-user service by default,
     terminal or not. They skip it for `--no-service`, `--no-daemon`,
     `--no-interactive`, `CI=true`, or an elevated PowerShell.
-  - Every install records `update.channel`.
+  - They record `update.channel` only when a channel was chosen.
   - With a terminal the installer runs `dira onboard` itself. Without one it
     prints the command.
+- **Coming from 0.15 (DIRASH-0101).** `scripts/switch-to-v1.sh` runs before 1.0
+  is installed. It shows what it would do, and with `--apply` backs up the 0.15
+  data and removes the hooks, service and keychain entries of 0.x. It stops at
+  the first check that fails, for example a hook that `dira init` did not write.
 - **Codex** is wired like the other harnesses: `dira init codex` merges its
   `[[hooks.<Event>]]` tables into `~/.codex/config.toml` (or
   `$CODEX_HOME/config.toml`) with `toml_edit`, idempotently, keeping the
@@ -63,7 +67,7 @@ once, and calls the steps in `mod::apply`. Each returns a `StepOutcome`: `Done`,
 |---|---|---|
 | harness:`id` | Wires every present harness at **global** scope | none detected, or all wired |
 | skill | Writes or updates `SKILL.md` for the present harnesses | `--no-skill`, `--ci`, no harness; a changed copy is left alone |
-| daemon | Stops a bare daemon, then `daemon install`; with `--ci`, starts one | `--no-service`, already supervised |
+| daemon | `daemon install` (stops a bare one first); with `--ci`, starts one | `--no-service`, already supervised |
 | login | Browser login; with `--ci`, claims with `DIRA_RUNNER_TOKEN`. A link updates `State` in place, so later steps see it | already linked and not refused by the cloud, `--no-login`, nobody at a terminal, no token |
 | zavet | Installs the zavet Claude Code plugin | `--no-zavet`, `claude` not on `PATH`, already installed |
 | zavet:repo | Scaffolds `.zavet/` in the current repo via the plugin's own `bin/zavet` | `--no-zavet`, not a git repo, `.zavet/` already present, Windows |
@@ -131,8 +135,8 @@ the writer would actually do.
 ### The daemon ordering
 
 `dira daemon install` cannot bind the control socket while a bare-started
-daemon holds it. D-0009 makes that socket the single-instance guard. The step
-therefore stops a running unsupervised daemon first. This is not a
+daemon holds it. D-0009 makes that socket the single-instance guard.
+`daemon::install` therefore stops a running unsupervised daemon first. This is not a
 convenience: the previously documented path (`daemon start`, then `daemon
 install`) fails at exactly this point.
 
@@ -182,13 +186,12 @@ pure lookup by kind.
 
 The step runs right after `zavet:repo`, re-stats `.zavet/` (the scaffold may
 have just created it), and, when the plugin is installed and frameworks are
-missing from the config, asks and then runs the *plugin's*
+missing from the config, runs the *plugin's*
 `<plugin_root>/bin/zavet spec-sources --detect --write` pinned to the repo
-toplevel (never the repo's vendored copy, DIRASH-0024/0039). The question
-names what linking brings: the spec-source lines it writes, and that the
-frameworks' rule files (the Spec Kit constitution, OpenSpec's `config.yaml`
-context and rules, the BMAD project context) then show in agent context,
-read-only. Rule sources follow the declarations, so the command and its
+toplevel (never the repo's vendored copy, DIRASH-0024/0039). It writes
+spec-source lines, and the frameworks' rule files (the Spec Kit constitution,
+OpenSpec's `config.yaml` context and rules, the BMAD project context) then show
+in agent context, read-only. Rule sources follow the declarations, so the command and its
 arguments are unchanged. It reports from the config afterwards ("Linked
 OpenSpec, Spec Kit → zavet spec sources"), so an old plugin that exits 0
 without writing is a failure, not a false success. When the plugin advertises

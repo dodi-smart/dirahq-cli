@@ -1,10 +1,10 @@
 ---
 title: Zavet capture pipeline
-version: 12
+version: 13
 origin: session
 verified: false
 confidence: high
-date: 2026-12-23
+date: 2026-12-31
 paths:
   - cli/dirad/src/capture.rs
   - cli/dirad/src/zavet.rs
@@ -12,7 +12,7 @@ paths:
   - cli/core/src/project.rs
   - cli/core/src/zavet_specs.rs
   - cli/dirad/src/zavet_sources.rs
-decisions: [D-0001, DIRASH-0025, DIRASH-0026, DIRASH-0027, DIRASH-0028, DIRASH-0032, DIRASH-0039, DIRASH-0040, DIRASH-0046, DIRASH-0081]
+decisions: [D-0001, DIRASH-0025, DIRASH-0026, DIRASH-0027, DIRASH-0028, DIRASH-0032, DIRASH-0039, DIRASH-0040, DIRASH-0046, DIRASH-0081, DIRASH-0102]
 ---
 
 ## Overview
@@ -219,7 +219,7 @@ commit poll. No filesystem watcher, no extra daemon.
   padding at the wrong width would key the event away from the record captured
   from that same repo. `dirad::zavet::ingest` canonicalizes once it can read
   the config.
-- Rule sources: `zavet_rule_sources` (0008), keyed `(repo, kind, path)`, holds
+- Rule sources: `zavet_rule_sources`, keyed `(repo, kind, path)`, holds
   metadata only (oid, version, dates, rule count, state, reason,
   overridden, first/updated/removed timestamps). `kind` and `state` are the
   closed `RuleSourceKind` / `RuleSourceState` words, `other` for anything
@@ -227,7 +227,7 @@ commit poll. No filesystem watcher, no extra daemon.
 - Storage: `zavet_decisions`/`zavet_guards`, `zavet_specs`/
   `zavet_spec_paths`/`zavet_spec_decisions`, `zavet_checks` +
   `zavet_decisions.corrected_by`, `zavet_decisions.links` (every
-  lineage pointer as JSON, DIRASH-0071), `zavet_trailers` keyed `(sha, seq)`.
+  lineage pointer as JSON, DIRASH-0102), `zavet_trailers` keyed `(sha, seq)`.
   `zavet_checks` keys a check to either subject (`subject_kind` +
   `subject_key`) rather than splitting into two tables. The columns and
   every consumer are identical. It is replaced wholesale on upsert like

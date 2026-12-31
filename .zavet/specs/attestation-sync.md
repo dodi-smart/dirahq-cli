@@ -1,10 +1,10 @@
 ---
 title: Attestation sync and session rollups
-version: 15
+version: 16
 origin: session
 verified: false
 confidence: high
-date: 2026-12-24
+date: 2026-12-31
 paths:
   - cli/core/src/sync/batch.rs
   - cli/core/src/store.rs
@@ -18,7 +18,11 @@ paths:
   - cli/dirad/src/cloud.rs
   - cli/core/src/sync/meta.rs
   - cli/core/src/sync/handshake.rs
-decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0041, DIRASH-0042, DIRASH-0043, DIRASH-0045, DIRASH-0046, DIRASH-0049, DIRASH-0052, DIRASH-0062, DIRASH-0063, DIRASH-0067, DIRASH-0081, DIRASH-0082, DIRASH-0083, DIRASH-0084, DIRASH-0076, DIRASH-0077, DIRASH-0079, DIRASH-0086]
+  - cli/core/src/sync/gaps.rs
+  - cli/core/src/sync/meetings.rs
+  - cli/dirad/src/meeting_sync.rs
+  - cli/dirad/src/quarantine.rs
+decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0043, DIRASH-0046, DIRASH-0049, DIRASH-0062, DIRASH-0063, DIRASH-0077, DIRASH-0079, DIRASH-0081, DIRASH-0082, DIRASH-0083, DIRASH-0084, DIRASH-0086, DIRASH-0087, DIRASH-0102, DIRASH-0103]
 ---
 
 ## Overview
@@ -42,7 +46,7 @@ single flush window (issue #40).
   | another generation | `wrong_generation` | pause; every tick reads the meta again |
   | a 2xx without a `SyncAck` for this batch | `transient` | the batch stays owed |
   | `recordsMissing` above 0 | `records_missing` | sent again, five times in all; then the gap is noted and sync goes on |
-  | 403 `runner_revoked` | `runner_revoked` | stop until `dira device link` |
+  | 403 `runner_revoked` | `runner_revoked` | stop until `dira login` or `dira device link` |
 
   A noted gap (`sync_gaps`, DIRASH-0079) keeps the events behind it from being
   compacted, shows in `dira status` and `dira doctor`, and closes when the cloud
@@ -53,7 +57,7 @@ single flush window (issue #40).
 - **The signing key (DIRASH-0077, DIRASH-0086).** Batches are signed with the
   RFC 10073 composite under the context `dira/v1/batch`. While the keychain has
   not handed the key over, the tick records `waiting_for_key` and sends nothing.
-- **The hash chain (DIRASH-0052).**
+- **The hash chain (DIRASH-0102).**
   - **Fields.** Every attestation batch, including lineage re-sends, carries
     `seq`, `prevBatchHash` (SHA-256 of the previous acknowledged batch's JCS
     payload, `""` at seq 0) and `chainEpoch`, plus `client`.
@@ -87,10 +91,10 @@ single flush window (issue #40).
 
 - A flush reads events in `(META_SYNC_CURSOR, until]`, splits the window into
   chunks only at > idle breaks (never inside a billable interval), POSTs each
-  chunk, and advances the cursor per 2xx ack. The final chunk carries the
+  chunk, and advances the cursor per `SyncAck`. The final chunk carries the
   partial rollups; its ack marks partials sent. Row cursors do NOT ride that
   flag. Each chunk advances the artifact and token watermarks it carried, on
-  its own 2xx (D-0020).
+  its own ack (D-0020).
 - Token rows ride `META_TOKEN_CURSOR`, a `token_usage.rowid` watermark, on
   exactly the artifact cursor's discipline. They are NOT selected by the
   `at`-span of the window's events, and they participate in the flush gate, so
@@ -103,12 +107,13 @@ single flush window (issue #40).
   cursor; for `nuke` that is required, not tidy, because emptying the table
   lets SQLite re-issue rowid 1 beneath a surviving watermark.
 - Upstream of that cursor, `capture_tokens` reads each transcript from a
-  per-file byte watermark (`token_offset:<session>[:<sidecar stem>]`) paired
-  with a prologue fingerprint (`token_fp:`, FNV-1a over the first ≤4 KiB).
+  per-file byte watermark (`token_offset:<session>[:<sidecar stem>]`, or
+  `token_offset:sidecar:<path hash>` for a sidecar beside the transcripts of
+  several sessions) paired with a prologue fingerprint (`token_fp:`, FNV-1a over the first ≤4 KiB).
   The offset says WHERE to resume; the fingerprint says WHICH file it refers
   to, because a length comparison alone cannot see a transcript replaced by a
-  different file of equal-or-greater length. An ABSENT fingerprint means an
-  install upgrading into the check and never triggers a re-read. `nuke` clears
+  different file of equal-or-greater length. An ABSENT fingerprint
+  is recorded and never triggers a re-read. `nuke` clears
   both key families.
 - The tail is read as BYTES and decoded lossily, and the new watermark is the
   last newline in those raw bytes. `read_to_string` was all-or-nothing on
@@ -134,6 +139,9 @@ single flush window (issue #40).
   built one body out of the whole backlog and was rejected `413` (issue
   #71). The ceiling is the platform's request-body limit, not a cloud
   policy, so construction is the only place it can be respected.
+- A session ships when it has agent time, engaged time or a prompt. The prompt
+  keeps a session of under a second: its engaged time may only be known in a
+  later window, and would arrive with no session to belong to.
 - A session whose entire life is lifecycle events is not a session. The live
   registry marks `had_signal` on the first human signal OR agent activity.
   That is deliberately the union, so an agent-only run is real on its first
@@ -165,7 +173,9 @@ single flush window (issue #40).
 - `token_usage` rows are never compacted. One row is one API request
   (DIRASH-0084): the lines a transcript repeats a request's usage on are
   merged, within a read and across reads. A row whose counts grew after it was
-  sent moves to the end of the rowid order and is sent again under its id.
+  sent moves to the end of the rowid order and is sent again under its id. The part
+  of the cache writes kept for one hour is counted apart, inside the whole
+  (`cacheCreate1h`, DIRASH-0087).
 - "Ended" is decided from the window slice ONLY, never from history: a live
   session's history can carry stale `SessionEnd`s (Claude Code emits one on
   compaction), and a history-derived end would fabricate a false terminal
@@ -194,15 +204,15 @@ single flush window (issue #40).
   nothing. Re-sends for growth alone still wait for `partial_rollup_after`
   and need new `active_seconds`. `partial_rollup_after = 0` still disables
   partials.
-- Lineage rule changes re-send ended rollups once (DIRASH-0045).
+- Lineage rule changes re-send ended rollups once (DIRASH-0103).
   `orchestration::LINEAGE_RULES_VERSION` (2) is compared with the `meta` key
   `lineage_rules_version` (missing = 0). When the build is newer, the sync task
   rebuilds the final rollup of every session that ended in the last 30 days
   (`Store::ended_sessions_since`: latest event is a `session_end`) through
   `build_lineage_resend_rollups`, and POSTs sessions-only batches
   (`build_lineage_resend_batches`: empty intervals, tokens and artifacts, no
-  cursor moved). Never a partial: the cloud reopens an ended row on one
-  (cloud#253). The marker is written only after every chunk was acked; an
+  cursor moved). Never a partial: it has no end, so the cloud can reopen
+  the session. The marker is written only after every chunk was acked; an
   unlinked device or missing cloud URL is a silent no-op. It runs after a healthy
   flush, paced and backed off like a drain, and never blocks normal sync.
 - An acked partial pins `last_partial = (active_seconds, wire)` from the
@@ -212,9 +222,11 @@ single flush window (issue #40).
 ## Interfaces & data
 
 - `dira_core::sync::build_chunked_batches(events, tokens, artifacts,
-  partials, device_id, idle, now, seed, history)`. `history` feeds ONLY
-  `build_sessions`; intervals and `batch_id_for_chunk` remain pure functions
-  of the window, so batch ids are byte-identical with or without history.
+  partials, device_id, idle, agent, now, seed, history, meetings)`. `history`
+  feeds ONLY `build_sessions`; intervals and `batch_id_for_chunk` depend only
+  on the window and the rows the chunk carries, so batch ids are byte-identical
+  with or without history. `meetings` are the counted meetings that work is
+  clipped around.
 - `Store::events_for_sessions(session_ids, until)`. Per-id queries ride
   `idx_events_session_at`; no cross-session ordering guarantee.
 - History merging dedups by event id (ULID, the events PK) against the chunk
@@ -226,11 +238,12 @@ single flush window (issue #40).
   (`orchestrator`), `parentSession`, `repos` and `workspaceRef`. They come
   from `orchestration::SessionLineage`, the one fold both `build_sessions` and
   the live registry use for partials. An orchestrator's `repoCanonical` is
-  always absent. An ordinary session omits all four (DIRASH-0041).
+  always absent. An ordinary session omits all four, except that a
+  child keeps `parentSession` (DIRASH-0103).
 - A spawner (a session that spawned from its
   own repo) keeps `repoCanonical` and also sends `repos`. `role`, `repos` and
   `workspaceRef` are authoritative: a rollup that omits one tells the
-  cloud to clear it (DIRASH-0042).
+  cloud to clear it (DIRASH-0103).
 - `SessionRollup` also has the optional `trigger`
   (`scheduled`) and `triggerName`, the slug of the Claude Desktop scheduled task
   (`[a-z0-9][a-z0-9_-]*`, at most 64 chars). The slug is sent only when it
@@ -254,11 +267,11 @@ single flush window (issue #40).
   (meeting end plus `2 × idle_seconds`).
   `AttestationBatch.windows[]` are ranges the batch restates in full for its
   device. The cloud clips the device's claims in the region (windows plus the
-  batch's intervals) in every workspace (cloud D-0087), and the acked-batch
+  batch's intervals) in every workspace (cloud D-0186), and the acked-batch
   ledger (`day_intervals`) clips the same way (`clip_outside`), so signed day
   rollups keep matching the claims. A change whose read reaches a compacted
-  day sends its records alone, with no window (DIRASH-0067). Sync is on
-  when meetings exist. Every 1.x cloud applies windows, so nothing gates it.
+  day, or days older than the ledger, sends its records alone, with no window.
+  Sync is on when meetings exist, and nothing gates it (DIRASH-0102).
 
 ## Invariants
 
@@ -268,24 +281,25 @@ single flush window (issue #40).
   repo-less, and repo-less compute is invisible rather than merely unlabelled.
 - A row is written with no project only when the turn's cwd, the triggering
   event, and the session's sticky project are all unavailable. Every such
-  row is counted and warned, never silently dropped.
+  row is counted (`dira status --detailed` shows it) and logged at `debug`,
+  never silently dropped.
 - `TokenTurn.cwd` is capture-time provenance only. It never reaches the
   `token_usage` table, the contract, or the wire.
 - Nothing content-bearing crosses the wire. Rollups are metadata only
   (D-0001); the flush path performs no foreground network I/O outside the
   sync task (D-0006).
-- Cloud merge semantics the rollups rely on: partial UPSERTs are
-  latest-wins per `session_id`; the terminal rollup is the authoritative
-  last write. Full-history aggregation is what keeps the terminal write
-  monotonic (≥ the last partial's rolling counters).
+- Cloud merge semantics the rollups rely on: per `session_id` the rollup from
+  the newer batch in the device's chain wins, and the larger of each count is
+  kept. Full-history aggregation is what keeps the terminal rollup's counts at
+  or above the last partial's.
 - A retried chunk after compaction may carry slightly different rollup
-  content under the same `batch_id`. Either version is right: records are
-  upserts.
+  content under the same `batch_id`. The cloud refuses a stored `batchId` that
+  comes with another payload (422 `batch_id_reused`).
 - The batch id covers events, artifacts, intervals, and token rows with their
   counts. A token row that grew is therefore a new batch, not a duplicate.
 - Exactly one chunk per flush carries `is_last`, and it is the final one.
-  Both the artifact cursor and the partial-sent watermark hang off it, so a
-  second `is_last` would advance them mid-drain.
+  The partial-sent watermark hangs off it, so a second `is_last` would mark
+  partials sent mid-drain. No row cursor does (D-0020).
 - No batch may exceed the request-body ceiling by construction. A `413` is
   therefore evidence of one pathological record, not of backlog size, and
   gets its own `SyncError` + `payload_too_large` health kind so it is never
@@ -313,3 +327,8 @@ single flush window (issue #40).
 - Sessions that outlive retention lose pre-retention prompts from the
   terminal rollup. `human_signals` still holds them and could backfill the
   count if this ever matters in practice.
+- A full `dira device resync` can be refused. It rebuilds a chunk that covers the
+  same rows under the same `batchId`, but with a new chain position, so the
+  payload differs and the cloud answers 422 `batch_id_reused`. After five
+  refusals the chunk is set aside, and a gap in it stays. It happens when the
+  chunk covers exactly what an earlier batch did, such as in a second resync.

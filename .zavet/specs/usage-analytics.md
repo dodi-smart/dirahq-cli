@@ -1,10 +1,10 @@
 ---
 title: Anonymous usage analytics
-version: 1
+version: 2
 origin: session
 verified: false
 confidence: high
-date: 2026-12-24
+date: 2026-12-31
 paths:
   - contract/src/analytics.rs
   - cli/core/src/analytics.rs
@@ -26,7 +26,8 @@ it took. `docs/TELEMETRY.md` is the text for people and lists every field.
   and calls `analytics::finish`. That reads the config again, so `dira config set
   analytics.enabled off` is already off, and picks one of four steps: nothing, show
   the notice, count, or forget. Only a terminal on stderr counts as a person.
-- **The notice** is shown once. `analytics-told` beside the database remembers it.
+- **The notice** is shown once, and the command that shows it is not counted.
+  `dira onboard` puts it in its plan. `analytics-told` beside the database remembers it.
   Without that directory nothing is shown and nothing counts.
 - **Queueing.** `Request::Analytics` reaches the daemon, which checks its own opt-outs
   and appends to `analytics_queue`: a day, a name, and closed words and numbers.

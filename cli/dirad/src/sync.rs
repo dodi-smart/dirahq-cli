@@ -16,9 +16,10 @@
 //! confirmed the cloud accepted. A flush snapshots `until = max_event_id()`,
 //! builds the window `(cursor, until]`, and advances the cursor to `until` **only
 //! after** the cloud acknowledged that batch and said nothing of it is missing.
-//! The batch id is deterministic over the window, so a crash-retry re-sends it
-//! under the same id and the cloud no-ops on it. Nothing is ever lost and
-//! nothing is double-counted.
+//! So the cloud can see a row more than once: after a lost answer, a crash or a
+//! resync. It merges every row by its own id and by its batch's place in the
+//! chain, so none counts twice. A batch id names one payload and no other
+//! (DIRASH-0104), because the cloud refuses an id it holds with another payload.
 //!
 //! Which cloud may be sent to, and what its answers mean, is [`crate::cloud`]'s
 //! to say (DIRASH-0079).
@@ -781,21 +782,20 @@ async fn flush(
         &meetings,
     );
 
-    // Stamp the cloud runtime  onto every rollup leaving this
+    // Stamp the cloud runtime onto every rollup leaving this
     // process. It is a property of the running environment — not of the stored
     // events — so it is applied here rather than inside the pure batch builder,
-    // and it is safe after assembly because batch ids derive from events/
-    // artifacts/intervals only, never from the session rollups. Local daemons
-    // detect nothing and the fields stay off the wire, .
+    // and it is safe after assembly because `Chain::stamp` names the batch later,
+    // from all it says. Local daemons detect nothing and the fields stay off the
+    // wire.
     for chunk in &mut chunks {
         stamp_runtime(&mut chunk.batch.sessions);
     }
 
     // 4. POST each chunk in order; advance the event cursor to that chunk's high-water
     //    only on its 2xx ack, so an interrupt mid-drain resumes from the last acked
-    //    chunk (and re-formed chunks over an identical event subset reproduce the same
-    //    batch id ⇒ the cloud dedups them). The final chunk's ack advances the
-    //    artifact cursor and marks partials sent.
+    //    chunk. The final chunk's ack advances the artifact cursor and marks partials
+    //    sent.
     let mut total_intervals = 0usize;
     let mut total_sessions = 0usize;
     let mut last_ack = SyncAck::default();
@@ -844,7 +844,10 @@ async fn flush(
             .collect();
         batch.day_rollups = carried_days;
         add_session_facts(&state.store, &mut batch.sessions).await;
-        chain.stamp(&mut batch);
+        chain
+            .stamp(&state.store, &mut batch)
+            .await
+            .map_err(SyncError::Fatal)?;
         // Canonicalize once: the chain hash and the signature cover the same bytes.
         let canonical = dira_core::signing::canonical_bytes(&batch)
             .map_err(|e| SyncError::Fatal(format!("canonicalize: {e}")))?;
@@ -1207,8 +1210,8 @@ async fn resend_lineage(
 /// - **Epoch**: if the cloud's `dataEpoch` differs from the one we last stored (and
 ///   we *had* stored one), the cloud's durable log was reset → blank both cursors so
 ///   the next flush re-sends from scratch, store the new epoch FIRST (so this fires
-///   exactly once), and nudge a flush. Safe & idempotent: re-sent batches dedup by
-///   id and intervals dedup by content, so a full re-send never double-counts.
+///   exactly once), and nudge a flush. Safe & idempotent: the cloud merges rows by
+///   id, so a full re-send never double-counts.
 /// - **Watermark**: cache `syncedBatchId` for an honest `dira device status`. Display
 ///   only — never an automatic rewind (recovery is the cloud reconciler + a manual
 ///   `dira device resync`).
@@ -1342,7 +1345,10 @@ pub(crate) async fn post_chained(
     mut batch: dira_contract::AttestationBatch,
     sent: cloud::Sent<'_>,
 ) -> Result<(), SyncError> {
-    chain.stamp(&mut batch);
+    chain
+        .stamp(&state.store, &mut batch)
+        .await
+        .map_err(SyncError::Fatal)?;
     let canonical = dira_core::signing::canonical_bytes(&batch)
         .map_err(|e| SyncError::Fatal(format!("canonicalize: {e}")))?;
     let batch_hash = crate::chain::hash_canonical(&canonical);
@@ -1415,7 +1421,7 @@ async fn send_pending_day_rollups(
     let mut chain = crate::chain::Chain::load(&state.store).await;
     let sent = cloud::Sent {
         stream: "days",
-        // The batch id is random; the days it carries are not.
+        // The drafted batch id is random; the days it carries are not.
         position: keys
             .iter()
             .map(|(day, repo)| format!("{day} {}", repo.as_deref().unwrap_or("-")))
@@ -2370,19 +2376,13 @@ mod tests {
         );
     }
 
-    /// WP-B11 coverage-audit gap: interrupted multi-chunk resume with
-    /// identical batchIds. A crash between two chunks of the SAME flush must
-    /// resume losslessly AND deterministically — the un-acked trailing chunk,
-    /// rebuilt from the post-crash cursor on retry, must re-derive the
-    /// identical `batchId` it carried on the interrupted attempt, so the
-    /// cloud's per-batch dedup no-ops the retry instead of double-counting or
-    /// diverging from what the cloud may have already received. The math
-    /// (`batch_id_is_deterministic_for_same_window`) and the pure chunking
-    /// (`chunk_ranges_split_only_at_idle_breaks`) are covered at the
-    /// `dira_core::sync::batch` unit level; this proves the daemon LOOP
-    /// actually resumes into the same rebuild after a real chunk failure.
+    /// An interrupt between two chunks of one flush loses nothing and repeats
+    /// nothing. The chunk nobody acknowledged goes out again at its place in the
+    /// chain, and the acknowledged one does not. It leads its flush now, so it
+    /// also carries the capture health and the day rollups: that makes it another
+    /// payload, under an id of its own (DIRASH-0104).
     #[tokio::test]
-    async fn interrupted_multi_chunk_flush_resumes_with_identical_batch_id_for_the_retried_chunk() {
+    async fn an_interrupted_multi_chunk_flush_resumes_with_the_chunk_nobody_acknowledged() {
         let cloud = MockCloud::start(&[routes::INGEST]).await;
         let store = dira_core::Store::open_in_memory().await.unwrap();
         dira_core::identity::bind_device(&store, "01TESTDEVICE", dira_testkit::GENERATION)
@@ -2434,7 +2434,6 @@ mod tests {
             2,
             "both chunks must have been POSTed before the failure"
         );
-        let attempt1_chunk2_batch_id = batch_id_of(&requests[1]);
 
         let cursor = state.store.meta_get(META_SYNC_CURSOR).await.unwrap();
         assert_eq!(
@@ -2453,14 +2452,13 @@ mod tests {
 
         let requests = cloud.requests(routes::INGEST);
         assert_eq!(requests.len(), 3);
-        let attempt2_batch_id = batch_id_of(&requests[2]);
-
-        assert_eq!(
-            attempt1_chunk2_batch_id, attempt2_batch_id,
-            "the retried chunk must re-derive the SAME batchId as the interrupted attempt \
-             (byte-identical rebuild over the identical event subset) so the cloud's dedup \
-             no-ops the retry"
-        );
+        let (lost, resent) = (payload_of(&requests[1]), payload_of(&requests[2]));
+        for part in ["seq", "prevBatchHash", "chainEpoch", "sessions"] {
+            assert_eq!(resent[part], lost[part], "{part}");
+        }
+        assert_eq!(resent["seq"], 1);
+        assert_eq!(merged(&requests[2..]), merged(&requests[1..2]));
+        assert_one_payload_per_id(&requests);
 
         let cursor = state.store.meta_get(META_SYNC_CURSOR).await.unwrap();
         assert_eq!(
@@ -3621,6 +3619,141 @@ mod tests {
         assert_eq!(first(&sent[before]), first(&sent[0]), "from the start");
     }
 
+    /// What a cloud that merges by id holds after these requests: the human
+    /// seconds of every interval, the agent seconds of every session, and how
+    /// many usage rows and commits there are.
+    fn merged(bodies: &[String]) -> (u64, u64, usize, usize) {
+        let mut rows: [std::collections::BTreeMap<String, u64>; 4] = Default::default();
+        for p in bodies.iter().map(|b| payload_of(b)) {
+            for (rows, (list, id, amount)) in rows.iter_mut().zip([
+                ("intervals", "id", "humanSeconds"),
+                ("sessions", "sessionId", "agentWallSeconds"),
+                ("tokenUsage", "id", ""),
+                ("artifacts", "id", ""),
+            ]) {
+                for r in p[list].as_array().into_iter().flatten() {
+                    let n = r[amount].as_u64().unwrap_or(0);
+                    let held = rows.entry(r[id].as_str().unwrap().into()).or_insert(n);
+                    *held = n.max(*held);
+                }
+            }
+        }
+        let [human, agent, usage, commits] = rows;
+        (
+            human.values().sum(),
+            agent.values().sum(),
+            usage.len(),
+            commits.len(),
+        )
+    }
+
+    /// `dira device resync` sends rows the cloud has, at new places in the chain.
+    /// The cloud must take every one of those batches, and hold the same after
+    /// each resync: that is what repairs a gap.
+    #[tokio::test]
+    async fn resyncing_twice_is_taken_whole_and_counts_nothing_twice() {
+        let cloud = MockCloud::start(&[INGEST]).await;
+        let state = state_with_ended_and_live_sessions(&cloud).await;
+        // Enough rows for a second chunk.
+        seed_token_rows(&state, dira_core::sync::CHUNK_TOKENS + 1).await;
+        let key = DeviceKey::generate();
+        flush(&state, &key, &state.http).await.expect("first sync");
+        let first = cloud.requests(INGEST);
+        let held = merged(&first);
+        assert!(first.len() > 1 && held.0 > 0 && held.1 > 0 && held.2 > 1);
+
+        for round in ["first", "second"] {
+            crate::control::dispatch(
+                &state,
+                dira_core::protocol::Request::ResyncCursor { from: None },
+            )
+            .await;
+            let before = cloud.requests(INGEST).len();
+            flush(&state, &key, &state.http)
+                .await
+                .unwrap_or_else(|e| panic!("{round} resync refused: {e}"));
+            let sent = cloud.requests(INGEST);
+            assert_eq!(merged(&sent[before..]), held, "{round} resync sends it all");
+            assert_eq!(merged(&sent), held, "{round} resync counts nothing twice");
+        }
+        assert!(crate::quarantine::entries(&state.store).await.is_empty());
+
+        // One line of batches: each names the one before it.
+        let sent = cloud.requests(INGEST);
+        for (i, pair) in sent.windows(2).enumerate() {
+            let (a, b) = (payload_of(&pair[0]), payload_of(&pair[1]));
+            assert_eq!(b["seq"], i as u64 + 1);
+            let a: dira_contract::AttestationBatch = serde_json::from_value(a).unwrap();
+            assert_eq!(b["prevBatchHash"], crate::chain::hash(&a).unwrap());
+        }
+    }
+
+    fn assert_one_payload_per_id(bodies: &[String]) {
+        let mut seen = std::collections::BTreeMap::new();
+        for b in bodies {
+            let payload = payload_of(b);
+            let first = seen
+                .entry(batch_id_of(b))
+                .or_insert_with(|| payload.clone());
+            assert_eq!(*first, payload, "one id, two payloads");
+        }
+    }
+
+    /// The cloud stored the batch and its answer got lost. With nothing new to
+    /// say the retry is that batch again, byte for byte. With more to say it is
+    /// another batch at the same place, which the cloud takes too.
+    #[tokio::test]
+    async fn a_retry_after_a_lost_answer_is_the_same_batch_or_a_new_one() {
+        let lost = || MockResp::ok("");
+        let cloud = MockCloud::start(&[INGEST]).await;
+        let state = state_with_ended_and_live_sessions(&cloud).await;
+        let key = DeviceKey::generate();
+        for _ in 0..2 {
+            cloud.push(INGEST, lost());
+            let err = flush(&state, &key, &state.http).await.unwrap_err();
+            assert_eq!(err.kind(), "transient");
+        }
+        let sent = cloud.requests(INGEST);
+        assert_eq!(payload_of(&sent[0]), payload_of(&sent[1]));
+
+        // A day rollup joins in. No event does: the rows are the same.
+        let earlier: dira_contract::AttestationBatch =
+            serde_json::from_value(payload_of(&sent[0])).unwrap();
+        state.store.record_acked_batch(&earlier).await.unwrap();
+        flush(&state, &key, &state.http).await.expect("taken");
+        let sent = cloud.requests(INGEST);
+        let (first, last) = (payload_of(&sent[0]), payload_of(&sent[2]));
+        assert!(last["dayRollups"][0].is_object() && first["dayRollups"][0].is_null());
+        assert_eq!(
+            (&last["seq"], &last["sessions"]),
+            (&0.into(), &first["sessions"])
+        );
+        assert_one_payload_per_id(&sent);
+        assert_eq!(merged(&sent), merged(&sent[..1]), "nothing counted twice");
+    }
+
+    /// A full resync sends the chunks the cloud refused too, so none is set aside
+    /// any more. `--from` sends events only and leaves the list alone.
+    #[tokio::test]
+    async fn only_a_full_resync_clears_what_was_set_aside() {
+        let cloud = MockCloud::start(&[INGEST]).await;
+        let state = linked_state_with_one_event(&cloud).await;
+        let bounds = crate::quarantine::ChunkBounds {
+            event_cursor: None,
+            artifact_rowid: None,
+            token_rowid: Some(1),
+        };
+        for _ in 0..crate::quarantine::THRESHOLD {
+            crate::quarantine::note_rejection(&state.store, &bounds, "422").await;
+        }
+        for (from, left) in [(Some("0".to_string()), 1), (None, 0)] {
+            crate::control::dispatch(&state, dira_core::protocol::Request::ResyncCursor { from })
+                .await;
+            let entries = crate::quarantine::entries(&state.store).await;
+            assert_eq!(entries.len(), left);
+        }
+    }
+
     /// The lineage re-send starts from its first batch on every retry. Two bad
     /// batches in it must not restart each other's count.
     #[tokio::test]
@@ -3731,9 +3864,9 @@ mod tests {
             .unwrap();
         let key = DeviceKey::generate();
         flush(&state, &key, &state.http).await.unwrap();
-        let again: serde_json::Value =
-            serde_json::from_str(&cloud.requests(routes::INGEST)[first.len()]).unwrap();
-        assert_eq!(again["payload"]["batchId"], batch_id_of(&first[0]));
+        let sent = cloud.requests(routes::INGEST);
+        let again: serde_json::Value = serde_json::from_str(&sent[first.len()]).unwrap();
+        assert_eq!(merged(&sent[first.len()..]), merged(&first));
         assert_eq!(again["generation"], "g2");
         assert_eq!(again["deviceId"], "01NEWDEVICE");
         assert_eq!(
@@ -3900,6 +4033,28 @@ mod tests {
             .unwrap();
         assert_eq!(out, ResendOutcome::Resent(1));
         assert!(marker(&state).await.is_some());
+    }
+
+    /// A pass that failed later on starts over: what the cloud already has goes
+    /// out again further along the chain, and is taken.
+    #[tokio::test]
+    async fn a_lineage_resend_that_starts_over_is_taken_again() {
+        let cloud = MockCloud::start(&[INGEST]).await;
+        let state = state_with_ended_and_live_sessions(&cloud).await;
+        let key = DeviceKey::generate();
+        let now = time::OffsetDateTime::now_utc();
+        let key_name = dira_core::sync::META_LINEAGE_RULES_VERSION;
+        for _ in 0..2 {
+            state.store.meta_set(key_name, "").await.unwrap();
+            let out = resend_lineage(&state, &key, &state.http, now)
+                .await
+                .unwrap();
+            assert_eq!(out, ResendOutcome::Resent(1));
+        }
+        let sent = cloud.requests(INGEST);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(merged(&sent), merged(&sent[..1]));
+        assert_one_payload_per_id(&sent);
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@
 //! the cloud's rule (`resolveClaims`, D-0085): a device's intervals reach the
 //! cloud already disjoint, so the cloud's precedence only ever decides between
 //! DIFFERENT devices' claims. Interval ids and the
-//! batch id are derived from content, so a retry is byte-identical. Bridge
+//! drafted batch id are derived from content, so a retry is byte-identical. Bridge
 //! minutes (the gap between the last prompt and a meeting edge) are not counted
 //! yet.
 

@@ -1,10 +1,10 @@
 ---
 title: Attestation sync and session rollups
-version: 15
+version: 16
 origin: session
 verified: false
 confidence: high
-date: 2026-12-24
+date: 2026-12-31
 paths:
   - cli/core/src/sync/batch.rs
   - cli/core/src/store.rs
@@ -18,7 +18,7 @@ paths:
   - cli/dirad/src/cloud.rs
   - cli/core/src/sync/meta.rs
   - cli/core/src/sync/handshake.rs
-decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0041, DIRASH-0042, DIRASH-0043, DIRASH-0045, DIRASH-0046, DIRASH-0049, DIRASH-0052, DIRASH-0062, DIRASH-0063, DIRASH-0067, DIRASH-0081, DIRASH-0082, DIRASH-0083, DIRASH-0084, DIRASH-0076, DIRASH-0077, DIRASH-0079, DIRASH-0086]
+decisions: [D-0001, D-0006, D-0018, D-0020, DIRASH-0025, DIRASH-0041, DIRASH-0042, DIRASH-0043, DIRASH-0045, DIRASH-0046, DIRASH-0049, DIRASH-0052, DIRASH-0062, DIRASH-0063, DIRASH-0067, DIRASH-0081, DIRASH-0082, DIRASH-0083, DIRASH-0084, DIRASH-0076, DIRASH-0077, DIRASH-0079, DIRASH-0086, DIRASH-0104]
 ---
 
 ## Overview
@@ -58,12 +58,28 @@ single flush window (issue #40).
     `seq`, `prevBatchHash` (SHA-256 of the previous acknowledged batch's JCS
     payload, `""` at seq 0) and `chainEpoch`, plus `client`.
   - **When.** The chain is stamped before signing and advances only on an
-    acknowledgement. A retry takes the same `seq` again, with the same `batchId`
-    unless new activity joined the window. A quarantined chunk does not advance it.
+    acknowledgement. A retry takes the same `seq` again. A quarantined chunk does
+    not advance it.
+  - **The batch id (DIRASH-0104).** Stamping also names the batch after all it
+    says: its rows, its place in the chain, health, day rollups and time. The
+    cloud refuses a `batchId` it holds with another payload
+    (`batch_id_reused`), so no id may ever name two. A retry with nothing new to
+    say is the last batch again, id and `generatedAt` included. With anything
+    new it is another batch at the same `seq`, and the cloud takes both. The
+    larger id wins there, so the daemon makes the later one larger.
   - **Reset.** `nuke`, a changed `dataEpoch` and a new link start a new epoch at
     seq 0.
   - **State.** Kept in `meta` as `batch_seq`, `batch_prev_hash` and
-    `chain_epoch`.
+    `chain_epoch`. `batch_attempt` holds the last stamped batch's place, content
+    hash, id and time.
+- **Resync.** A full `dira device resync` blanks every cursor, the noted gaps and
+  the list of quarantined chunks, and sends everything the device still holds. The
+  rows go out in new batches further along the same chain epoch. The cloud merges
+  each row by its own id and the later place wins, so a resync can be repeated: it
+  counts nothing twice and fills what was missing. The cloud keeps the larger
+  counts, but takes `role`, `repos` and `workspaceRef` as sent: for a session
+  whose first events are compacted, those come from what is left. `--from <id>` moves the event
+  cursor only and keeps both lists.
 - **Producer fields.**
   - **`captureHealth`.** The first chunk of each flush carries spool and
     quarantine deltas since the last acknowledged report.
@@ -214,7 +230,8 @@ single flush window (issue #40).
 - `dira_core::sync::build_chunked_batches(events, tokens, artifacts,
   partials, device_id, idle, now, seed, history)`. `history` feeds ONLY
   `build_sessions`; intervals and `batch_id_for_chunk` remain pure functions
-  of the window, so batch ids are byte-identical with or without history.
+  of the window, so a drafted batch id is the same with or without history.
+  `Chain::stamp` keeps the draft's time part and replaces the rest.
 - `Store::events_for_sessions(session_ids, until)`. Per-id queries ride
   `idx_events_session_at`; no cross-session ordering guarantee.
 - History merging dedups by event id (ULID, the events PK) against the chunk
@@ -279,10 +296,14 @@ single flush window (issue #40).
   last write. Full-history aggregation is what keeps the terminal write
   monotonic (≥ the last partial's rolling counters).
 - A retried chunk after compaction may carry slightly different rollup
-  content under the same `batch_id`. Either version is right: records are
+  content, under another `batchId`. Either version is right: records are
   upserts.
-- The batch id covers events, artifacts, intervals, and token rows with their
-  counts. A token row that grew is therefore a new batch, not a duplicate.
+- One `batchId` names one signed payload (DIRASH-0104). Nothing changes a batch
+  between `Chain::stamp` and the signature.
+- The time part of a `batchId` is the newest event the batch covers, or 0 when it
+  has rows but no event. A meeting restatement takes the end of its window, and a
+  batch of day rollups alone takes the time it was made. The cloud's watermark is
+  read from it.
 - Exactly one chunk per flush carries `is_last`, and it is the final one.
   Both the artifact cursor and the partial-sent watermark hang off it, so a
   second `is_last` would advance them mid-drain.

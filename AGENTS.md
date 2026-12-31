@@ -181,6 +181,7 @@ agent context at session start. Keep it short and non-negotiable.
 - DIRASH-0099 — Onboarding shows one plan and asks once, and content is only sent when it was named (active)
 - DIRASH-0100 — The dira skill carries its own checksum, so dira replaces and removes only what it wrote (active)
 - DIRASH-0101 — The switch to 1.0 removes 0.x only after every check passed and the backup was verified (active)
+- DIRASH-0104 — A batch id names one signed payload, so a resync goes out in new batches (active)
 
 ### Living specs (.zavet/specs/ — keep current while you work)
 

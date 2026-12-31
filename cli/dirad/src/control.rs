@@ -209,8 +209,11 @@ pub async fn dispatch(state: &AppState, req: Request) -> Response {
 
 /// Rewind the sync cursor and trigger a flush so the daemon re-sends events to the
 /// cloud (`dira device resync`). `from = None` rewinds to the beginning (full
-/// re-send); `Some(id)` to that event id. Safe — the cloud dedups attestations by
-/// id and intervals by content, so a re-send never double-counts.
+/// re-send); `Some(id)` to that event id.
+///
+/// The rows go out in new batches, further along the same chain. The cloud merges
+/// them by their own ids and lets the later place win, so a re-send counts nothing
+/// twice and fills what was missing (DIRASH-0104).
 async fn resync_cursor(state: &AppState, from: Option<String>) -> Response {
     use dira_core::sync::{META_SYNC_CURSOR, META_TOKEN_CURSOR};
     let new_cursor = from.clone().unwrap_or_default();

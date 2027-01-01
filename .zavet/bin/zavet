@@ -105,9 +105,10 @@ Usage:
                               calls this, so they cannot drift apart.
                               --emit=git reports the guard_*_git kinds, so a
                               repo running both surfaces never double-counts.
-  zavet audit                 Report stale specs, stale decisions, guard
-                              pressure and, for source-backed specs, advisory
-                              drift facts as TAB-separated rows (report-only)
+  zavet audit                 Report stale specs, specs whose code is gone,
+                              stale decisions, guard pressure and, for
+                              source-backed specs, advisory drift facts as
+                              TAB-separated rows (report-only)
   zavet index                 Regenerate .zavet/INDEX.md, plus the generated
                               agent-context files (see rules / agents-md)
   zavet rules [--check]       Write .grok/rules/zavet.md — the standing rules
@@ -942,24 +943,48 @@ id_from_file() { # $1 = basename
     printf '%s-%s\n' "${_id%%-*}" "${_rest%%-*}"
 }
 
-each_decision() { # $1 = root
+each_decision() { # $1 = root, $2 = readable (optional): only files zavet can open
     for f in "$1/$ZAVET_DIR"/decisions/*.md; do
         [ -e "$f" ] || continue
         is_decision_file "${f##*/}" || continue
+        [ -z "${2:-}" ] || can_read "$f" || continue
         printf '%s\n' "$f"
     done
 }
 
-each_spec() { # $1 = root
+each_spec() { # $1 = root, $2 = readable (optional)
     for f in "$1/$ZAVET_DIR"/specs/*.md; do
         [ -e "$f" ] || continue
+        [ -z "${2:-}" ] || can_read "$f" || continue
         printf '%s\n' "$f"
     done
 }
 
+# Every record zavet can read. Without `readable` the two above go by name only,
+# so an id in use stays in use when its file cannot be opened.
 each_record() { # $1 = root
-    each_decision "$1"
-    each_spec "$1"
+    each_decision "$1" readable
+    each_spec "$1" readable
+}
+
+# A regular file that can be opened. One link to nothing makes awk stop and print
+# nothing for every file after it, or for all of them. Tested in the loops, not
+# in a pipe: the hooks run this on every edit, and each process costs time.
+can_read() { # $1 = file
+    [ -f "$1" ] && [ -r "$1" ]
+}
+
+# The records can_read refuses, relative to the root. A glob that matched
+# nothing is not one: it is neither a file nor a link.
+unreadable_records() { # $1 = root
+    for _ur_f in "$1/$ZAVET_DIR"/decisions/*.md "$1/$ZAVET_DIR"/specs/*.md; do
+        can_read "$_ur_f" && continue
+        [ -e "$_ur_f" ] || [ -L "$_ur_f" ] || continue
+        case "$_ur_f" in
+            */decisions/*) is_decision_file "${_ur_f##*/}" || continue ;;
+        esac
+        printf '%s\n' "${_ur_f#"$1/"}"
+    done
 }
 
 # Render `<prefix>-<number>` at a padding width. Padding only WIDENS — a
@@ -980,11 +1005,32 @@ decision_frontmatter() { # $1 = root, $2 = mode
     (
         IFS='
 '
-        # shellcheck disable=SC2046
-        set -- $(each_decision "$_root")
+        _df=$(each_decision "$_root" readable)
+        set -f # a file name is not a pattern
+        # shellcheck disable=SC2086 # one path per line
+        set -- $_df
         [ $# -gt 0 ] || exit 0
         frontmatter "$_mode" "$@"
     )
+}
+
+# The same for the specs in .zavet/specs/. Any file name will do there, so this
+# needs no subshell and never splits a name.
+native_specs() { # $1 = root, $2 = mode
+    _ns_mode=$2
+    set -- "$1/$ZAVET_DIR"/specs/*.md
+    _ns_all=0
+    for _ns_f in "$@"; do
+        can_read "$_ns_f" || _ns_all=$#
+    done
+    # Rare, so only then is the list built again without the unreadable ones.
+    if [ "$_ns_all" -gt 0 ]; then
+        for _ns_f in "$@"; do
+            can_read "$_ns_f" && set -- "$@" "$_ns_f"
+        done
+        shift "$_ns_all"
+    fi
+    spec_frontmatter "$_ns_mode" "$@"
 }
 
 # Parse spec-file frontmatter — MANY files in a single awk pass, same per-file
@@ -1743,9 +1789,7 @@ cmd_match_batch() {
 # and go with the framework and would churn those committed files).
 cmd_specs_native() {
     root=$(zavet_root)
-    set -- "$root/$ZAVET_DIR"/specs/*.md
-    [ -e "$1" ] || return 0
-    spec_frontmatter meta "$@"
+    native_specs "$root" meta
 }
 
 # `zavet specs`: native specs, then the source-backed units declared in
@@ -1778,10 +1822,7 @@ cmd_specs() {
 # from `Spec:` trailers, never anything derived from their artifacts.
 cmd_spec_paths() {
     root=$(zavet_root)
-    set -- "$root/$ZAVET_DIR"/specs/*.md
-    if [ -e "$1" ]; then
-        spec_frontmatter paths "$@"
-    fi
+    native_specs "$root" paths
     sdlc_source_paths "$root"
 }
 
@@ -1789,9 +1830,7 @@ cmd_spec_paths() {
 # unit has no checks of its own, and zavet never runs a framework's files.
 cmd_spec_checks() {
     root=$(zavet_root)
-    set -- "$root/$ZAVET_DIR"/specs/*.md
-    [ -e "$1" ] || return 0
-    spec_frontmatter checks "$@"
+    native_specs "$root" checks
 }
 
 cmd_spec_match() {
@@ -3261,9 +3300,7 @@ sdlc_oids() { # $1 = top, $2 = stream file, $3 = output file
 # -- native specs as stream rows ----------------------------------------------
 
 sdlc_native_stream() { # $1 = top
-    set -- "$1/$ZAVET_DIR"/specs/*.md
-    [ -e "$1" ] || return 0
-    spec_frontmatter unit "$@" | awk -F '\t' -v dir="$ZAVET_DIR/specs" '
+    native_specs "$1" unit | awk -F '\t' -v dir="$ZAVET_DIR/specs" '
         {
             p = dir "/" $1 ".md"
             # U: slug kind id root title state, six empty columns, then the
@@ -3273,7 +3310,7 @@ sdlc_native_stream() { # $1 = top
             print "F\t" $1 "\t" p "\t1"
         }
     '
-    spec_frontmatter paths "$@" | awk -F '\t' '{ print "G\t" $1 "\t" $2 }'
+    native_specs "$1" paths | awk -F '\t' '{ print "G\t" $1 "\t" $2 }'
 }
 
 # -- views ------------------------------------------------------------------
@@ -4250,7 +4287,18 @@ check_tree() { # $1 = root
     check_links || _ct=1
     check_generated_context "$1"
     check_context_size "$1"
+    check_records "$1"
     return "$_ct"
+}
+
+# Warnings, never a failure: a pull request must not fail for a spec it never
+# touched.
+check_records() { # $1 = root
+    _cr_rows=$(record_rows "$1")
+    [ -n "$_cr_rows" ] || return 0
+    printf '%s\n' "$_cr_rows" | sed 's/^/warn-/'
+    printf 'zavet check: %s spec(s) cover no tracked file or cannot be read (warning only).\n' \
+        "$(($(printf '%s\n' "$_cr_rows" | wc -l)))" >&2
 }
 
 # The names git lists, as they are on disk. Git prints a name in quotes, with
@@ -4732,12 +4780,110 @@ cmd_decision_path() {
     printf '%s\n' "${found#"$root"/}"
 }
 
+# Specs that describe nothing any more, and spec files zavet reads nothing from.
+#
+#   dead-spec<TAB>slug<TAB>sha7
+#   unmatched-paths<TAB>file<TAB>globs
+#   skipped-record<TAB>file<TAB>no-frontmatter|unclosed-frontmatter|unreadable
+#
+# Only the specs in .zavet/specs/: a linked framework's finished work often
+# describes code that was removed later, and its files are not ours to edit.
+# The history is read only when a spec matches no tracked file. A shallow clone
+# does not hold all of it, so no commit found there proves nothing.
+record_rows() { # $1 = root
+    _rr_specs=$(native_specs "$1" meta)
+    # A spec travels as a number, so its name may hold anything.
+    _rr_gone=$({
+        native_specs "$1" paths
+        printf '\001\n'
+        git -C "$1" -c core.quotepath=false ls-files | unquote_paths
+    } | awk "$ZAVET_AWK_GLOB"'
+        !body && $0 == "\001" { body = 1; next }
+        # A glob can only match below the directory its literal start names, so
+        # a file is compared with the globs of its own directories. Testing every
+        # glob on every file took seconds in a repository of 100,000 files.
+        !body {
+            if (!globrow($0)) next
+            d = globhead(glob[n]); sub(/[^\/]*$/, "", d)
+            group[d] = group[d] " " n
+            if (!(key[n] in want)) { want[key[n]] = 1; left++ }
+            next
+        }
+        left {
+            d = $0; sub(/[^\/]*$/, "", d)
+            # Listed by directory, so most files reuse the list of the last one.
+            if (d != dir || !listed) {
+                dir = d; listed = 1; list = group[""]; up = ""
+                parts = split(d, part, "/")
+                for (i = 1; i < parts; i++) {
+                    up = up part[i] "/"
+                    if (up in group) list = list group[up]
+                }
+                m = split(list, near, " ")
+            }
+            for (i = 1; i <= m; i++) {
+                g = near[i]
+                if (!(key[g] in hit) && covered($0, glob[g])) { hit[key[g]] = 1; left-- }
+            }
+        }
+        END {
+            for (i = 1; i <= n; i++) if (!(key[i] in hit)) {
+                if (!(key[i] in num)) num[key[i]] = ++specs
+                print num[key[i]] "\t" glob[i] "\t" key[i]
+            }
+        }
+    ')
+    if [ -n "$_rr_gone" ]; then
+        _rr_walk=$(git -C "$1" log --format='%H %h' HEAD -- 2>/dev/null)
+        _rr_rows=$({
+            printf '%s\n\001\n%s\n\001\n%s\n\001\n' "$_rr_specs" "$_rr_gone" "$_rr_walk"
+            printf '%s\n' "$_rr_walk" | cut -d ' ' -f 1 |
+                commit_matches "$(printf '%s\n' "$_rr_gone" | cut -f 1,2)" "" --root
+        } | awk -F '\t' -v dir="$ZAVET_DIR/specs/" '
+            $0 == "\001" { part++; next }
+            !part { origin[$1] = $2; next }
+            part == 1 { slug[$1] = $3; globs[$1] = (globs[$1] == "" ? "" : globs[$1] " ") $2; last = $1; next }
+            part == 2 { split($0, w, " "); short[w[1]] = w[2]; next }
+            # Newest commit first, so the first one to name a spec is the last
+            # that touched its code.
+            { m = split($2, r, " "); for (i = 1; i <= m; i++) if (!(r[i] in sha)) sha[r[i]] = short[$1] }
+            END {
+                for (i = 1; i <= last; i++) {
+                    if (i in sha) print "dead-spec\t" slug[i] "\t" sha[i]
+                    else if (origin[slug[i]] != "designed") print "unmatched-paths\t" dir slug[i] ".md\t" globs[i]
+                }
+            }
+        ')
+        [ -z "$_rr_rows" ] || printf '%s\n' "$_rr_rows"
+        if printf '%s\n' "$_rr_rows" | grep -q '^unmatched-paths' &&
+            [ "$(git -C "$1" rev-parse --is-shallow-repository 2>/dev/null)" = true ]; then
+            printf 'zavet: shallow clone: an unmatched-paths row may be code that is gone. Fetch the full history to tell.\n' >&2
+        fi
+    fi
+
+    unreadable_records "$1" | awk -v dir="$ZAVET_DIR/specs/" 'index($0, dir) == 1 { print "skipped-record\t" $0 "\tunreadable" }'
+    {
+        printf '%s\n\001\n' "$_rr_specs"
+        each_spec "$1" readable
+    } | awk -v dir="$ZAVET_DIR/specs/" '
+        !body && $0 == "\001" { body = 1; next }
+        !body { sub(/\t.*/, ""); known[$0] = 1; next }
+        {
+            file = slug = $0; sub(/^.*\//, "", slug); base = slug; sub(/\.md$/, "", slug)
+            if (slug in known) next
+            first = ""; getline first < file; close(file)
+            print "skipped-record\t" dir base "\t" (first == "---" ? "unclosed" : "no") "-frontmatter"
+        }
+    '
+}
+
 # Report-only knowledge health sweep — deterministic facts as type-tagged
 # TSV; /zavet:audit interprets them, this prints and judges nothing.
 #
 #   stale-spec<TAB>slug<TAB>n-commits<TAB>since-sha7<TAB>latest-sha7s
 #   stale-decision<TAB>id<TAB>n-commits<TAB>since-sha7<TAB>latest-sha7s
 #   guard-pressure<TAB>id<TAB>glob<TAB>files-matched<TAB>total-tracked
+#   dead-spec, unmatched-paths, skipped-record: see record_rows
 #
 # Staleness anchors on the record FILE's last commit — the same last_commit
 # semantics the dira daemon uses for wiki badges — never on the
@@ -4801,6 +4947,8 @@ cmd_audit() {
         }
         END { flush(); printf "%s%s%s", unc, long, style }
     ' - "$@"
+
+    record_rows "$root"
 
     # The last commit of every record, full and short, from one walk of the history.
     last_table=$(git -C "$root" -c core.quotepath=false log --format='%x02%H%x09%h' --name-only -- "$ZAVET_DIR/decisions" "$ZAVET_DIR/specs" |
@@ -4907,6 +5055,14 @@ replace_block() { # $1 = index file, $2 = start marker, $3 = end marker, $4 = bl
     ' "$1" >"$tmp" && mv "$tmp" "$1"
 }
 
+ZAVET_VERIFY_USAGE="usage: zavet verify [--id D-NNNN] [--spec <slug>] [--paths f...] [--grep <substr>]"
+
+# A flag without its value is an unset variable in the caller's script. Read as
+# "no filter" it would run every command in the repo.
+verify_value() { # $1 = the value that follows a flag
+    case "$1" in '' | --*) die "$ZAVET_VERIFY_USAGE" ;; esac
+}
+
 # Run the checks bound to matching records and report PASS/FAIL.
 #
 # THE ONLY SUBCOMMAND THAT EXECUTES REPO CONTENT. It is never wired into a
@@ -4928,9 +5084,9 @@ cmd_verify() {
     want_id=""; want_spec=""; grep_pat=""; paths=""; have_paths=0
     while [ $# -gt 0 ]; do
         case "$1" in
-            --id) shift; want_id=${1:-} ;;
-            --spec) shift; want_spec=${1:-} ;;
-            --grep) shift; grep_pat=${1:-} ;;
+            --id) verify_value "${2-}"; shift; want_id=$1 ;;
+            --spec) verify_value "${2-}"; shift; want_spec=$1 ;;
+            --grep) verify_value "${2-}"; shift; grep_pat=$1 ;;
             --paths)
                 shift
                 have_paths=1
@@ -4942,7 +5098,7 @@ cmd_verify() {
                 done
                 continue
                 ;;
-            *) die "usage: zavet verify [--id D-NNNN] [--spec <slug>] [--paths f...] [--grep <substr>]" ;;
+            *) die "$ZAVET_VERIFY_USAGE" ;;
         esac
         shift
     done
@@ -4961,10 +5117,15 @@ cmd_verify() {
     # (some shells back a here-document with one).
     # "kind<TAB>subject<TAB>label<TAB>command".
     tab=$(printf '\t')
-    list=$({
+    list=$(
         cmd_checks | sed "s/^/decision$tab/"
         cmd_spec_checks | sed "s/^/spec$tab/"
-    } 2>/dev/null)
+    )
+
+    # A record that cannot be read may hold checks, and nothing says which. So
+    # the call fails whatever it selected, and the other records still run.
+    unreadable=$(unreadable_records "$root")
+    [ -z "$unreadable" ] || printf '%s\n' "$unreadable" | sed 's/^/zavet: cannot read /' >&2
 
     ran=0
     fail=0
@@ -4981,14 +5142,14 @@ cmd_verify() {
                 [ -z "$want_spec" ] || continue
                 [ -z "$want_id" ] || [ "$want_id" = "$subject" ] || continue
                 if [ "$have_paths" -eq 1 ]; then
-                    printf '%s\n' "$sel_ids" | grep -qx -- "$subject" || continue
+                    printf '%s\n' "$sel_ids" | grep -qxF -- "$subject" || continue
                 fi
                 ;;
             spec)
                 [ -z "$want_id" ] || continue
                 [ -z "$want_spec" ] || [ "$want_spec" = "$subject" ] || continue
                 if [ "$have_paths" -eq 1 ]; then
-                    printf '%s\n' "$sel_slugs" | grep -qx -- "$subject" || continue
+                    printf '%s\n' "$sel_slugs" | grep -qxF -- "$subject" || continue
                 fi
                 ;;
         esac
@@ -5032,11 +5193,10 @@ EOF
 
     if [ "$ran" -eq 0 ]; then
         printf 'zavet: no checks matched\n' >&2
-        return 0
+    else
+        printf 'zavet: %s check(s), %s command(s) run, %s check(s) failed\n' "$ran" "$cmds" "$fail" >&2
     fi
-    printf 'zavet: %s check(s), %s command(s) run, %s check(s) failed\n' "$ran" "$cmds" "$fail" >&2
-    [ "$fail" -eq 0 ] || return 1
-    return 0
+    [ "$fail" -eq 0 ] && [ -z "$unreadable" ]
 }
 cmd_index() {
     root=$(zavet_root)
@@ -5349,6 +5509,12 @@ ctx_write() { # $1 = renderer, $2 = root, $3 = repo-relative path
         return 0
     fi
     mkdir -p "$(dirname -- "$2/$3")" 2>/dev/null || { rm -f "$_t"; return 1; }
+    # `mv` would replace a symlink with a file and leave its target stale.
+    if [ -L "$2/$3" ]; then
+        cat "$_t" >"$2/$3" 2>/dev/null || { rm -f "$_t"; return 1; }
+        rm -f "$_t"
+        return 0
+    fi
     mv "$_t" "$2/$3" 2>/dev/null || { rm -f "$_t"; return 1; }
 }
 
@@ -6005,17 +6171,55 @@ EOF
 # exactly as on Claude Code and Grok Build, and if it cannot, the hook is a
 # no-op and the git-hook floor is what holds. Not claimed as working in the
 # README until someone confirms it against a real Cursor build.
+#
+# Cursor reads one `.cursor/hooks.json` per project, so the file is shared: other
+# tools register hooks in it too. An existing file is therefore merged, never
+# replaced. Writing the whole file here once deleted another tool's hooks. The
+# merge appends zavet's two entries and leaves every other key as it was; a file
+# that already has both is printed back byte for byte, so its owner's formatting
+# is not drift. The exit status is non-zero, with nothing to write, when the file
+# is not JSON of the expected shape, or needs an edit and there is no `jq`.
 ctx_render_cursor_hooks() { # $1 = root
+    _cf="$1/$ZAVET_CURSOR_HOOKS"
+    _cc="$ZAVET_BIN_REL hook guard-commit --flavor cursor"
+    _ce="$ZAVET_BIN_REL hook guard-edit --flavor cursor"
+    [ ! -s "$_cf" ] || [ -r "$_cf" ] || return 1
+    if grep -q '[^[:space:]]' "$_cf" 2>/dev/null; then
+        if ! command -v jq >/dev/null 2>&1; then
+            grep -qF "$_cc" "$_cf" && grep -qF "$_ce" "$_cf" || return 1
+            cat "$_cf"
+            return
+        fi
+        # An entry counts by what its command contains, so `./.zavet/bin/zavet …` is
+        # not added a second time. zavet's own `_generated` note says "do not edit",
+        # which is wrong once the file is shared; another tool's note stays.
+        # shellcheck disable=SC2016 # $ev, $cmd, $c and $e are jq variables
+        _cq='def has($cmd): (.command? | strings | contains($cmd)) // false;
+            def own($ev; $cmd): .hooks[$ev] |= ((. // []) |
+                if any(.[]; has($cmd)) then . else . + [{command: $cmd}] end);
+            def merged: .version //= 1
+                | own("beforeShellExecution"; $c) | own("preToolUse"; $e)
+                | if all(.hooks[][]; has($c) or has($e)) then .
+                  elif (._generated | strings | contains("zavet adapters")) // false then del(._generated)
+                  else . end;'
+        _cm=$(jq --arg c "$_cc" --arg e "$_ce" "$_cq merged" "$_cf" 2>/dev/null) && [ -n "$_cm" ] || return 1
+        if jq -e --arg c "$_cc" --arg e "$_ce" "$_cq . == merged" "$_cf" >/dev/null 2>&1; then
+            cat "$_cf"
+        else
+            printf '%s\n' "$_cm"
+        fi
+        return
+    fi
     cat <<EOF
 {
   "_generated": "by \`zavet adapters --cursor\` — do not edit; re-run zavet adapters",
   "version": 1,
   "hooks": {
     "beforeShellExecution": [
-      { "command": "$ZAVET_BIN_REL hook guard-commit --flavor cursor" }
+      { "command": "$_cc" }
     ],
     "preToolUse": [
-      { "command": "$ZAVET_BIN_REL hook guard-edit --flavor cursor" }
+      { "command": "$_ce" }
     ]
   }
 }
@@ -6136,9 +6340,10 @@ cmd_adapters() {
         esac
     done
     root=$(zavet_root)
-    # An existing .cursor/hooks.json means the repo already opted in; keep
-    # refreshing it without needing the flag every time.
-    [ -f "$root/$ZAVET_CURSOR_HOOKS" ] && _cursor=1
+    # A .cursor/hooks.json that names zavet means the repo already opted in; keep
+    # refreshing it without needing the flag every time. The file alone says
+    # nothing: another tool may have written it.
+    grep -qF "$ZAVET_BIN_REL hook " "$root/$ZAVET_CURSOR_HOOKS" 2>/dev/null && _cursor=1
     # Grok is opt-in the same way: `--grok`, or a `.grok/` the repo already has
     # (every repo that ran zavet before this was opt-in does).
     [ -d "$root/$ZAVET_GROK_DIR" ] && _grok=1
@@ -6148,6 +6353,15 @@ cmd_adapters() {
     _tab=$(printf '\t')
     _stale=0
     _wrote=0
+    _unmerged=0
+    # Asked before anything is written, so one file zavet cannot merge does not
+    # stop the others from being refreshed.
+    if [ "$_cursor" -eq 1 ] && ! ctx_render_cursor_hooks "$root" >/dev/null; then
+        printf 'zavet: %s left as it is — merging the zavet hooks into it needs jq and valid hooks JSON\n' \
+            "$ZAVET_CURSOR_HOOKS" >&2
+        _cursor=0
+        _unmerged=1
+    fi
 
     # The vendored CLI first: every other artifact names it.
     if [ "$_check" -eq 1 ]; then
@@ -6190,7 +6404,7 @@ $(adapters_table "$_cursor" "$_hk" "$_grok")
 EOF
 
     if [ "$_check" -eq 1 ]; then
-        [ "$_stale" -eq 0 ] || return 1
+        [ "$_stale" -eq 0 ] && [ "$_unmerged" -eq 0 ] || return 1
         printf 'zavet: adapters up to date\n'
         return 0
     fi
@@ -6210,6 +6424,7 @@ EOF
                 "$ZAVET_GITHOOKS_DIR"
         fi
     fi
+    [ "$_unmerged" -eq 0 ]
 }
 
 githooks_installed() { # $1 = root

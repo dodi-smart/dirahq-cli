@@ -13,7 +13,7 @@
       "kind": "rendered",
       "sha256": "e898f7a2bd4d7621b418cc0e9ed23a8475ac1c6fd3b12adbfa1332ca18a40e95",
       "template": "arbitre.yaml",
-      "version": "1.85.3"
+      "version": "1.87.0"
     },
     ".github/renovate.json5": {
       "kind": "seeded",
@@ -23,9 +23,9 @@
     },
     ".github/workflows/agents.yml": {
       "kind": "rendered",
-      "sha256": "e63936828f9cf18b1167efbde4d30c1712b1507a23384b1a63d0d8b1f713bbb5",
+      "sha256": "d1cd136c73f6cabd0af79dd1ffc24aab5a743c9eb405a2ae2525a2c4d8cc29f1",
       "template": "workflows/agents.yml",
-      "version": "1.85.3"
+      "version": "1.87.0"
     },
     ".github/workflows/deps-automerge.yml": {
       "kind": "rendered",
@@ -59,9 +59,9 @@
     },
     ".github/workflows/pr-iterate.yml": {
       "kind": "rendered",
-      "sha256": "de2c334f9992bce4ebd21007e0783a6838723903ae979489ca46eb2394033c75",
+      "sha256": "6588345584fce1ca4995855dff8b7b04819225bbc6dfb9919c3e341a3c5db73d",
       "template": "workflows/pr-iterate.yml",
-      "version": "1.85.3"
+      "version": "1.87.0"
     },
     ".github/workflows/pr-review.yml": {
       "kind": "rendered",
@@ -102,9 +102,9 @@
     },
     "mise.toml": {
       "kind": "seeded",
-      "sha256": "02bc5dd346740bec5c3e73cbc1bd1fc7c9dd2c6e6d6eb7101e0a3812a76f86b7",
+      "sha256": "eb674d74ac6f0872ec5200c0485104c9afd2f3c0982df45ed5954cd10c1a714a",
       "template": "mise.toml",
-      "version": "1.85.3"
+      "version": "1.87.0"
     },
     "typos.toml": {
       "kind": "seeded",
@@ -124,5 +124,5 @@
   },
   "schema": 1,
   "stack": "rust",
-  "version": "1.85.3"
+  "version": "1.87.0"
 }

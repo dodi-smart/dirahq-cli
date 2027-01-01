@@ -56,7 +56,6 @@ jobs:
       checks: read
       statuses: read
       actions: read
-      id-token: write
     # with:
     #   max-rounds: 3
     #   max-cost-usd: 20      # agent spend per issue at which the loop gives up

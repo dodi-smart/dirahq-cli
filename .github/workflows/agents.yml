@@ -67,7 +67,6 @@ jobs:
     permissions:
       contents: read
       issues: write
-      id-token: write
     with:
       issue-number: ${{ inputs.issue-number }}
     # Runner: defaults to the `light` pool. Override for this repo with
@@ -133,4 +132,3 @@ jobs:
       issues: read
       pull-requests: read
       actions: read
-      id-token: write

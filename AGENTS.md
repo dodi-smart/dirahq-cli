@@ -66,71 +66,97 @@ agent context at session start. Keep it short and non-negotiable.
   never above it, and are trimmed by audience, not folded away. Absent data is
   written as words, never `0`.
 
-### Recorded decisions (read the file before changing guarded code; ask /zavet:why)
+### Recorded decisions, by the code they guard (60 in force)
 
-- D-0001 — The attestation wire is content-free; knowledge sync needs its own channel (active)
-- D-0002 — Linux ships static musl only; macOS ships one universal binary (superseded)
-- D-0003 — Replace running binaries by rename only, never by opening the target (active)
-- D-0004 — The installer and updater refuse to overwrite a development install (active)
-- D-0005 — Prerelease binaries build on manual dispatch only, while the repo is private (superseded)
-- D-0006 — The update check never performs network I/O on the foreground path (active)
-- D-0007 — The landing site vendors the installers byte-for-byte; it does not proxy them (active)
-- D-0008 — The control socket is anchored to a fixed per-user path, never $TMPDIR (active)
-- D-0009 — The control socket binds first and is the single-instance guard (active)
-- D-0010 — Native Windows targets are added to the release matrix and install.ps1 ships alongside install.sh (superseded)
-- D-0011 — TLS trust anchors ship inside the binary, never the host trust store (active)
-- D-0012 — PR-triggered CI runs on GitHub-hosted runners only, never the self-hosted pool (active)
-- D-0013 — Prerelease tags build binaries automatically now that the repo is public (active)
-- D-0014 — Windows arm64 builds on a native runner and gets its own smoke leg (active)
-- D-0015 — The release pipeline runs entirely on GitHub-hosted runners (active)
-- D-0016 — The windows control pipe carries an explicit user-only ACL and a medium integrity label (active)
-- D-0017 — Every spec counts toward coverage; `verified` is review, not documentation (active)
-- D-0018 — Token usage rides its own rowid cursor, never the event `at` window (active)
-- D-0019 — A replacement daemon is never started until the previous process is confirmed exited (active)
-- D-0020 — Sync watermarks advance per acked chunk, and a long drain paces itself (active)
-- D-0021 — Tests that exec the real binary serialise staging against forks and isolate every user dir (active)
-- DIRASH-0022 — dira doctor reports and never repairs, and absent evidence is a skip (active)
-- DIRASH-0023 — The capture probe rides a daemon-minted reserved session prefix, and the daemon never spawns the child (active)
-- DIRASH-0024 — Repo-scope zavet writes are gated on cwd, and dira never sets core.hooksPath (active)
-- DIRASH-0025 — Token attribution resolves per turn, and never writes NULL when a fallback exists (active)
-- DIRASH-0026 — Branch presence is a display state on the zavet list views, never a deletion (active)
-- DIRASH-0027 — zavet sync registers the repo and reuses the ordinary sweep, never forcing a re-read (active)
-- DIRASH-0028 — Knowledge reindex is an explicit path-scoped command, never the ambient poll (active)
-- DIRASH-0029 — Onboarding is one re-runnable waterfall, and the installer prompts only where a tty exists (active)
-- DIRASH-0030 — Full-content knowledge sync is opted into by its own prompt, never implied by linking (active)
-- DIRASH-0031 — One backoff ladder lives in dira_core; callers own their attempt budget (active)
-- DIRASH-0032 — A record's first-sight triple is repaired as a unit, from recorded facts (active)
-- DIRASH-0033 — Extra CA roots are an explicit, additive opt-in — the bundled store is never swapped (active)
-- DIRASH-0035 — A newer schema is refused loudly, never run against (active)
-- DIRASH-0036 — A pricing refresh appends and never drops a vendored id (active)
-- DIRASH-0037 — The portable hook yields to live user-scope wiring — no cache, no time window (active)
-- DIRASH-0038 — dira update refreshes the cwd repo's cloud pin through the new binary, never installs, never sweeps (active)
-- DIRASH-0039 — dira consumes source-backed specs only through the installed plugin's `zavet specs --json`, never the repo's vendored zavet (active)
-- DIRASH-0040 — Framework rule sources are local metadata read through the plugin's `spec-sources --json`, never text, never synced (active)
-- DIRASH-0041 — Orchestration sessions keep repo-less time in their own bucket and take repos only from local tool evidence (active)
-- DIRASH-0042 — A session that spawns from its own repo keeps the repo, and 1.7 rollups can retract a verdict (active)
-- DIRASH-0043 — Store time columns hold one fixed-width UTC form, bound only through StoredAt or RawAt (active)
-- DIRASH-0044 — A scratch session is an orchestrator only when it coordinates (active)
-- DIRASH-0045 — A lineage rule change re-sends the ended rollups once, sessions only (active)
-- DIRASH-0046 — A scheduled-task slug may cross the wire as triggerName, only when its directory exists (active)
-- DIRASH-0047 — A headless run withholds human signals at the hook shim, and forwards everything else (active)
-- DIRASH-0048 — The Windows daemon is a windowless binary, registered per user by an XML logon task or a Run key, and started at once (active)
-- DIRASH-0049 — A hook event is stored or spooled, never dropped, and the spool holds normalized metadata only (active)
-- DIRASH-0050 — Updates apply in the background by default; dirad schedules, the CLI performs (active)
-- DIRASH-0051 — The installers register the per-user service by default and hand off to dira onboard (active)
-- DIRASH-0052 — Contract 2.0: chained batches, day rollups and count-only session stats (active)
-- DIRASH-0060 — Meeting time comes from local device-in-use signals, never a bot or call content (proposed)
-- DIRASH-0061 — Meeting detection is gated by OS notifications; the per-process walk runs only while a call is a candidate (proposed)
-- DIRASH-0062 — Meetings are their own versioned wire record; meeting time rides intervals with a meetingId (proposed)
+Read the record before changing code it guards. `.zavet/bin/zavet search <words>` finds one, `.zavet/bin/zavet lineage <id>` says what holds today, `.zavet/bin/zavet area <path>` lists everything about a path.
+
+.github/workflows:
+- D-0012 — PR-triggered CI runs on GitHub-hosted runners only, never the self-hosted pool
+- D-0013 — Prerelease tags build binaries automatically now that the repo is public
+- D-0014 — Windows arm64 builds on a native runner and gets its own smoke leg
+- D-0015 — The release pipeline runs entirely on GitHub-hosted runners
+
+cli/core/migrations:
+- DIRASH-0071 — A decision carries every lineage link it declares, on the wire too
+
+cli/core/src:
+- D-0008 — The control socket is anchored to a fixed per-user path, never $TMPDIR
+- DIRASH-0031 — One backoff ladder lives in dira_core; callers own their attempt budget
+- DIRASH-0033 — Extra CA roots are an explicit, additive opt-in — the bundled store is never swapped
+- DIRASH-0035 — A newer schema is refused loudly, never run against
+- DIRASH-0036 — A pricing refresh appends and never drops a vendored id
+- DIRASH-0039 — dira consumes source-backed specs only through the installed plugin's `zavet specs --json`, never the repo's vendored zavet
+- DIRASH-0040 — Framework rule sources are local metadata read through the plugin's `spec-sources --json`, never text, never synced
+- DIRASH-0041 — Orchestration sessions keep repo-less time in their own bucket and take repos only from local tool evidence (read with DIRASH-0042 DIRASH-0044)
+- DIRASH-0042 — A session that spawns from its own repo keeps the repo, and 1.7 rollups can retract a verdict (read with DIRASH-0044)
+- DIRASH-0043 — Store time columns hold one fixed-width UTC form, bound only through StoredAt or RawAt
+- DIRASH-0044 — A scratch session is an orchestrator only when it coordinates
+- DIRASH-0045 — A lineage rule change re-sends the ended rollups once, sessions only
+- DIRASH-0046 — A scheduled-task slug may cross the wire as triggerName, only when its directory exists
 - DIRASH-0063 — The meeting/work overlay is computed once, on the device; precedence is per user and a meeting wins across workspaces (proposed)
-- DIRASH-0064 — Calendar facts are reduced on the device; attribution resolves locally; no titles, attendees or domains cross (proposed)
-- DIRASH-0065 — Meeting titles ride only their own consent-gated labels channel, never the attestation wire (proposed)
+- DIRASH-0068 — The loop recipe schema lives in dira-core, not the contract (read with DIRASH-0070)
+- DIRASH-0070 — Loop lint results ride the knowledge channel as ids and statuses
+
+cli/dira/src:
+- D-0003 — Replace running binaries by rename only, never by opening the target
+- D-0004 — The installer and updater refuse to overwrite a development install
+- D-0006 — The update check never performs network I/O on the foreground path
+- D-0019 — A replacement daemon is never started until the previous process is confirmed exited
+- DIRASH-0022 — dira doctor reports and never repairs, and absent evidence is a skip
+- DIRASH-0024 — Repo-scope zavet writes are gated on cwd, and dira never sets core.hooksPath
+- DIRASH-0029 — Onboarding is one re-runnable waterfall, and the installer prompts only where a tty exists (read with DIRASH-0051)
+- DIRASH-0030 — Full-content knowledge sync is opted into by its own prompt, never implied by linking
+- DIRASH-0037 — The portable hook yields to live user-scope wiring — no cache, no time window
+- DIRASH-0038 — dira update refreshes the cwd repo's cloud pin through the new binary, never installs, never sweeps
+- DIRASH-0047 — A headless run withholds human signals at the hook shim, and forwards everything else
+
+cli/dira/tests:
+- D-0021 — Tests that exec the real binary serialise staging against forks and isolate every user dir
+
+cli/dirad/src:
+- D-0009 — The control socket binds first and is the single-instance guard
+- D-0017 — Every spec counts toward coverage; `verified` is review, not documentation
+- D-0018 — Token usage rides its own rowid cursor, never the event `at` window (read with D-0020)
+- D-0020 — Sync watermarks advance per acked chunk, and a long drain paces itself
+- DIRASH-0023 — The capture probe rides a daemon-minted reserved session prefix, and the daemon never spawns the child
+- DIRASH-0025 — Token attribution resolves per turn, and never writes NULL when a fallback exists
+- DIRASH-0026 — Branch presence is a display state on the zavet list views, never a deletion
+- DIRASH-0027 — zavet sync registers the repo and reuses the ordinary sweep, never forcing a re-read
+- DIRASH-0028 — Knowledge reindex is an explicit path-scoped command, never the ambient poll
+- DIRASH-0032 — A record's first-sight triple is repaired as a unit, from recorded facts
+- DIRASH-0048 — The Windows daemon is a windowless binary, registered per user by an XML logon task or a Run key, and started at once
+- DIRASH-0050 — Updates apply in the background by default; dirad schedules, the CLI performs
 - DIRASH-0066 — The daemon obeys the workspace meeting policy; admins can disable but never force capture on, and the user's opt-out always wins (proposed)
-- DIRASH-0067 — Meeting restatements sync when the cloud advertises restatement windows, and the day ledger clips like the cloud (active)
-- DIRASH-0068 — The loop recipe schema lives in dira-core, not the contract (active)
-- DIRASH-0069 — The check catalogue ships in the contract, the recipe still does not (active)
-- DIRASH-0070 — Loop lint results ride the knowledge channel as ids and statuses (active)
-- DIRASH-0071 — A decision carries every lineage link it declares, on the wire too (active)
+- DIRASH-0067 — Meeting restatements sync when the cloud advertises restatement windows, and the day ledger clips like the cloud
+
+cli/ipc/src:
+- D-0016 — The windows control pipe carries an explicit user-only ACL and a medium integrity label
+
+cli/meetings:
+- DIRASH-0060 — Meeting time comes from local device-in-use signals, never a bot or call content (proposed)
+
+cli/meetings/src:
+- DIRASH-0061 — Meeting detection is gated by OS notifications; the per-process walk runs only while a call is a candidate (proposed)
+- DIRASH-0064 — Calendar facts are reduced on the device; attribution resolves locally; no titles, attendees or domains cross (proposed)
+
+cli/sources/src:
+- DIRASH-0049 — A hook event is stored or spooled, never dropped, and the spool holds normalized metadata only
+
+contract:
+- D-0001 — The attestation wire is content-free; knowledge sync needs its own channel
+
+contract/src:
+- DIRASH-0052 — Contract 2.0: chained batches, day rollups and count-only session stats
+- DIRASH-0062 — Meetings are their own versioned wire record; meeting time rides intervals with a meetingId (proposed)
+- DIRASH-0065 — Meeting titles ride only their own consent-gated labels channel, never the attestation wire (proposed)
+- DIRASH-0069 — The check catalogue ships in the contract, the recipe still does not
+
+repo root:
+- D-0007 — The landing site vendors the installers byte-for-byte; it does not proxy them
+- D-0011 — TLS trust anchors ship inside the binary, never the host trust store (read with DIRASH-0033)
+- DIRASH-0051 — The installers register the per-user service by default and hand off to dira onboard
+
+Not listed: 3 superseded. .zavet/INDEX.md has them, with what replaced each.
 
 ### Living specs (.zavet/specs/ — keep current while you work)
 
